@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -78,12 +79,29 @@ func TestGuestTrimFreesHostSpace(t *testing.T) {
 			return console.String()
 		}
 		empty := allocated()
-		boot("$B dd if=/dev/urandom of=/mnt/f bs=1M count=128 conv=fsync status=none\n")
+		// A file to keep beside one to delete: the trim frees the one's
+		// blocks and leaves the other's as they were.
+		kept := boot("$B dd if=/dev/urandom of=/mnt/keep bs=1M count=16 status=none\n" +
+			"$B dd if=/dev/urandom of=/mnt/f bs=1M count=128 conv=fsync status=none\n" +
+			"echo \"keep $($B sha256sum /mnt/keep | $B cut -d' ' -f1)\"\n")
 		written := allocated()
-		out := boot("$B rm /mnt/f\n$B sync\n$B fstrim -v /mnt\n")
+		out := boot("$B rm /mnt/f\n$B sync\n$B fstrim -v /mnt\n" +
+			"$B umount /mnt\necho 3 > /proc/sys/vm/drop_caches\n$B mount -t ext4 /dev/wda /mnt\n" +
+			"echo \"keep $($B sha256sum /mnt/keep | $B cut -d' ' -f1)\"\n")
 		trimmed := allocated()
+		sum := func(out string) string {
+			for line := range strings.Lines(out) {
+				if strings.HasPrefix(line, "keep ") {
+					return strings.TrimSpace(line)
+				}
+			}
+			return ""
+		}
+		if sum(kept) == "" || sum(kept) != sum(out) {
+			t.Fatalf("%d CPUs: the kept file changed: %q before the trim, %q after\n%s", cpus, sum(kept), sum(out), out)
+		}
 		t.Logf("%d CPUs: %d MiB of the host's file allocated empty, %d with 128 MiB written, %d after the trim", cpus, empty>>20, written>>20, trimmed>>20)
-		if written-empty < 120<<20 || written-trimmed < 120<<20 {
+		if written-empty < 136<<20 || written-trimmed < 120<<20 {
 			t.Fatalf("%d CPUs: %d MiB allocated empty, %d with 128 MiB written, %d after the trim\n%s", cpus, empty>>20, written>>20, trimmed>>20, out)
 		}
 	}
