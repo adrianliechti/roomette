@@ -1,0 +1,95 @@
+//go:build arm64 || amd64
+
+package roomette
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/adrianliechti/roomette/internal/virtio"
+)
+
+// irqVirtio is the bit in a CPU's word of interrupts for the virtio devices
+// (WASM_IRQ_VIRTIO).
+const irqVirtio = 1 << 10
+
+// maxDevices is how many virtio devices the kernel's transport looks for
+// (KWVIRTIO_MAX_DEVICES).
+const maxDevices = 32
+
+// virtioDevices is the guest's virtio devices in the order that the kernel
+// finds them in: its sockets.
+func virtioDevices(c Config) ([]virtio.Device, error) {
+	var devices []virtio.Device
+	if c.Sockets != nil {
+		devices = append(devices, c.Sockets.Virtio())
+	}
+	if len(devices) > maxDevices {
+		return nil, fmt.Errorf("roomette: %d virtio devices: the kernel has room for %d", len(devices), maxDevices)
+	}
+	return devices, nil
+}
+
+// startVirtio gives the machine its virtio devices. With direct, a
+// goroutine that is none of the kernel's may interrupt the first CPU, which
+// notify wakes; otherwise the first CPU finds out where it calls the host.
+func (m *machine) startVirtio(devices []virtio.Device, direct bool, notify func()) {
+	if len(devices) == 0 {
+		return
+	}
+	m.vioWake = make(chan struct{}, 1)
+	m.vio = virtio.NewBus(m.mem, devices, func() {
+		if direct {
+			// The kernel's handler asks each device for its interrupt
+			// status, which is where a device does what it woke a CPU for.
+			m.raise(irqVirtio)
+			notify()
+			return
+		}
+		select {
+		case m.vioWake <- struct{}{}:
+		default:
+		}
+	})
+}
+
+// pollVirtio is for the first CPU where it calls the host: the devices that
+// wait for a CPU are served, and the kernel is interrupted for what they
+// returned.
+func (m *machine) pollVirtio() {
+	if m.vio.Poll() {
+		m.raise(irqVirtio)
+	}
+}
+
+// virtio answers one of the transport's imports. raise interrupts the CPU
+// that calls it.
+func (m *machine) virtio(name string, raise func()) func(s []uint64) {
+	b := m.vio
+	switch strings.TrimPrefix(name, "wasm_driver_virtio_") {
+	case "init":
+		return func(s []uint64) { s[0] = uint64(uint32(b.Init(s[0]))) }
+	case "features":
+		return func(s []uint64) { s[0] = b.Features(s[0]) }
+	case "set_features":
+		return func(s []uint64) { s[0] = uint64(uint32(b.SetFeatures(s[0], s[1]))) }
+	case "config":
+		return func(s []uint64) { b.Config(s[0], s[1], s[2], s[3], s[4]) }
+	case "status":
+		return func(s []uint64) { b.Status(s[0], s[1]) }
+	case "queue_max":
+		return func(s []uint64) { s[0] = uint64(b.QueueMax(s[0], s[1])) }
+	case "queue_set":
+		return func(s []uint64) { s[0] = uint64(uint32(b.QueueSet(s[0], s[1], s[2], s[3], s[4], s[5]))) }
+	case "notify":
+		return func(s []uint64) {
+			// What the device did for this CPU ends on it.
+			if b.Notify(s[0], s[1]) {
+				raise()
+			}
+		}
+	case "interrupt":
+		return func(s []uint64) { s[0] = uint64(b.Interrupt(s[0])) }
+	}
+	return nil
+}

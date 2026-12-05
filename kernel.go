@@ -13,6 +13,9 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"github.com/adrianliechti/roomette/internal/virtio"
+	"github.com/adrianliechti/roomette/vsock"
 )
 
 // Bundle is the kernel for Run, which compiles it to the host's machine
@@ -36,6 +39,10 @@ type Config struct {
 	Disks     []Disk
 	Console   io.Writer
 	Network   *Network
+	// Sockets is the guest's AF_VSOCK device: streams between programs of
+	// the guest and the host, with no network between them (vsock.New).
+	// Without it the guest has no such sockets.
+	Sockets *vsock.Device
 	// Memory is the guest's memory in bytes: a multiple of 64 KiB, from
 	// MinMemory to MaxMemory. 0 means DefaultMemory. Only the pages the
 	// guest touches take the host's memory.
@@ -140,10 +147,14 @@ type hostTime struct {
 }
 
 type machine struct {
-	mem      ram
-	disks    []*disk
-	blk      blockIO
-	net      *Network
+	mem   ram
+	disks []*disk
+	blk   blockIO
+	net   *Network
+	// The virtio devices, and what wakes the idle loop for them where the
+	// kernel's memory is the kernel goroutine's alone.
+	vio      *virtio.Bus
+	vioWake  chan struct{}
 	irq      uint64 // where the kernel keeps the interrupts that the host raised
 	boot     time.Time
 	finished chan error
@@ -154,7 +165,7 @@ func knownDevice(n string) bool {
 	case "wasm_switch_to", "wasm_snapshot_point", "wasm_dump_stacktrace":
 		return true
 	}
-	for _, d := range []string{"block_", "console_", "net_", "fb_", "input_", "sound_", "virtio_", "vsock_", "shm_"} {
+	for _, d := range []string{"block_", "console_", "net_", "virtio_"} {
 		if strings.HasPrefix(n, "wasm_driver_"+d) {
 			return true
 		}
@@ -175,7 +186,9 @@ func (m *machine) device(name string, s []uint64) {
 		m.mem.WriteUint8(s[0], 0)
 	case "wasm_driver_console_size":
 		s[0] = 80 | 24<<16
-	case "wasm_driver_fb_init", "wasm_driver_input_init", "wasm_driver_sound_init", "wasm_driver_vsock_init", "wasm_driver_shm_init", "wasm_driver_virtio_init":
+	case "wasm_driver_virtio_init":
+		// A machine without virtio devices: the kernel makes no other
+		// call for them.
 		s[0] = ^uint64(18) // -ENODEV
 	default:
 		// Remaining imports query inactive devices.
@@ -250,6 +263,10 @@ func (m *machine) poll(ctx context.Context, idle listener, subs, events, n, coun
 	if shortest > 0 && m.awaitBlock() {
 		return 0
 	}
+	if m.vio.Waiting() {
+		m.pollVirtio()
+		return 0
+	}
 	var notify <-chan struct{}
 	if m.net != nil {
 		// Frames that the kernel has the interrupt for and did not look
@@ -279,6 +296,9 @@ func (m *machine) poll(ctx context.Context, idle listener, subs, events, n, coun
 			return 0
 		case <-m.blk.wake:
 			m.raiseBlockIRQ()
+			return 0
+		case <-m.vioWake:
+			m.pollVirtio()
 			return 0
 		case <-wake:
 			return 0

@@ -253,6 +253,10 @@ func Run(parent context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
+	devices, err := virtioDevices(c)
+	if err != nil {
+		return err
+	}
 	// The guest's memory is at the start of more address space than it
 	// has: the kernel's code is compiled without a check on its accesses,
 	// and the space is what none of them leaves. One past the memory
@@ -583,6 +587,21 @@ func Run(parent context.Context, c Config) error {
 			if !knownDevice(name) {
 				return nil
 			}
+			if m.vio != nil && strings.HasPrefix(name, "wasm_driver_virtio_") {
+				// A CPU after the first has its instance, and with it
+				// its word of interrupts, only once it runs.
+				var word uint64
+				if f := m.virtio(name, func() {
+					if word == 0 {
+						if word = m.irq; v.id != 0 {
+							word, _ = v.inst.Global("kw_irq_word")
+						}
+					}
+					m.raiseAt(word, irqVirtio)
+				}); f != nil {
+					return adapt(ft, f)
+				}
+			}
 			return adapt(ft, func(s []uint64) { m.device(name, s) })
 		}
 		switch name {
@@ -602,6 +621,7 @@ func Run(parent context.Context, c Config) error {
 				if v.id == 0 {
 					m.raiseNetworkIRQ()
 					m.raiseBlockIRQ()
+					m.pollVirtio()
 				}
 				runtime.Gosched()
 				s[0] = 0
@@ -626,6 +646,7 @@ func Run(parent context.Context, c Config) error {
 				if v.id == 0 {
 					m.raiseNetworkIRQ()
 					m.raiseBlockIRQ()
+					m.pollVirtio()
 				}
 				var ns int64
 				switch uint32(s[0]) {
@@ -652,6 +673,11 @@ func Run(parent context.Context, c Config) error {
 			s[0] = uint64(w.call(name, s))
 		})
 	}
+
+	// The virtio devices are there before the kernel's imports resolve.
+	// What wakes the first CPU for them needs its instance, which follows.
+	var first0 *kernel.Instance
+	m.startVirtio(devices, cpus > 1, func() { first0.Notify(m.irq, ^uint32(0)) })
 
 	// The kernel computes CRC32C a byte at a time; the host's processor
 	// has instructions for it (crc.go). A kernel whose crc32c is not the
@@ -680,7 +706,7 @@ func Run(parent context.Context, c Config) error {
 		return fmt.Errorf("compile guest kernel: %w", err)
 	}
 	defer inst.Close()
-	first.inst = inst
+	first.inst, first0 = inst, inst
 	start, ok1 := inst.Func("_start")
 	fork, ok2 := inst.Func("ret_from_fork")
 	irq, ok3 := inst.Global("wasm_host_irqs")
@@ -698,6 +724,8 @@ func Run(parent context.Context, c Config) error {
 	m.irq, first.fork = irq, fork
 	m.startDisks(cpus, func() { inst.Notify(m.irq, ^uint32(0)) })
 	defer m.stopDisks()
+	// The devices stop once no CPU runs: Run's last step before it returns.
+	defer m.vio.Close()
 	task := inst.NewTask()
 	if err := task.Go(start); err != nil {
 		return err

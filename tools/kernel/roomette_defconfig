@@ -84,11 +84,12 @@ CONFIG_IP_MULTIPLE_TABLES=y
 CONFIG_UNIX_DIAG=y
 CONFIG_PACKET_DIAG=y
 CONFIG_NETLINK_DIAG=y
-# AF_VSOCK to the host (kwvsock, when the host offers it); ss --vsock
+# AF_VSOCK to the host, which is CID 2: the stock virtio-vsock driver on
+# the device that the host offers (roomette/vsock); ss --vsock
 CONFIG_VSOCKETS=y
 CONFIG_VSOCKETS_DIAG=y
 # CONFIG_VSOCKETS_LOOPBACK is not set
-CONFIG_KWVSOCK=y
+CONFIG_VIRTIO_VSOCKETS=y
 # CONFIG_IPV6 is not set
 # CONFIG_WIRELESS is not set
 # CONFIG_ETHTOOL_NETLINK is not set
@@ -111,14 +112,8 @@ CONFIG_VETH=y
 # CONFIG_ETHERNET is not set
 # CONFIG_WLAN is not set
 CONFIG_KWNET=y
-# kwinput: keyboard and mouse as evdev devices when the host has a display
-CONFIG_INPUT=y
-# CONFIG_INPUT_MOUSEDEV is not set
-CONFIG_INPUT_EVDEV=y
-CONFIG_INPUT_KWINPUT=y
-# CONFIG_INPUT_KEYBOARD is not set
-# CONFIG_INPUT_MOUSE is not set
-# CONFIG_HID_SUPPORT is not set
+# no keyboard or mouse: the console is serial
+# CONFIG_INPUT is not set
 # CONFIG_SERIO is not set
 # CONFIG_VT is not set
 CONFIG_UNIX98_PTYS=y
@@ -127,24 +122,12 @@ CONFIG_HVC_WASM=y
 # CONFIG_HW_RANDOM is not set
 # CONFIG_HWMON is not set
 # CONFIG_FB is not set
-# kwshm: the host reads and writes shmem files in place, /dev/kwshm
-CONFIG_KWSHM=y
-# CONFIG_UDMABUF is not set
-# kwsnd: ALSA playback when the host has audio, plus OSS /dev/dsp for SDL 1.2
-CONFIG_SOUND=y
-CONFIG_SND=y
-CONFIG_SND_OSSEMUL=y
-# CONFIG_SND_MIXER_OSS is not set
-CONFIG_SND_PCM_OSS=y
-# CONFIG_SND_PCM_OSS_PLUGINS is not set
-# CONFIG_SND_PCM_TIMER is not set
-# CONFIG_SND_PROC_FS is not set
-# CONFIG_SND_CTL_FAST_LOOKUP is not set
-CONFIG_SND_KWSND=y
 # CONFIG_USB_SUPPORT is not set
-# CONFIG_VIRTIO_MENU is not set
+# kwvirtio: the host's virtio devices, for the stock virtio drivers. Of
+# those the kernel has the two whose devices the host has: virtio-vsock
+# (above) and virtio-fs (below).
+CONFIG_KWVIRTIO=y
 # CONFIG_DRM is not set
-# CONFIG_NET_DEVMEM is not set
 # CONFIG_VHOST_MENU is not set
 CONFIG_EXT4_FS=y
 CONFIG_EXT4_FS_POSIX_ACL=y
@@ -155,6 +138,8 @@ CONFIG_OVERLAY_FS=y
 # /dev/fuse for user space file systems (sshfs, rclone mount); built in,
 # since there are no modules
 CONFIG_FUSE_FS=y
+# the host's directories (roomette/virtiofs): mount -t virtiofs TAG DIR
+CONFIG_VIRTIO_FS=y
 CONFIG_PROC_FS=y
 CONFIG_SYSFS=y
 CONFIG_TMPFS=y
@@ -172,13 +157,8 @@ CONFIG_EROFS_FS_BACKED_BY_FILE=y
 CONFIG_EROFS_FS_ZIP=y
 # CONFIG_EROFS_FS_ZIP_LZMA is not set
 CONFIG_EROFS_FS_ZIP_ZSTD=y
-# 9p over a file descriptor (trans=fd), such as an AF_VSOCK socket to a file
-# server on the host; the network file systems menu holds 9P_FS, and nothing
-# else in it is on
-CONFIG_NETWORK_FILESYSTEMS=y
-CONFIG_NET_9P=y
-CONFIG_NET_9P_FD=y
-CONFIG_9P_FS=y
+# the host's directories are virtio-fs: no NFS, SMB or 9p
+# CONFIG_NETWORK_FILESYSTEMS is not set
 CONFIG_PRINTK_TIME=y
 # clang's wasm backend gives every variadic call its own 16-byte stack slot
 # for the argument buffer and never shares them, so a function with many
