@@ -14,7 +14,7 @@ translated code than in it.
 Keep them, as a processor with address-space IDs does. Each flush of an
 mm's mappings now makes the mm's generation one more (kw_gen), each CPU
 keeps up to which generation the host's translations of its loaded mm
-are flushed, and of the three mms it left last, up to which they were
+are flushed, and of the seven mms it left last, up to which they were
 when it left them. switch_mm() has the host take an mm's translations
 back with kw_switch_pgd(), and keep them, only if no flush of the mm came
 since; otherwise the host drops them, and only them: kw_flush_tlb_mm().
@@ -161,7 +161,7 @@ index 80e9d8095..3434fc998 100644
 + * before, it has the host drop its translations when it comes back, as it
 + * did every time before it kept them.
 + */
-+#define KW_KEPT 3
++#define KW_KEPT 7
 +
 +struct kw_kept {
 +	struct {

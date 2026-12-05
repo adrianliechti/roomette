@@ -60,11 +60,11 @@ func TestEngineAddressSpaces(t *testing.T) {
 		t.Fatalf("rax %d in B, want 21", rax)
 	}
 
-	// Back to A: its pages and its code are where they were. Its jump
-	// cache is not, and find puts that back without a look at the page.
-	compares, misses := e.stats.Compares, e.stats.Misses
-	if rax := in(pgdA, 0, 0); rax != 10 || e.stats.Kept != 1 || e.stats.Compares != compares || e.stats.Misses != misses {
-		t.Errorf("back in A: rax %d, %d kept, %d pages compared and %d misses, want 10, 1, 0 and 0", rax, e.stats.Kept, e.stats.Compares-compares, e.stats.Misses-misses)
+	// Back to A: its pages, its code and its jump cache are where they
+	// were.
+	finds, misses := e.stats.Finds, e.stats.Misses
+	if rax := in(pgdA, 0, 0); rax != 10 || e.stats.Kept != 1 || e.stats.Finds != finds || e.stats.Misses != misses {
+		t.Errorf("back in A: rax %d, %d kept, %d finds and %d misses, want 10, 1, 0 and 0", rax, e.stats.Kept, e.stats.Finds-finds, e.stats.Misses-misses)
 	}
 
 	// A's data page moves while B runs, and the kernel flushes A's mapping.
@@ -108,11 +108,9 @@ func TestEngineAddressSpaces(t *testing.T) {
 }
 
 // Two programs that take turns, as a database server and its clients do on
-// one CPU: at each switch the engine empties its tables, and the next
-// program fills them again to about as many places, its jump cache with all
-// the blocks of a page at once (lead). A switch costs what the program uses,
-// not tidying the lists of places in use from the start, which sorted them
-// again at each switch and made Postgres 40% slower (usedList.reset).
+// one CPU: each takes up its tables where it left them, and a switch costs
+// neither a look for a block nor a tidy of the lists of places in use, which
+// once sorted them again at each switch and made Postgres 40% slower.
 func TestEngineTurnsDoNotTidy(t *testing.T) {
 	c, _, r := testCPU(t)
 	const pgdA, pgdB = 0x1000, 0x2000
@@ -150,10 +148,13 @@ func TestEngineTurnsDoNotTidy(t *testing.T) {
 	if n := len(e.jcUsed.at); n < 200 {
 		t.Fatalf("%d places of the jump cache in use after a turn, want the page's 300 blocks", n)
 	}
-	before, kept := tidied(), e.stats.Kept
+	before, kept, gens := tidied(), e.stats.Kept, e.gens
 	turns(50)
 	if e.stats.Kept-kept != 100 {
 		t.Errorf("%d of 100 switches to an address space that the engine kept", e.stats.Kept-kept)
+	}
+	if n := e.gens - gens; n != 0 {
+		t.Errorf("a jump cache was emptied %d times in 100 switches", n)
 	}
 	if n := tidied() - before; n > 2 {
 		t.Errorf("the lists of places in use were tidied %d times in 100 switches", n)

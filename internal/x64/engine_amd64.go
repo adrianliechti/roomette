@@ -184,6 +184,10 @@ func (e *engine) emitStubs() {
 // write to besides what the table says: this one does not.
 func (e *engine) unstack() {}
 
+// own gives the state's slots what they have of the state itself: nothing,
+// on this host.
+func (st *state) own() {}
+
 // hostUsable reports whether translated code can run with the task's
 // control of floating point: it runs with the guest's own MXCSR. A guest
 // that is offered AVX runs its VEX instructions on the host: they need the

@@ -228,8 +228,10 @@ func (u *usedList) add(i uint32, empty func(uint32) bool) {
 func (u *usedList) reset() { u.at = u.at[:0] }
 
 type engine struct {
-	c          *CPU
-	st         *state
+	c *CPU
+	// The tables of the address space that runs (spaces.go), nil until
+	// the first x86-64 program runs (ready).
+	*tables
 	snap       []byte // a page as revalidate read it
 	tailWas    []byte // the tail of the instruction that decodeTail read, as it read it
 	code       []byte
@@ -253,21 +255,11 @@ type engine struct {
 	insts  []tinst
 	t      translator // the last block's, for what it allocated
 
-	jcUsed  usedList
-	tlbUsed usedList
-	xtab    [xSize]xEntry
-	xUsed   usedList
-	ran     [1 << 10]uint64
-	ranUsed []uint16
-	// The guest pages, by the same hash, whose blocks may end in the page
-	// after: a flush of that page is one of theirs too.
-	tailed     [1 << 10]uint64
-	tailedUsed []uint16
-	// What the engine keeps of the address spaces that ran before, and
-	// how often code that their tables may lead to changed (unseen).
+	// The address spaces that ran before, whose tables the engine keeps,
+	// and how often code that their tables may lead to changed (unseen).
 	kept    [keptSpaces]keptSpace
 	changes uint64
-	jcGen   uint64 // one more each time the jump cache is emptied
+	gens    uint64 // the jump caches' generations so far (forgetCode)
 
 	base, pgd uint64 // the address space that the tables describe
 	// The access that the table was last filled in for: which instruction
@@ -295,8 +287,8 @@ func newEngine(c *CPU) *engine {
 // guest that has none pays nothing for the translator. It reports whether
 // the host gave the memory.
 func (e *engine) ready() bool {
-	if e.st != nil || e.failed {
-		return e.st != nil
+	if e.tables != nil || e.failed {
+		return e.tables != nil
 	}
 	size := codeSize
 	if mib, err := strconv.Atoi(os.Getenv("ROOMETTE_NATIVE_CODE")); err == nil && mib >= 1 && mib <= 1024 {
@@ -307,15 +299,7 @@ func (e *engine) ready() bool {
 		e.failed = true
 		return false
 	}
-	e.st, e.code, e.codeBase = new(state), code, uintptr(unsafe.Pointer(&code[0]))
-	// Every other entry is empty as it is: the tag of one is zero.
-	for _, i := range []uint64{0, tlbSize - 1} {
-		e.st.tlb[i] = tlbEntry{rtag: emptyTag(i), wtag: emptyTag(i)}
-	}
-	e.st.jc[0].neg = emptyNeg(0)
-	for i := range e.xtab {
-		e.xtab[i].vpn = noPage
-	}
+	e.tables, e.code, e.codeBase = newTables(), code, uintptr(unsafe.Pointer(&code[0]))
 	for i := range e.kept {
 		e.kept[i].pgd = noPage
 	}
@@ -332,7 +316,7 @@ func (e *engine) close() {
 }
 
 // space says which address space the task that runs next has: the tables
-// describe one at a time, and the engine keeps the entries of a few others
+// describe one at a time, and the engine keeps those of a few others
 // (use).
 func (e *engine) space(base, pgd uint64) {
 	if !e.ready() {
@@ -381,7 +365,8 @@ func ranBit(vpn uint64) (word, bit uint64) {
 // forgetCode empties what says where code is: the jump cache and the
 // executable pages. Only the entries in use are written.
 func (e *engine) forgetCode() {
-	e.jcGen++
+	e.gens++
+	e.jcGen = e.gens
 	for _, i := range e.jcUsed.at {
 		e.st.jc[i] = jcEntry{neg: emptyNeg(uint64(i))}
 	}
@@ -425,7 +410,7 @@ func (e *engine) dropTLB(i uint64) {
 // space that runs, or of every address space if end is 0. Code that ran
 // from a flushed page is looked at again before it runs from there again.
 func (e *engine) flush(start, end uint64) {
-	if e.st == nil {
+	if e.tables == nil {
 		return
 	}
 	e.stats.Flushes++
@@ -494,7 +479,7 @@ func (e *engine) flush(start, end uint64) {
 // the engine kept of another one it forgets. The kernel flushes the address
 // space that it is about to run, as when it switches to one that changed.
 func (e *engine) flushSpace(base, pgd, start, end uint64) {
-	if e.st == nil {
+	if e.tables == nil {
 		return
 	}
 	if end != 0 && (base != e.base || pgd != e.pgd) {
@@ -546,7 +531,7 @@ func (e *engine) keep(pg *page) bool {
 // shut takes away what lets translated code store into a page without the
 // engine's hearing of it.
 func (e *engine) shut(mem []byte) {
-	if e.st == nil {
+	if e.tables == nil {
 		return // no x86-64 program ran yet (ready)
 	}
 	host := key(mem)
@@ -1246,7 +1231,7 @@ func (e *engine) running(pg *page) bool {
 func (e *engine) usable(r *registers) bool {
 	// Every exception of SSE masked, as translated code runs with, no
 	// single stepping, and strings that go forwards.
-	return e.c.isa == SupportedISA && e.st != nil && r.compat == 0 && r.mxcsr&0x1f80 == 0x1f80 && r.flags&(0x100|DF) == 0 && hostUsable(r)
+	return e.c.isa == SupportedISA && e.tables != nil && r.compat == 0 && r.mxcsr&0x1f80 == 0x1f80 && r.flags&(0x100|DF) == 0 && hostUsable(r)
 }
 
 // run executes guest code from the frame's rip until an instruction is the
