@@ -134,6 +134,9 @@ func (a *asm) movImm(w bool, dst opnd, v int32)  { a.ins(0, w, 0, dst, 0xc7); a.
 func (a *asm) movzx16(dst uint8, src opnd)       { a.ins(0, false, dst, src, 0x0f, 0xb7) }
 func (a *asm) xchg(r, s uint8)                   { a.ins(0, true, r, xr(s), 0x87) }
 
+// cmov moves src to dst if condition cc holds, which it reads.
+func (a *asm) cmov(cc, dst uint8, src opnd) { a.ins(0, true, dst, src, 0x0f, 0x40|cc) }
+
 // These do.
 func (a *asm) alu(op uint8, w bool, dst uint8, src opnd) { a.ins(0, w, dst, src, op<<3|3) }
 func (a *asm) aluImm(op uint8, w bool, dst opnd, v int32) {
@@ -170,8 +173,14 @@ func (a *asm) jmpAbs(base, target uintptr) {
 
 // jrcxz jumps a short way if rcx is zero, and returns where its offset is.
 // It is the one branch that reads no flag.
-func (a *asm) jrcxz() int   { a.b = append(a.b, 0xe3, 0); return len(a.b) - 1 }
-func (a *asm) bind8(at int) { a.b[at] = byte(len(a.b) - at - 1) }
+func (a *asm) jrcxz() int { a.b = append(a.b, 0xe3, 0); return len(a.b) - 1 }
+func (a *asm) bind8(at int) {
+	d := len(a.b) - at - 1
+	if d > 127 {
+		panic("x64: a short branch too far")
+	}
+	a.b[at] = byte(d)
+}
 
 // rorx rotates src right by n into dst, and changes no flag.
 func (a *asm) rorx(dst, src, n uint8) {
