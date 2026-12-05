@@ -65,14 +65,14 @@ func TestAddressSpaces(t *testing.T) {
 	m.want("x3 in B", m.reg(3), 2)
 	m.want("B's data", binary.LittleEndian.Uint64(m.ram[dataB+8:]), 2)
 
-	// Back to A: its pages and its code are where they were. Its jump
-	// cache is not, and find puts that back without a look at the page;
-	// nor is its entry to store through, which the store fills in again.
-	sums, misses := m.e.Stats.Sums, m.e.Stats.Misses
+	// Back to A: its pages, its code and its jump cache are where they
+	// were. Its entry to store through is not, which the store fills in
+	// again.
+	finds, misses := m.e.Stats.Finds, m.e.Stats.Misses
 	m.in(testPGD, codeVA)
 	m.want("x3 in A again", m.reg(3), 1)
-	if m.e.Stats.Kept != 1 || m.e.Stats.Sums != sums || m.e.Stats.Misses != misses+1 {
-		t.Errorf("back in A: %d spaces kept, %d pages compared and %d misses, want 1, 0 and 1", m.e.Stats.Kept, m.e.Stats.Sums-sums, m.e.Stats.Misses-misses)
+	if m.e.Stats.Kept != 1 || m.e.Stats.Finds != finds || m.e.Stats.Misses != misses+1 {
+		t.Errorf("back in A: %d spaces kept, %d finds and %d misses, want 1, 0 and 1", m.e.Stats.Kept, m.e.Stats.Finds-finds, m.e.Stats.Misses-misses)
 	}
 
 	// A's data page moves while B runs, and the kernel flushes A's mapping.
@@ -180,11 +180,9 @@ func TestManyAddressSpaces(t *testing.T) {
 }
 
 // Two programs that take turns, as a database server and its clients do on
-// one CPU: at each switch the engine empties its tables, and the next
-// program fills them again to about as many places, its jump cache with all
-// the blocks of a page at once (lead). A switch costs what the program uses,
-// not tidying the lists of places in use from the start, which sorted them
-// again at each switch and made Postgres 40% slower (usedList.reset).
+// one CPU: each takes up its tables where it left them, and a switch costs
+// neither a look for a block nor a tidy of the lists of places in use, which
+// once sorted them again at each switch and made Postgres 40% slower.
 func TestTurnsDoNotTidy(t *testing.T) {
 	m := newMachine(t)
 	pgdB := m.next
@@ -210,10 +208,13 @@ func TestTurnsDoNotTidy(t *testing.T) {
 	if n := len(m.e.jcUsed.at); n < 200 {
 		t.Fatalf("%d places of the jump cache in use after a turn, want the page's 300 blocks", n)
 	}
-	before, kept := tidied(), m.e.Stats.Kept
+	before, kept, gens := tidied(), m.e.Stats.Kept, m.e.gens
 	turns(50)
 	if m.e.Stats.Kept-kept != 100 {
 		t.Errorf("%d of 100 switches to an address space that the engine kept", m.e.Stats.Kept-kept)
+	}
+	if n := m.e.gens - gens; n != 0 {
+		t.Errorf("a jump cache was emptied %d times in 100 switches", n)
 	}
 	if n := tidied() - before; n > 2 {
 		t.Errorf("the lists of places in use were tidied %d times in 100 switches", n)

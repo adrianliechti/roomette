@@ -238,8 +238,12 @@ func (e *engine) emitStubs() {
 	e.st.slot[slotStack] = noStack
 	e.strConsts()
 	e.stubs = e.pos
-	e.st.slot[slotJC] = uint64(uintptr(unsafe.Pointer(&e.st.jc[0])))
+	e.st.own()
 }
+
+// own gives the state's slots what they have of the state itself: where
+// its jump cache is.
+func (st *state) own() { st.slot[slotJC] = uint64(uintptr(unsafe.Pointer(&st.jc[0]))) }
 
 // divide128 emits the stub that divides the 128 bits of RDX:RAX by hT1, of
 // which RDX is less: the quotient goes to RAX and the remainder to RDX,

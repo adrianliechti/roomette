@@ -285,9 +285,10 @@ type Stats struct {
 // An Engine runs the user code of one guest CPU.
 type Engine struct {
 	pageTables
-	ramBase    uintptr
-	snap       []byte // a page as revalidate read it
-	st         *state
+	ramBase uintptr
+	snap    []byte // a page as revalidate read it
+	// The tables of the address space that runs (spaces.go).
+	*tables
 	code       []byte
 	codeBase   uintptr
 	pos        int
@@ -301,17 +302,11 @@ type Engine struct {
 	resets uint64
 	isa    uint64 // the guest's features, as Interpreter.SetISA left them
 
-	jcUsed  usedList      // entries of jc that may hold something
-	tlbUsed usedList      // and of tlb
-	xtab    [xSize]xEntry // executable pages of the current mappings
-	xUsed   usedList      // entries of xtab that may hold something
-	ran     [1 << 10]uint64
-	ranUsed []uint16 // words of ran that are not zero
-	// What the engine keeps of the address spaces that ran before, and
-	// how often code that their tables may lead to changed (unseen).
+	// The address spaces that ran before, whose tables the engine keeps,
+	// and how often code that their tables may lead to changed (unseen).
 	kept    [keptSpaces]keptSpace
 	changes uint64
-	jcGen   uint64   // one more each time the jump cache is emptied
+	gens    uint64   // the jump caches' generations so far (forgetCode)
 	memos   [64]memo // of accesses that left translated code
 
 	// fault is the page fault that fill found the access of an exit to
@@ -351,20 +346,10 @@ func New(ram []byte, codeSize int) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{pageTables: pageTables{RAM: ram}, ramBase: uintptr(unsafe.Pointer(&ram[0])), st: new(state), code: code, codeBase: uintptr(unsafe.Pointer(&code[0]))}
+	e := &Engine{pageTables: pageTables{RAM: ram}, ramBase: uintptr(unsafe.Pointer(&ram[0])), tables: newTables(), code: code, codeBase: uintptr(unsafe.Pointer(&code[0]))}
 	e.shared = shareAll
 	e.PGD, e.st.pre[slotExcl] = noPage, noPage
 	e.isa = SupportedISA
-	// The tables are large, so that a guest with much memory in use and
-	// much code finds what it looks for, and most of them is never
-	// touched: memory that is still zero is empty everywhere but in the
-	// first entry of each, where zero is the guest's page 0 and the code
-	// at address 0.
-	e.st.tlb[0] = tlbEntry{rtag: noPage, wtag: noPage}
-	e.st.jc[0] = emptySet(0)
-	for i := range e.xtab {
-		e.xtab[i].vpn = noPage
-	}
 	for i := range e.kept {
 		e.kept[i].pgd = noPage
 	}
@@ -433,7 +418,8 @@ func (e *Engine) jcEmpty(i uint32) bool { j := &e.st.jc[i]; return j.host == 0 &
 // executable pages. Most of the time few entries are in use, and only those
 // are written.
 func (e *Engine) forgetCode() {
-	e.jcGen++
+	e.gens++
+	e.jcGen = e.gens
 	for _, i := range e.jcUsed.at {
 		e.st.jc[i] = emptySet(uint64(i))
 	}
@@ -1073,7 +1059,6 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 // since the last call. If the guest made a system call instead, event is
 // that event of kw_run, already in struct kw_cpu; otherwise it is negative.
 func (e *Engine) Run(cpu, regsAt uint64, fresh bool) (steps uint64, event int) {
-	st := e.st
 	regs := e.RAM[regsAt:][:RegV+32*16]
 	// The address space first: what the reference does in it may reach
 	// the engine's tables (Flush, Stored).
@@ -1081,6 +1066,7 @@ func (e *Engine) Run(cpu, regsAt uint64, fresh bool) (steps uint64, event int) {
 	if pgd := e.U64(uint64(cpu) + cpuPGD); pgd != e.PGD {
 		e.use(pgd)
 	}
+	st := e.st // the address space's
 	if !hostRunsFPCR(binary.LittleEndian.Uint32(regs[RegFPCR:])) {
 		e.Stats.Why[0]++
 		return e.U64(uint64(cpu) + CPUBudget), -1

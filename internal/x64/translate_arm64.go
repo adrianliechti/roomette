@@ -1988,11 +1988,11 @@ func (t *translator) stack(i *x.Inst) bool {
 	return true
 }
 
-// within turns the guest address in register g into the host's, in d, for
-// RCX elements of 1<<scale bytes that are all in one page: a page that is
-// not in the table is looked for, and a run that leaves its page is the
-// interpreter's.
-func (t *translator) within(g, d, scale uint32, write bool) {
+// within looks up the guest address in register g, where the elements of a
+// repeated STOS or MOVS go to or come from: d has the host's address, and
+// hOff where in its page it is. A page that is not in the table is looked
+// for.
+func (t *translator) within(g, d uint32, write bool) {
 	t.looked = true
 	t.ubfx(true, hB, g, 12, tlbBits)
 	t.rrs(opADD, true, hB, hSt, hB, 5)
@@ -2005,21 +2005,26 @@ func (t *translator) within(g, d, scale uint32, write bool) {
 	t.lsr(true, hC, hOff, 12)
 	t.late = append(t.late, late{kind: lateMiss, at: t.cbnz(true, hC), k: t.n, off: t.ti.off, resume: t.resume,
 		va: g, size: 1, write: write, carry: t.carry})
-	// Where the last byte is: the count is a page of elements at most.
-	t.rrs(opADD, true, hC, hOff, 1, scale)
-	t.addImm(true, hC, hC, -1, hC)
-	t.lsr(true, hC, hC, 12)
-	t.late = append(t.late, late{kind: lateStep, at: t.cbnz(true, hC), k: t.n, off: t.ti.off, carry: t.carry})
 	t.load(8, hB, hB, tlbOff+16)
 	t.rrr(opADD, true, d, hB, hOff)
 }
 
+// room puts in d how many elements of 1<<scale bytes the page has from
+// where in it hOff is.
+func (t *translator) room(d, scale uint32) {
+	t.movImm(d, 1<<12)
+	t.rrr(opSUB, true, d, d, hOff)
+	if scale != 0 {
+		t.lsr(true, d, d, scale)
+	}
+}
+
 // rep translates STOS, MOVS and LODS of one element, and a repeated STOS or
-// MOVS that stays in the pages it starts in, as a loop over the host's
-// addresses. The direction flag is clear
-// whenever translated code runs. A count of zero, one that leaves a page,
-// and a page that is not in the table are the interpreter's, which counts
-// every part of such an instruction that it runs as one: so is this.
+// MOVS as a loop over the host's addresses. The direction flag is clear
+// whenever translated code runs. A count of zero, an element that spans two
+// pages, and the end of the budget are the interpreter's; a page that is
+// not in the table is looked for, with the registers as far as the
+// instruction got.
 func (t *translator) rep(i *x.Inst) bool {
 	size, move, load := 0, false, false
 	switch i.Op {
@@ -2084,16 +2089,39 @@ func (t *translator) rep(i *x.Inst) bool {
 		}
 		return true
 	}
+	// A page at a time: as many elements as the pages that RDI and RSI
+	// are in have, and then from the next page. Each page after the first
+	// costs the budget an instruction, as the interpreter counts it.
 	scale := uint32(bits.TrailingZeros(uint(size)))
-	// From one element to a page of them.
-	t.addImm(true, hT0, count, -1, hT0)
-	t.lsr(true, hT0, hT0, 12-scale)
-	t.late = append(t.late, late{kind: lateStep, at: t.cbnz(true, hT0), k: t.n, off: t.ti.off, carry: t.carry})
-	t.within(dest, hT1, scale, true)
-	if move {
-		t.within(source, hT2, scale, false)
+	step := func(at int) {
+		t.late = append(t.late, late{kind: lateStep, at: at, k: t.n, off: t.ti.off, carry: t.carry})
 	}
-	t.mov(true, hT0, count)
+	step(t.cbz(true, count))
+	page := t.pos()
+	t.within(dest, hT1, true)
+	t.room(hT0, scale)
+	if move {
+		t.within(source, hT2, false)
+		t.room(hA, scale)
+	}
+	t.mrsNZCV(hC)
+	if move {
+		t.rrr(opSUBS, true, zr, hT0, hA)
+		t.csel(true, hT0, hT0, hA, cLO)
+	}
+	t.rrr(opSUBS, true, zr, hT0, count)
+	t.csel(true, hT0, hT0, count, cLO)
+	t.msrNZCV(hC)
+	if scale != 0 {
+		step(t.cbz(true, hT0)) // an element that spans two pages
+	}
+	// The guest's registers past the elements, which then go from the
+	// host's addresses.
+	t.rrr(opSUB, true, count, count, hT0)
+	t.rrs(opADD, true, dest, dest, hT0, scale)
+	if move {
+		t.rrs(opADD, true, source, source, hT0, scale)
+	}
 	loop := t.pos()
 	value := uint32(0)
 	if move {
@@ -2103,12 +2131,17 @@ func (t *translator) rep(i *x.Inst) bool {
 	t.emit(0x38000400 | sizeBits(size) | uint32(size)<<12 | hT1<<5 | value) // store, and step
 	t.addImm(true, hT0, hT0, -1, hT0)
 	t.to(t.cbnz(true, hT0), loop)
-	// The guest's registers, past what was filled or copied.
-	t.rrs(opADD, true, dest, dest, count, scale)
-	if move {
-		t.rrs(opADD, true, source, source, count, scale)
+	// The next page.
+	done := t.cbz(true, count)
+	t.addImm(true, hBud, hBud, -1, hB)
+	step(t.tbnz(hBud, 63))
+	if t.e.c.shared {
+		t.load(8, hB, hSt, 8*slotIRQ)
+		t.load(4, hB, hB, 0)
+		step(t.cbnz(false, hB))
 	}
-	t.movImm(count, 0)
+	t.to(t.b(), page)
+	t.bind(done)
 	return true
 }
 

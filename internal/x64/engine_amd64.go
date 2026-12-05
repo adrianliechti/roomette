@@ -31,11 +31,11 @@ const (
 	slotGS
 	slotA   // hA as an exit left it: a guest pc, or what remains of an address
 	slotB   // hB
-	slotAux // the target of a call while its return address is pushed
+	slotAux // the target of a call while its return address is pushed; a REP's address
 	// The guest's flags as PUSHFQ leaves them, while the host's are not
 	// all the guest's: translator.fs.
 	slotKeep
-	slotRCX // the guest's RCX during a look at the table that keeps hC
+	slotRCX // the guest's RCX during a look at the table that keeps hC; a REP's count
 	// The host's address of the word of pending interrupts, which the
 	// blocks of a CPU among several look at (CPU.Share).
 	slotIRQ
@@ -183,6 +183,10 @@ func (e *engine) emitStubs() {
 // unstack is for a host whose translated code remembers a page that it may
 // write to besides what the table says: this one does not.
 func (e *engine) unstack() {}
+
+// own gives the state's slots what they have of the state itself: nothing,
+// on this host.
+func (st *state) own() {}
 
 // hostUsable reports whether translated code can run with the task's
 // control of floating point: it runs with the guest's own MXCSR. A guest

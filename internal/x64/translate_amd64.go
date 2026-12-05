@@ -1,6 +1,7 @@
 package x64
 
 import (
+	"math/bits"
 	"slices"
 
 	x "golang.org/x/arch/x86/x86asm"
@@ -943,72 +944,104 @@ func (t *translator) stack(all []tinst, at int) (n int, end bool) {
 	return 0, false
 }
 
-// within turns the guest address in register g into the host's, in hA, for
-// RCX elements of size bytes that are all in one page; anything else goes
-// to slow. It uses hB and changes the flags.
-func (t *translator) within(ti *tinst, g uint8, size int, write bool, slow func(cc uint8)) {
+// within looks up the guest address in register g, where the elements of a
+// repeated STOS or MOVS go to or come from: hA has where in its page the
+// address is, and hB the host's address. A page that is not in the table is
+// looked for. It changes the flags.
+func (t *translator) within(ti *tinst, g uint8, write bool) {
 	tag := int32(tlbOff)
 	if write {
 		tag += 8
 	}
-	scale := uint8(map[int]uint8{1: 0, 2: 1, 4: 2, 8: 3}[size])
 	t.mov(true, hA, xr(g))
 	t.mov(true, hB, xr(hA))
 	t.shr(true, hB, 7)
 	t.aluImm(aluAnd, false, xr(hB), (tlbSize-1)<<5)
 	t.alu(aluXor, true, hA, xmi(hSt, hB, 0, tag))
-	// Where in the page it starts, if the page is the entry's: else the
-	// engine looks for the page. And then where it ends.
 	t.aluImm(aluCmp, true, xr(hA), 1<<12)
 	t.addLate(late{kind: lateMiss, at: t.jcc(ccAE), k: t.n, off: ti.off, resume: t.resume,
 		size: 1, write: write, wrapped: true})
-	t.lea(true, hA, xmi(hA, hRCX, scale, 0))
-	t.aluImm(aluCmp, true, xr(hA), 1<<12)
-	slow(ccA)
-	t.mov(true, hA, xmi(hSt, hB, 0, tlbOff+16))
-	t.alu(aluSub, true, hA, xmi(hSt, hB, 0, tag))
-	t.alu(aluAdd, true, hA, xr(g))
+	t.mov(true, hB, xmi(hSt, hB, 0, tlbOff+16))
+	t.alu(aluAdd, true, hB, xr(hA))
 }
 
-// rep translates a repeated STOS or MOVS that stays in the pages it starts
-// in: the host's own instruction then runs on the host's addresses. The
-// direction flag is clear whenever translated code runs. A count of zero,
-// one that leaves a page, and a page that is not in the table are the
-// interpreter's.
+// room turns where in its page an element starts, in hA, into how many
+// elements of 1<<scale bytes the page has from there on. None, for an
+// element that spans two pages, goes to step.
+func (t *translator) room(scale uint8, step func(at int)) {
+	t.aluImm(aluXor, true, xr(hA), 1<<12-1)
+	t.aluImm(aluAdd, true, xr(hA), 1)
+	if scale != 0 {
+		t.shr(true, hA, scale)
+		step(t.jcc(ccE))
+	}
+}
+
+// rep translates a repeated STOS or MOVS a page at a time: the host's own
+// instruction runs on the host's addresses for as many elements as the
+// pages that RDI and RSI are in have, and then again from the next page.
+// Each page after the first costs the budget an instruction, as the
+// interpreter counts it. The direction flag is clear whenever translated
+// code runs. A count of zero, an element that spans two pages, and the end
+// of the budget are the interpreter's; a page that is not in the table is
+// looked for, with the registers as far as the instruction got.
 func (t *translator) rep(ti *tinst) {
 	p := &ti.p
-	size := int(ti.info.size)
-	scale := uint8(map[int]uint8{1: 0, 2: 1, 4: 2, 8: 3}[size])
+	scale := uint8(bits.TrailingZeros8(ti.info.size))
 	move := p.op == 0xa4 || p.op == 0xa5
-	slow := func(cc uint8) {
-		t.addLate(late{kind: lateStep, at: t.jcc(cc), k: t.n, off: ti.off, wrapped: true})
+	step := func(at int) {
+		t.addLate(late{kind: lateStep, at: at, k: t.n, off: ti.off, wrapped: true})
 	}
 	t.wrap()
-	// From one element to a page of them.
-	t.lea(true, hB, xm(hRCX, -1))
-	t.aluImm(aluCmp, true, xr(hB), int32(1<<12/size))
-	slow(ccAE)
-	t.within(ti, hRDI, size, true, slow)
+	t.testImm(hRCX, -1)
+	step(t.jcc(ccE))
+	page := len(t.b)
+	t.within(ti, hRDI, true)
+	t.movTo(true, slot(slotAux), hB)
+	t.room(scale, step)
 	if move {
-		t.movTo(true, slot(slotAux), hA)
-		t.within(ti, hRSI, size, false, slow)
+		t.movTo(true, slot(slotRCX), hA)
+		t.within(ti, hRSI, false)
+		t.room(scale, step)
+		t.alu(aluCmp, true, hA, slot(slotRCX))
+		t.cmov(ccA, hA, slot(slotRCX))
+	}
+	t.alu(aluCmp, true, hA, xr(hRCX))
+	t.cmov(ccA, hA, xr(hRCX))
+	// The host's RCX takes how many elements, and slotRCX what is left
+	// after them. The host's RDI and RSI take the host's addresses, and
+	// slotAux and hB the guest's past the elements.
+	t.alu(aluSub, true, hRCX, xr(hA))
+	t.movTo(true, slot(slotRCX), hRCX)
+	t.mov(true, hRCX, xr(hA))
+	t.lea(true, hA, xmi(hRDI, hRCX, scale, 0))
+	t.mov(true, hRDI, slot(slotAux))
+	t.movTo(true, slot(slotAux), hA)
+	if move {
+		t.lea(true, hA, xmi(hRSI, hRCX, scale, 0))
+		t.mov(true, hRSI, xr(hB))
+		t.mov(true, hB, xr(hA))
 	}
 	t.unwrap()
-	// The host's registers take the host's addresses, and afterwards the
-	// guest's again, past what was filled or copied.
-	t.lea(true, hC, xmi(hRDI, hRCX, scale, 0))
-	if move {
-		t.lea(true, hB, xmi(hRSI, hRCX, scale, 0))
-		t.mov(true, hRSI, xr(hA))
-		t.mov(true, hRDI, slot(slotAux))
-	} else {
-		t.mov(true, hRDI, xr(hA))
-	}
 	t.same(p)
-	t.mov(true, hRDI, xr(hC))
+	t.mov(true, hRDI, slot(slotAux))
 	if move {
 		t.mov(true, hRSI, xr(hB))
 	}
+	t.mov(true, hRCX, slot(slotRCX))
+	done := t.jrcxz()
+	// The next page.
+	t.wrap()
+	t.aluImm(aluSub, true, slot(slotBudget), 1)
+	step(t.jcc(ccS))
+	if t.e.c.shared {
+		t.mov(true, hB, slot(slotIRQ))
+		t.aluImm(aluCmp, false, xm(hB, 0), 0)
+		step(t.jcc(ccNE))
+	}
+	at := t.jmp()
+	le.PutUint32(t.b[at:], uint32(page-at-4))
+	t.bind8(done)
 }
 
 // one translates instruction ti. end says that the block ends with it.
