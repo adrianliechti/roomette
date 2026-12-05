@@ -2,8 +2,7 @@
 // that the guest mounts and uses as it uses a disk's, while the host's
 // programs go on using the same files.
 //
-//	root, err := os.OpenRoot("/home/me")
-//	home := virtiofs.NewDir(root)
+//	home, err := virtiofs.NewDir("/home/me")
 //	roomette.Run(ctx, roomette.Config{
 //		Shares: []roomette.Share{{Tag: "home", FS: home}},
 //		...
@@ -21,8 +20,8 @@
 // from the host's file.
 //
 // What a share serves is an FS, which names files by their paths. Dir is
-// the FS of a directory of the host, by its os.Root, and FromFS that of any
-// fs.FS, for a guest that only reads: files that the program embeds, an
+// the FS of a directory of the host, and FromFS that of any fs.FS, for a
+// guest that only reads: files that the program embeds, an
 // archive, a map of files in memory. A program with files of another kind,
 // or that wants a share to be more or less than a directory is, implements
 // FS, or wraps a Dir and changes what it answers.

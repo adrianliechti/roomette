@@ -13,15 +13,11 @@ import (
 func newDir(t *testing.T) (*Dir, string) {
 	t.Helper()
 	path := t.TempDir()
-	root, err := os.OpenRoot(path)
+	d, err := NewDir(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := NewDir(root)
-	t.Cleanup(func() {
-		d.Close()
-		root.Close()
-	})
+	t.Cleanup(func() { d.Close() })
 	d.Owner = Owner{UID: 1000, GID: 1000}
 	return d, path
 }

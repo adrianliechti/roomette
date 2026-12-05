@@ -46,13 +46,10 @@ func main() {
 	memory := flag.Int64("memory", 0, fmt.Sprintf("guest memory in MiB, from %d to %d (0: %d)", roomette.MinMemory>>20, roomette.MaxMemory>>20, roomette.DefaultMemory>>20))
 	flag.Parse()
 
-	// The guest has what the root gives, and nothing outside it.
-	root, err := os.OpenRoot(*dir)
+	files, err := virtiofs.NewDir(*dir)
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer root.Close()
-	files := virtiofs.NewDir(root)
 	defer files.Close()
 	// The guest's root owns the files, and changes none of them.
 	files.Owner = virtiofs.Owner{UID: 0, GID: 0}

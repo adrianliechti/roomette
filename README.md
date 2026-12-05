@@ -156,11 +156,10 @@ A stream moves about 1.8 GiB/s from the guest to the host and 1.5 to 2.3 GiB/s t
 
 ## Shared directories
 
-A share is a file system of the host that the guest mounts. `virtiofs.NewDir` makes one of a directory, by its `os.Root`:
+A share is a file system of the host that the guest mounts. `virtiofs.NewDir` makes one of a directory:
 
 ```go
-root, err := os.OpenRoot("/home/me")
-home := virtiofs.NewDir(root)
+home, err := virtiofs.NewDir("/home/me")
 home.Owner = virtiofs.Owner{UID: 1000, GID: 1000}
 
 err = roomette.Run(ctx, roomette.Config{
@@ -177,12 +176,12 @@ The guest's programs and the host's then work on the same files. The device is s
 
 `Timeout` is how long the guest's kernel trusts what the host said about a file. With 0, the default, it asks whenever a program names the file and keeps nothing of a file that no program has open: the guest sees a change by the host at once, and reads a file from the host again each time it is opened. With a second, which is what such shares of other virtual machines commonly have, it keeps what it read until the file's time or size change, and work on many files is several times faster: removing 2000 files six directories down took 0.08 s instead of 1 s.
 
-A `Dir` serves the directory with the rights of the process, and nothing outside it: it opens files through the `os.Root`, so no link leads out, and the guest's kernel resolves links itself, inside the guest. What the host's file system cannot hold of a guest's files, the `Dir` keeps in memory for as long as it is in use:
+A `Dir` serves the directory with the rights of the process, and nothing outside it: it opens files through `os.Root`, so no link leads out, and the guest's kernel resolves links itself, inside the guest. What the host's file system cannot hold of a guest's files, the `Dir` keeps in memory for as long as it is in use:
 
 - The owner. Files belong to `Owner`, except those that a guest program created as another user or gave away with `chown`.
 - FIFOs, sockets and device nodes that guest programs create. The host has an empty file for each, which `Close` removes, and the guest's kernel does the rest, as it does for those on a disk: they connect the guest's programs, not the guest and the host.
 
-`ReadOnly` refuses every change. Call `Close` after the guest and before the root's own.
+`ReadOnly` refuses every change.
 
 `virtiofs.FromFS` makes a share of any `fs.FS`, for a guest that only reads: files that the program embeds, a zip archive, files in memory, or a directory.
 

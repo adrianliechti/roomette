@@ -29,9 +29,6 @@ import (
 // the guest too, and the guest's: nothing connects a program of the guest
 // to one of the host through it.
 //
-// A Dir is one way to have a directory as an FS. FromFS is another, for a
-// guest that only reads, and takes the root's FS as it takes any fs.FS.
-//
 // The fields are for before the guest runs.
 type Dir struct {
 	// Owner is the user and group of the guest that the files belong to.
@@ -54,17 +51,25 @@ type mark struct {
 	rdev  uint32
 }
 
-// NewDir returns the FS of a directory of the host: what root gives, and
-// nothing outside it. The root stays the caller's, to close after the Dir.
-func NewDir(root *os.Root) *Dir { return &Dir{root: root} }
+// NewDir returns the FS of a directory of the host. Close it after the
+// guest.
+func NewDir(path string) (*Dir, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(abs)
+	if err != nil {
+		return nil, err
+	}
+	return &Dir{root: root}, nil
+}
 
-// Close takes from the directory the empty files that stood for the guest's
-// FIFOs, sockets and devices: without the guest they are nothing, and a
-// guest that comes after would find plain files. It is for after the guest,
-// and before the root is closed.
+// Close lets go of the directory, and takes from it the empty files that
+// stood for the guest's FIFOs, sockets and devices: without the guest they
+// are nothing, and a guest that comes after would find plain files.
 func (d *Dir) Close() error {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	for name, m := range d.marks {
 		if m.typ == 0 {
 			continue
@@ -75,7 +80,8 @@ func (d *Dir) Close() error {
 		}
 	}
 	d.marks = nil
-	return nil
+	d.mu.Unlock()
+	return d.root.Close()
 }
 
 // fileMode is the permission bits of a Linux mode as Go's.

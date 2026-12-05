@@ -8,8 +8,7 @@ import (
 
 // FromFS returns the files of fsys as an FS that the guest reads and cannot
 // change: what a program embeds (embed.FS), an archive (zip.Reader), files
-// that it has in memory (fstest.MapFS), a directory (os.DirFS, or an
-// os.Root's FS).
+// that it has in memory (fstest.MapFS), a directory (os.DirFS).
 //
 // The files are root's, with the modes that fsys says, or for a file
 // without one, that all may read it. Links are there if fsys has them
