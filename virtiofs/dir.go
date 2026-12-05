@@ -22,12 +22,15 @@ import (
 //     program of the guest made as another user, or gave to another with
 //     chown.
 //   - FIFOs, sockets and devices that programs of the guest make. The host
-//     has an empty file for each, and the guest's kernel does the rest, as
-//     it does for those of a disk.
+//     has an empty file for each until Close, and the guest's kernel does
+//     the rest, as it does for those of a disk.
 //
 // A FIFO, socket or device that the host has in the directory is one for
 // the guest too, and the guest's: nothing connects a program of the guest
 // to one of the host through it.
+//
+// A Dir is one way to have a directory as an FS. FromFS is another, for a
+// guest that only reads, and takes the root's FS as it takes any fs.FS.
 //
 // The fields are for before the guest runs.
 type Dir struct {
@@ -37,7 +40,6 @@ type Dir struct {
 	ReadOnly bool
 
 	root *os.Root
-	path string
 	// marks is what the guest gave files that the host's cannot hold.
 	mu    sync.RWMutex
 	marks map[string]mark
@@ -52,22 +54,29 @@ type mark struct {
 	rdev  uint32
 }
 
-// NewDir returns the FS of a directory of the host. Close it after the
-// guest.
-func NewDir(path string) (*Dir, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return nil, err
-	}
-	root, err := os.OpenRoot(abs)
-	if err != nil {
-		return nil, err
-	}
-	return &Dir{root: root, path: abs}, nil
-}
+// NewDir returns the FS of a directory of the host: what root gives, and
+// nothing outside it. The root stays the caller's, to close after the Dir.
+func NewDir(root *os.Root) *Dir { return &Dir{root: root} }
 
-// Close lets go of the directory.
-func (d *Dir) Close() error { return d.root.Close() }
+// Close takes from the directory the empty files that stood for the guest's
+// FIFOs, sockets and devices: without the guest they are nothing, and a
+// guest that comes after would find plain files. It is for after the guest,
+// and before the root is closed.
+func (d *Dir) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for name, m := range d.marks {
+		if m.typ == 0 {
+			continue
+		}
+		// Not what the host put under the name since.
+		if fi, err := d.root.Lstat(name); err == nil && fi.Mode().IsRegular() && fi.Size() == 0 {
+			d.root.Remove(name)
+		}
+	}
+	d.marks = nil
+	return nil
+}
 
 // fileMode is the permission bits of a Linux mode as Go's.
 func fileMode(mode uint32) fs.FileMode {
@@ -203,14 +212,23 @@ func (d *Dir) ReadDir(name string) ([]Entry, error) {
 	d.mu.RLock()
 	marked := len(d.marks) != 0
 	d.mu.RUnlock()
-	entries := make([]Entry, len(list))
-	for i, e := range list {
-		entries[i] = Entry{Name: e.Name(), Mode: Mode(e.Type()) & ModeType}
-		if marked && entries[i].Mode == ModeRegular {
-			if m, ok := d.mark(join(name, e.Name())); ok && m.typ != 0 {
-				entries[i].Mode = m.typ
+	entries := make([]Entry, 0, len(list))
+	for _, e := range list {
+		entry := Entry{Name: e.Name(), Mode: Mode(e.Type()) & ModeType}
+		if e.Type()&fs.ModeIrregular != 0 {
+			// Neither a file nor a directory nor a link: on Windows a
+			// junction, of which a user's profile has some that nobody
+			// may look at. What the host says nothing of is not listed.
+			if _, err := d.root.Lstat(join(name, entry.Name)); err != nil {
+				continue
 			}
 		}
+		if marked && entry.Mode == ModeRegular {
+			if m, ok := d.mark(join(name, entry.Name)); ok && m.typ != 0 {
+				entry.Mode = m.typ
+			}
+		}
+		entries = append(entries, entry)
 	}
 	return entries, nil
 }
@@ -448,7 +466,7 @@ func (d *Dir) truncate(name string, size int64) error {
 	return f.Truncate(size)
 }
 
-func (d *Dir) StatFS() (StatFS, error) { return hostStatFS(d.path) }
+func (d *Dir) StatFS() (StatFS, error) { return hostStatFS(d.root.Name()) }
 
 // A dirFile is an open file of a Dir.
 type dirFile struct {

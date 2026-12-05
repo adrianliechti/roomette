@@ -16,8 +16,9 @@ import (
 type Share struct {
 	// Tag is the share's name for the guest, of up to 36 bytes.
 	Tag string
-	// FS is the files: a directory of the host (virtiofs.NewDir), or
-	// whatever else is a virtiofs.FS.
+	// FS is the files: a directory of the host (virtiofs.NewDir of an
+	// os.Root), any fs.FS for a guest that only reads (virtiofs.FromFS),
+	// or whatever else is a virtiofs.FS.
 	FS virtiofs.FS
 	// Timeout is for how long the guest's kernel goes without asking the
 	// host again about a file that it asked about. With 0 it asks each

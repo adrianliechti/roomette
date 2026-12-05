@@ -13,11 +13,15 @@ import (
 func newDir(t *testing.T) (*Dir, string) {
 	t.Helper()
 	path := t.TempDir()
-	d, err := NewDir(path)
+	root, err := os.OpenRoot(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { d.Close() })
+	d := NewDir(root)
+	t.Cleanup(func() {
+		d.Close()
+		root.Close()
+	})
 	d.Owner = Owner{UID: 1000, GID: 1000}
 	return d, path
 }
@@ -147,6 +151,26 @@ func TestDirSpecialFiles(t *testing.T) {
 	}
 	if a := stat(t, d, "pipe"); a.Mode&ModeType != ModeRegular {
 		t.Errorf("a file in the place of the FIFO: %o", a.Mode)
+	}
+
+	// What stood for the guest's special files goes with the Dir, but not
+	// a file that the host has put in the place of one.
+	if err := d.Mknod("socket", ModeSocket|0o755, 0, d.Owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Mknod("taken", ModeFIFO|0o644, 0, d.Owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "taken"), []byte("the host's"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{"null": false, "socket": false, "pipe": true, "taken": true} {
+		if _, err := os.Lstat(filepath.Join(path, name)); (err == nil) != want {
+			t.Errorf("%s after Close: %v", name, err)
+		}
 	}
 }
 

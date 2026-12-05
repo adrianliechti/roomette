@@ -6,12 +6,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"io/fs"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/adrianliechti/roomette/virtiofs"
@@ -61,18 +63,23 @@ func guestShares(t *testing.T, cpus int, timeout time.Duration) {
 		t.Fatal(err)
 	}
 
-	home, err := virtiofs.NewDir(dir)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer root.Close()
+	home := virtiofs.NewDir(root)
 	defer home.Close()
 	home.Owner = virtiofs.Owner{UID: 1000, GID: 1000}
-	readonly, err := virtiofs.NewDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer readonly.Close()
+	readonly := virtiofs.NewDir(root)
 	readonly.ReadOnly = true
+	// Files that are not on a disk at all.
+	memory := fstest.MapFS{
+		"motd":         {Data: []byte("from the host's memory\n"), Mode: 0o644},
+		"bin/hello":    {Data: []byte("#!/bin/busybox sh\necho \"ran from memory\"\n"), Mode: 0o755},
+		"data/big":     {Data: big[:3<<20+77]},
+		"data/current": {Data: []byte("big"), Mode: fs.ModeSymlink},
+	}
 
 	// The guest asks the host to change a file, and reads the change.
 	sockets := vsock.New()
@@ -177,6 +184,16 @@ busybox head -n1 /ro/hello.txt
 (echo no >> /ro/hello.txt) 2>/dev/null || echo "read-only: append"
 busybox rm /ro/hello.txt 2>/dev/null || echo "read-only: rm"
 
+# Files of the host's memory.
+busybox mkdir -p /mem
+busybox mount -t virtiofs memory /mem
+busybox cat /mem/motd
+/mem/bin/hello
+echo "memory: $(busybox ls /mem | busybox tr '\n' ' ')$(busybox readlink /mem/data/current) $(busybox stat -c '%u:%g %a' /mem/bin/hello)"
+echo "memory big: $(busybox sha256sum < /mem/data/current | busybox cut -d' ' -f1)"
+(echo no > /mem/motd) 2>/dev/null || echo "memory: read-only"
+busybox umount /mem
+
 # Mounted again, the share is as it was left.
 busybox sync
 cd /
@@ -187,7 +204,8 @@ busybox umount /mnt /ro
 exec busybox poweroff -f
 `
 	err = Run(ctx, Config{Kernel: Bundle, CPUs: cpus, Sockets: sockets, Console: &output, InitFiles: map[string][]byte{"init": []byte(init)},
-		Shares: []Share{{Tag: "home", FS: home, Timeout: timeout}, {Tag: "readonly", FS: readonly, Timeout: timeout}}})
+		Shares: []Share{{Tag: "home", FS: home, Timeout: timeout}, {Tag: "readonly", FS: readonly, Timeout: timeout},
+			{Tag: "memory", FS: virtiofs.FromFS(memory), Timeout: timeout}}})
 	if err != nil {
 		t.Fatalf("%v\n%s", err, output.String())
 	}
@@ -219,6 +237,11 @@ exec busybox poweroff -f
 		"read-only: new\n",
 		"read-only: append\n",
 		"read-only: rm\n",
+		"from the host's memory\n",
+		"ran from memory\n",
+		"memory: bin data motd big 0:0 755\n",
+		"memory big: " + sum(big[:3<<20+77]) + "\n",
+		"memory: read-only\n",
 		"again: from \n",
 	} {
 		if !strings.Contains(console, want) {
