@@ -1,0 +1,257 @@
+package virtiofs
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+)
+
+func newDir(t *testing.T) (*Dir, string) {
+	t.Helper()
+	path := t.TempDir()
+	d, err := NewDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	d.Owner = Owner{UID: 1000, GID: 1000}
+	return d, path
+}
+
+func stat(t *testing.T, d *Dir, name string) Attr {
+	t.Helper()
+	a, err := d.Stat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// The host's files have what the host says of them and the Dir's owner;
+// what a program of the guest makes or gives away has the owner it was
+// given, wherever a rename takes it.
+func TestDirOwners(t *testing.T) {
+	d, path := newDir(t)
+	if err := os.WriteFile(filepath.Join(path, "host"), []byte("data"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	a := stat(t, d, "host")
+	if a.UID != 1000 || a.GID != 1000 || a.Size != 4 || a.Mode&ModeType != ModeRegular {
+		t.Fatalf("a file of the host: %+v", a)
+	}
+	if runtime.GOOS != "windows" && a.Mode&0o777 != 0o640 {
+		t.Errorf("mode %o", a.Mode)
+	}
+	if err := d.Mkdir("dir", 0o755, Owner{UID: 0, GID: 0}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := d.Create("dir/file", WriteOnly, 0o600, Owner{UID: 7, GID: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, err := d.Create("dir/file", WriteOnly, 0o600, Owner{}); errno(err) != EEXIST {
+		t.Errorf("a second create: %v", err)
+	}
+	uid := uint32(42)
+	if err := d.SetAttr("host", nil, SetAttr{UID: &uid}); err != nil {
+		t.Fatal(err)
+	}
+	if a := stat(t, d, "host"); a.UID != 42 || a.GID != 1000 {
+		t.Errorf("after chown: %d:%d", a.UID, a.GID)
+	}
+	if err := d.Rename("dir", "moved", 0); err != nil {
+		t.Fatal(err)
+	}
+	if a := stat(t, d, "moved"); a.UID != 0 || a.Mode&ModeType != ModeDir {
+		t.Errorf("the directory after its rename: %+v", a)
+	}
+	if a := stat(t, d, "moved/file"); a.UID != 7 || a.GID != 8 {
+		t.Errorf("the file after its directory's rename: %d:%d", a.UID, a.GID)
+	}
+	if err := d.Link("moved/file", "link"); err != nil {
+		t.Fatal(err)
+	}
+	if a := stat(t, d, "link"); a.UID != 7 {
+		t.Errorf("another name of the file: %d", a.UID)
+	}
+	// Back to the Dir's owner, a file has no mark.
+	uid, gid := uint32(1000), uint32(1000)
+	for _, name := range []string{"host", "moved/file", "link"} {
+		if err := d.SetAttr(name, nil, SetAttr{UID: &uid, GID: &gid}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.Unlink("moved/file"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Rmdir("moved"); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.marks) != 0 {
+		t.Errorf("marks left: %v", d.marks)
+	}
+	if _, err := d.Stat("moved"); !errors.Is(err, fs.ErrNotExist) || errno(err) != ENOENT {
+		t.Errorf("a file that is gone: %v", err)
+	}
+}
+
+// A FIFO, socket or device of the guest is an empty file of the host, and
+// what it is for as long as the Dir is.
+func TestDirSpecialFiles(t *testing.T) {
+	d, path := newDir(t)
+	if err := d.Mknod("fifo", ModeFIFO|0o644, 0, d.Owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Mknod("null", ModeChar|0o666, 1<<8|3, d.Owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Mknod("plain", ModeRegular|0o644, 0, d.Owner); err != nil {
+		t.Fatal(err)
+	}
+	if a := stat(t, d, "fifo"); a.Mode&ModeType != ModeFIFO {
+		t.Errorf("the FIFO's mode: %o", a.Mode)
+	}
+	if a := stat(t, d, "null"); a.Mode&ModeType != ModeChar || a.Rdev != 1<<8|3 {
+		t.Errorf("the device: %o %x", a.Mode, a.Rdev)
+	}
+	if fi, err := os.Lstat(filepath.Join(path, "fifo")); err != nil || !fi.Mode().IsRegular() {
+		t.Errorf("the host's file for the FIFO: %v", err)
+	}
+	entries, err := d.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	types := map[string]uint32{}
+	for _, e := range entries {
+		types[e.Name] = e.Mode
+	}
+	if len(types) != 3 || types["fifo"] != ModeFIFO || types["null"] != ModeChar || types["plain"] != ModeRegular {
+		t.Errorf("the directory: %v", types)
+	}
+	if err := d.Rename("fifo", "pipe", RenameNoReplace); err != nil {
+		t.Fatal(err)
+	}
+	if a := stat(t, d, "pipe"); a.Mode&ModeType != ModeFIFO {
+		t.Errorf("the FIFO after its rename: %o", a.Mode)
+	}
+	if err := d.Rename("pipe", "null", RenameNoReplace); errno(err) != EEXIST {
+		t.Errorf("a rename that is not to replace: %v", err)
+	}
+	if err := d.Rename("plain", "pipe", 0); err != nil {
+		t.Fatal(err)
+	}
+	if a := stat(t, d, "pipe"); a.Mode&ModeType != ModeRegular {
+		t.Errorf("a file in the place of the FIFO: %o", a.Mode)
+	}
+}
+
+// What a guest's program does with files: read, write, truncate, times,
+// links that are never followed, and a share that is not to be written.
+func TestDirFiles(t *testing.T) {
+	d, path := newDir(t)
+	f, err := d.Create("file", ReadWrite, 0o644, d.Owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("hello, world"), 0); err != nil {
+		t.Fatal(err)
+	}
+	size := uint64(5)
+	if err := d.SetAttr("file", f, SetAttr{Size: &size}); err != nil {
+		t.Fatal(err)
+	}
+	// A file without a name goes on through what is open.
+	if err := d.Unlink("file"); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skip("an open file that Windows does not remove:", err)
+		}
+		t.Fatal(err)
+	}
+	buf := make([]byte, 16)
+	if n, _ := f.ReadAt(buf, 0); string(buf[:n]) != "hello" {
+		t.Errorf("read %q", buf[:n])
+	}
+	if a, err := f.(interface{ Stat() (Attr, error) }).Stat(); err != nil || a.Size != 5 || a.UID != 1000 {
+		t.Errorf("the open file: %+v, %v", a, err)
+	}
+	size = 2
+	if err := d.SetAttr("", f, SetAttr{Size: &size}); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := f.ReadAt(buf, 0); n != 2 {
+		t.Errorf("%d bytes after the truncation", n)
+	}
+	f.Close()
+
+	if err := os.WriteFile(filepath.Join(path, "target"), []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Symlink("target", "link", d.Owner); err != nil {
+		t.Skip("no links on this host:", err)
+	}
+	if target, err := d.Readlink("link"); err != nil || target != "target" {
+		t.Errorf("the link: %q, %v", target, err)
+	}
+	if a := stat(t, d, "link"); a.Mode&ModeType != ModeSymlink {
+		t.Errorf("the link's mode: %o", a.Mode)
+	}
+	// A change of the link's time or mode is not one of the file's.
+	when, mode := time.Unix(1000000000, 0), uint32(0o600)
+	if err := d.SetAttr("link", nil, SetAttr{Mtime: &when, Mode: &mode}); err != nil {
+		t.Fatal(err)
+	}
+	if a := stat(t, d, "target"); a.Mtime.Equal(when) || runtime.GOOS != "windows" && a.Mode&0o777 != 0o644 {
+		t.Errorf("the file behind the link changed: %+v", a)
+	}
+	if err := d.SetAttr("target", nil, SetAttr{Mtime: &when}); err != nil {
+		t.Fatal(err)
+	}
+	if a := stat(t, d, "target"); !a.Mtime.Equal(when) {
+		t.Errorf("the file's time: %v", a.Mtime)
+	}
+	// What is not a regular file is not opened.
+	if err := d.Mkdir("dir", 0o755, d.Owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Open("dir", ReadOnly); err == nil {
+		t.Error("a directory opened as a file")
+	}
+	if _, err := d.ReadDir("target"); err == nil {
+		t.Error("a file read as a directory")
+	}
+	if err := d.Rmdir("dir"); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := d.StatFS(); err != nil || s.Blocks == 0 {
+		t.Errorf("the file system: %+v, %v", s, err)
+	}
+
+	d.ReadOnly = true
+	f, err = d.Open("target", ReadOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if n, _ := f.ReadAt(buf, 0); string(buf[:n]) != "data" {
+		t.Errorf("read %q", buf[:n])
+	}
+	for what, err := range map[string]error{
+		"open to write": func() error { _, err := d.Open("target", ReadWrite); return err }(),
+		"truncate":      func() error { _, err := d.Open("target", ReadOnly|Truncate); return err }(),
+		"create":        func() error { _, err := d.Create("new", WriteOnly, 0o644, d.Owner); return err }(),
+		"mkdir":         d.Mkdir("new", 0o755, d.Owner),
+		"unlink":        d.Unlink("target"),
+		"rename":        d.Rename("target", "other", 0),
+		"chmod":         d.SetAttr("target", nil, SetAttr{Mode: &mode}),
+		"symlink":       d.Symlink("target", "other", d.Owner),
+	} {
+		if errno(err) != EROFS {
+			t.Errorf("%s in a share that is not to be written: %v", what, err)
+		}
+	}
+}

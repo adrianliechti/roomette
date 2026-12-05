@@ -18,11 +18,23 @@ const irqVirtio = 1 << 10
 const maxDevices = 32
 
 // virtioDevices is the guest's virtio devices in the order that the kernel
-// finds them in: its sockets.
+// finds them in: its sockets, then a file system for each share.
 func virtioDevices(c Config) ([]virtio.Device, error) {
 	var devices []virtio.Device
 	if c.Sockets != nil {
 		devices = append(devices, c.Sockets.Virtio())
+	}
+	tags := map[string]bool{}
+	for _, s := range c.Shares {
+		dev, err := s.device()
+		if err != nil {
+			return nil, err
+		}
+		if tags[s.Tag] {
+			return nil, fmt.Errorf("roomette: two shares with the tag %q", s.Tag)
+		}
+		tags[s.Tag] = true
+		devices = append(devices, dev)
 	}
 	if len(devices) > maxDevices {
 		return nil, fmt.Errorf("roomette: %d virtio devices: the kernel has room for %d", len(devices), maxDevices)

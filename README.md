@@ -63,6 +63,8 @@ hello from Linux 7.3.7+ aarch64
 | `Console` | Receives the guest console: the kernel log and whatever PID 1 prints. |
 | `Disks` | Files attached as block devices `/dev/wda`, `/dev/wdb` and so on. |
 | `Network` | An optional private network from `NewNetwork`. |
+| `Sockets` | The guest's `AF_VSOCK` sockets, from `vsock.New`: streams between guest programs and this process with no network between them. See [Sockets](#sockets). |
+| `Shares` | File systems of the host, such as a directory, that the guest mounts with `mount -t virtiofs`. See [Shared directories](#shared-directories). |
 | `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 128 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory. The kernel touches about 1.5 % of them when it boots, for its record of every page: 2 GiB and a second for a guest of 128 GiB. |
 | `CPUs` | How many CPUs the guest has, from 1 to 16. 0 means 1. Each one is a thread of the host, and guest programs run on all of them at once. See [the limitations](#limitations) for what takes turns instead. |
 
@@ -81,6 +83,8 @@ Run one with `go run ./examples/hello`. Each takes `-memory`, the guest's memory
 | [hello](examples/hello) | The smallest guest: one script that replaces `/init`. |
 | [amd64](examples/amd64) | A static x86-64 Linux executable with arguments, on either host. |
 | [network](examples/network) | A host service that the guest calls, and a guest port published on the host. |
+| [sockets](examples/sockets) | The same two directions over `AF_VSOCK` sockets, with no network in the guest. |
+| [share](examples/share) | A directory of the host, mounted in the guest. |
 | [debian](examples/debian) | Debian with a persistent disk, running a command. |
 | [bench](examples/bench) | Fixed CPU, process switch, memory and disk workloads, timed. |
 | [browser](examples/browser) | The base shell in a web page: the browser's WebAssembly engine runs the kernel and the guest's code (Chrome or Edge, for JSPI). |
@@ -120,6 +124,67 @@ Run `file ./app` on the host to see a program's format and target. A static ELF 
 
 The network stack logs through logrus at info level. Call `logrus.SetLevel(logrus.WarnLevel)` to quiet it.
 
+## Sockets
+
+`vsock.New` gives the guest `AF_VSOCK` sockets: streams between a guest program and this process. They need no network device, no address and no configuration in the guest, and they work before the guest has a network, or without one.
+
+```go
+sockets := vsock.New()
+ln, err := sockets.Listen(1024) // before the guest boots: nothing is missed
+
+go roomette.Run(ctx, roomette.Config{Kernel: roomette.Bundle, Sockets: sockets})
+
+conn, err := ln.Accept()              // a guest program connected to port 1024
+conn, err = sockets.Dial(ctx, 5000)   // a guest program listens on port 5000
+```
+
+- `Listen(port)` opens a port of the host, which is context ID 2 for the guest. Port 0 picks a free one.
+- `Dial(ctx, port)` connects to a port that a guest program listens on. It waits for the guest's kernel to find the device, and fails at once if nothing listens. A guest that starts a service later tells the host by connecting to it first.
+- A stream is a `net.Conn` with deadlines, `CloseRead` and `CloseWrite`. A stream ends with the guest; the listeners stay for the next guest.
+
+The device is standard virtio-vsock, which the kernel's own driver serves, so any program that speaks `AF_VSOCK` works: `socat`, `ncat --vsock`, systemd socket units and OpenSSH. For the programs that do not, `kwbox` in the initramfs opens the sockets:
+
+| Command | Does |
+| --- | --- |
+| `kwbox vsock open FD[,FD...]=PORT... -- PROGRAM [ARG...]` | Connects file descriptors to ports of the host, then runs the program: `kwbox vsock open 0,1=1024 2=1025 -- sh` is a shell whose input and output are one stream and whose errors are another. |
+| `kwbox vsock listen [-d] PORT -- PROGRAM [ARG...]` | Runs the program for each stream that the host opens to the port, with the stream as its input and output. |
+| `kwbox vsock forward [-d] PORT` | Relays each stream to a TCP port of the guest's loopback, which the stream names in its first line: the host writes `8080\n` and then talks to the guest's port 8080. |
+
+With `-d` the command returns once the port listens and serves in the background.
+
+A stream moves about 1.8 GiB/s from the guest to the host and 1.5 to 2.3 GiB/s the other way, measured on a 4-core x86-64 host, where TCP through the user-mode network moves about 130 and 80 MiB/s.
+
+## Shared directories
+
+A share is a file system of the host that the guest mounts. `virtiofs.NewDir` makes one of a directory:
+
+```go
+home, err := virtiofs.NewDir("/home/me")
+home.Owner = virtiofs.Owner{UID: 1000, GID: 1000}
+
+err = roomette.Run(ctx, roomette.Config{
+	Kernel: roomette.Bundle,
+	Shares: []roomette.Share{{Tag: "home", FS: home, Timeout: time.Second}},
+})
+```
+
+```sh
+mount -t virtiofs home /mnt
+```
+
+The guest's programs and the host's then work on the same files. The device is standard virtio-fs, and the guest's kernel treats the share as it treats any FUSE file system: with its page cache, `mmap`, programs that run from it, and its own permission checks against the modes and owners that the host reports.
+
+`Timeout` is how long the guest's kernel trusts what the host said about a file. With 0, the default, it asks whenever a program names the file and keeps nothing of a file that no program has open: the guest sees a change by the host at once, and reads a file from the host again each time it is opened. With a second, which is what such shares of other virtual machines commonly have, it keeps what it read until the file's time or size change, and work on many files is several times faster: removing 2000 files six directories down took 0.08 s instead of 1 s.
+
+A `Dir` serves the directory with the rights of the process, and nothing outside it: it opens files through `os.Root`, so no link leads out, and the guest's kernel resolves links itself, inside the guest. What the host's file system cannot hold of a guest's files, the `Dir` keeps in memory for as long as it is in use:
+
+- The owner. Files belong to `Owner`, except those that a guest program created as another user or gave away with `chown`.
+- FIFOs, sockets and device nodes that guest programs create. The host has an empty file for each, and the guest's kernel does the rest, as it does for those on a disk: they connect the guest's programs, not the guest and the host.
+
+`ReadOnly` refuses every change. Anything else that can answer for files by their paths is a share too: implement `virtiofs.FS`, or embed a `Dir` and change what it answers.
+
+A request is served on the guest CPU that makes it, in the guest's memory: a read fills the guest's pages straight from the host's file. A large file that the host has in memory reads and writes at about 1.2 GiB/s, and a request for a file's attributes takes about 20 µs, of which the host has 2. A share has no extended attributes, and file locks hold among the guest's programs only. On Windows a file's mode is what Windows keeps of it: whether it may be written.
+
 ## Disks
 
 The Debian example uses the `debian.erofs` image that [mola](https://github.com/adrianliechti/mola) builds ([examples/debian/main.go](examples/debian/main.go)). It downloads the image from mola's main branch on first use and attaches it read-only as the first disk.
@@ -145,6 +210,7 @@ Each disk has a thread of its own for reads and writes of more than 64 KiB and f
 | Layer | What Roomette does |
 | --- | --- |
 | Kernel execution | [`internal/kernel`](internal/kernel) compiles the kernel's WebAssembly to native code, provides linear memory, switches kernel stacks and implements the host calls for clocks, console, disk I/O and networking. Networking uses gVisor through gvisor-tap-vsock. |
+| Virtio devices | Sockets and shares are standard virtio devices, which the kernel's stock virtio-vsock and virtio-fs drivers serve. [`internal/virtio`](internal/virtio) is the host's side of the transport: the devices' registers as host calls, and their queues, which are rings in the guest's memory that [`vsock`](vsock) and [`virtiofs`](virtiofs) read and fill in place. Every guest CPU calls the host for a device, and is interrupted for what the device did for it. |
 | Guest CPUs | [`internal/a64`](internal/a64) and [`internal/x64`](internal/x64) translate AArch64 and x86-64 user code to ARM64 or x86-64 host code. Each has a Go interpreter for whatever its translators hand back. Both reach the guest's memory through the kernel's page tables with [`internal/mmu`](internal/mmu). In a browser, their `wasm` subpackages translate to WebAssembly instead, for the runtime in [`internal/wasm`](internal/wasm). |
 | User MMU | Roomette walks each address space's four-level page tables, checks user permissions, caches translations and reports faults. Linux owns the tables, maps pages, does copy-on-write and handles the faults. |
 | Linux and boot | [`tools/kernel`](tools/kernel) holds the `arch/wasm` port and other Linux patches, the CPU ABI and adapter, the initramfs, the disk template and the bundle writer. Upstream Linux supplies system calls, processes, signals, scheduling, file systems and TCP/IP. |
@@ -153,7 +219,10 @@ Each disk has a thread of its own for reads and writes of more than 64 KiB and f
 
 ```
 roomette            Run and its configuration; the devices, the disk, the network
+vsock/              the guest's AF_VSOCK sockets: the virtio-vsock device, listeners and streams
+virtiofs/           shares: the virtio-fs device, its FUSE server, and a directory of the host
 internal/
+  virtio/           the virtio transport's host side: the bus and the queues
   kernel/           the kernel on a native host: its module read, compiled to host code, run
   a64/  x64/        a guest CPU each: the interpreter, the translators to host code (engine*, translate_*)
     wasm/           its translator to WebAssembly
@@ -235,6 +304,7 @@ The kernel command line takes `kw.isa=` and `kw.x86isa=` to offer guests fewer f
 - A guest offered fewer features than the bundle has (`kw.x86isa`) runs its x86-64 code on the interpreter alone. With `kw.isa`, one that lacks a floating-point extension or one of the eight ARMv8.0 optional extensions runs its AArch64 code on the interpreter alone; the others can be turned off one by one.
 - Translated SSE code on ARM64 hosts takes floating-point exceptions from FPSR, which also reports a denormal input where x86-64 does not. A host without FEAT_AFP, such as Apple M1 or Graviton 2, reports no denormal input at all, and may report an invalid operation that x86-64 does not where a fused multiply-add's result is a NaN.
 - Flags that nothing reads any more may differ in a signal handler's context from what the processor would have left. Code the kernel writes into a page is seen when the kernel flushes the mapping, as it does for `ptrace`, but not after a plain `read` into memory that code already ran from.
+- A share serves a request on the guest CPU that makes it, and that CPU waits for the host's file system: a directory on a slow drive holds it for as long.
 - A system call crosses from compiled kernel code into Go and from there into translated code, and back, so code that makes many system calls runs slower.
 - An x86-64 host has fewer registers to spare than an AArch64 guest uses, so most AArch64 guest registers live in memory there.
 - AVX-512 (x86-64-v4) and SVE, SME and MTE are not implemented.

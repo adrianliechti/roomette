@@ -1,0 +1,959 @@
+package virtiofs
+
+import (
+	"bytes"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/adrianliechti/roomette/internal/virtio"
+)
+
+// The device's queues: one that the kernel's driver sends through what must
+// not wait behind the rest, which is what it forgets, and one for requests.
+const (
+	queueForget = iota
+	queueRequests
+)
+
+// device is the virtio-fs device, and the FUSE server that the guest's
+// kernel reaches through it.
+//
+// A CPU of the guest that adds a request to a queue notifies the device and
+// gets its answer before the notification returns (Kick): the server works
+// on the guest's CPUs, on as many as have requests, and what a request
+// reads or writes it reads or writes in the guest's memory.
+type device struct {
+	tag     string
+	fs      FS
+	timeout time.Duration
+
+	queues []*virtio.Queue
+	chains sync.Pool
+
+	// tree keeps a rename, which changes what many files are called, apart
+	// from everything else that calls a file by its path.
+	tree sync.RWMutex
+	// mu is for the nodes and the handles.
+	mu         sync.Mutex
+	root       *node
+	nodes      map[uint64]*node
+	handles    map[uint64]*handle
+	nextNode   uint64
+	nextHandle uint64
+}
+
+func (d *device) init(tag string, fs FS, o Options) {
+	d.tag, d.fs, d.timeout = tag, fs, o.Timeout
+	d.chains.New = func() any { return new(virtio.Chain) }
+	d.reset()
+}
+
+func (d *device) ID() uint32       { return virtio.IDFS }
+func (d *device) Features() uint64 { return 0 }
+
+// Config is the tag, and after it how many queues there are for requests.
+func (d *device) Config(offset uint32, p []byte) {
+	var config [40]byte
+	copy(config[:36], d.tag)
+	le.PutUint32(config[36:], 1)
+	if offset < uint32(len(config)) {
+		copy(p, config[offset:])
+	}
+}
+
+// Queues: a request has a buffer for each of its pages, and the driver
+// keeps the requests that find the queue full for later.
+func (d *device) Queues() []uint16 { return []uint16{64, 512} }
+
+func (d *device) Start(_ uint64, queues []*virtio.Queue, _ func()) { d.queues = queues }
+
+// Serve has nothing to do: no request outlives the notification of it.
+func (d *device) Serve() {}
+
+// Stop closes what the guest had open: it is gone, or let go of the device.
+func (d *device) Stop() {
+	d.queues = nil
+	d.clear()
+}
+
+// clear closes the guest's files and forgets what the guest knew.
+func (d *device) clear() {
+	for _, h := range d.reset() {
+		if h.file != nil {
+			h.file.Close()
+		}
+	}
+}
+
+// Kick answers the requests of a queue.
+func (d *device) Kick(i int) {
+	if i >= len(d.queues) {
+		return
+	}
+	q := d.queues[i]
+	c := d.chains.Get().(*virtio.Chain)
+	for q.Pop(c) {
+		q.Push(c.Head, d.serve(c))
+		q.Interrupt()
+	}
+	d.chains.Put(c)
+}
+
+// A request is one of the kernel's, while the server answers it.
+type request struct {
+	d *device
+	inHeader
+	// args is what follows the header, short of a write's data, which is
+	// data: the guest's pages.
+	args []byte
+	data [][]byte
+	// in is where the answer goes.
+	in [][]byte
+	// out is room for the answers that are a structure.
+	out [entryOutSize + openOutSize]byte
+}
+
+// The most that a request has after its header, a write's data aside: two
+// names of a page each and a structure.
+const maxArgs = 3 << 12
+
+// serve answers one request and returns the answer's length.
+func (d *device) serve(c *virtio.Chain) uint32 {
+	var scratch [512]byte
+	r := request{d: d, in: c.In}
+	head := flat(c.Out, inHeaderSize, scratch[:])
+	if head == nil {
+		return 0
+	}
+	r.decode(head)
+	rest := after(c.Out, inHeaderSize)
+	size := min(virtio.Size(rest), max(int(r.length)-inHeaderSize, 0))
+	switch {
+	case r.opcode == opWrite:
+		if r.args = flat(rest, writeInSize, scratch[:]); r.args == nil {
+			return r.fail(EINVAL)
+		}
+		r.data = after(rest, writeInSize)
+	case size > maxArgs:
+		return r.fail(EINVAL)
+	default:
+		r.args = flat(rest, size, scratch[:])
+	}
+
+	switch r.opcode {
+	case opLookup:
+		return r.lookup()
+	case opForget:
+		if len(r.args) >= 8 {
+			d.forget(r.node, le.Uint64(r.args))
+		}
+		return 0
+	case opBatchForget:
+		r.batchForget()
+		return 0
+	case opGetattr:
+		return r.getattr()
+	case opSetattr:
+		return r.setattr()
+	case opReadlink:
+		return r.readlink()
+	case opSymlink:
+		return r.symlink()
+	case opMknod:
+		return r.mknod()
+	case opMkdir:
+		return r.mkdir()
+	case opUnlink, opRmdir:
+		return r.unlink()
+	case opRename:
+		return r.rename(8, 0)
+	case opRename2:
+		if len(r.args) < 16 {
+			return r.fail(EINVAL)
+		}
+		return r.rename(16, le.Uint32(r.args[8:]))
+	case opLink:
+		return r.link()
+	case opOpen:
+		return r.open()
+	case opCreate:
+		return r.create()
+	case opRead:
+		return r.read()
+	case opWrite:
+		return r.write()
+	case opRelease, opReleasedir:
+		return r.release()
+	case opFsync:
+		return r.fsync()
+	case opFsyncdir:
+		return r.reply(nil)
+	case opOpendir:
+		return r.opendir()
+	case opReaddir:
+		return r.readdir(false)
+	case opReaddirplus:
+		return r.readdir(true)
+	case opStatfs:
+		return r.statfs()
+	case opInit:
+		return r.init()
+	case opDestroy:
+		d.clear()
+		return r.reply(nil)
+	}
+	// What the server has no answer for the kernel does itself, or does
+	// without, and does not ask for again: the locks of files, the flush
+	// at each close, seeks for holes, copies of ranges, access checks,
+	// which it makes itself from the modes and owners.
+	return r.fail(ENOSYS)
+}
+
+// flat is the first n bytes of bufs as one slice: of the first buffer where
+// that has them all, else a copy, in scratch if they fit. It is nil where
+// bufs has fewer.
+func flat(bufs [][]byte, n int, scratch []byte) []byte {
+	if len(bufs) > 0 && len(bufs[0]) >= n {
+		return bufs[0][:n:n]
+	}
+	if virtio.Size(bufs) < n {
+		return nil
+	}
+	b := scratch
+	if n > len(b) {
+		b = make([]byte, n)
+	}
+	b = b[:n]
+	at := 0
+	for _, p := range bufs {
+		if at += copy(b[at:], p); at == n {
+			break
+		}
+	}
+	return b
+}
+
+// after is bufs without their first n bytes.
+func after(bufs [][]byte, n int) [][]byte {
+	for len(bufs) > 0 && n >= len(bufs[0]) {
+		n -= len(bufs[0])
+		bufs = bufs[1:]
+	}
+	if n > 0 && len(bufs) > 0 {
+		bufs[0] = bufs[0][n:]
+	}
+	return bufs
+}
+
+// span calls f with each piece of bufs between two offsets, in order, until
+// f returns false.
+func span(bufs [][]byte, from, to int, f func(p []byte) bool) {
+	at := 0
+	for _, b := range bufs {
+		lo, hi := max(from-at, 0), min(to-at, len(b))
+		at += len(b)
+		if lo < hi && !f(b[lo:hi]) {
+			return
+		}
+		if at >= to {
+			return
+		}
+	}
+}
+
+// put copies p to an offset of bufs and says whether there was room.
+func put(bufs [][]byte, offset int, p []byte) bool {
+	n := 0
+	span(bufs, offset, offset+len(p), func(b []byte) bool {
+		n += copy(b, p[n:])
+		return true
+	})
+	return n == len(p)
+}
+
+// header writes the answer's header, for an answer with n bytes after it,
+// and returns the answer's length.
+func (r *request) header(e Errno, n int) uint32 {
+	var h [outHeaderSize]byte
+	le.PutUint32(h[:], uint32(outHeaderSize+n))
+	le.PutUint32(h[4:], uint32(-int32(e)))
+	le.PutUint64(h[8:], r.unique)
+	if !put(r.in, 0, h[:]) {
+		return 0
+	}
+	return uint32(outHeaderSize + n)
+}
+
+// fail answers with an error.
+func (r *request) fail(e Errno) uint32 { return r.header(e, 0) }
+
+// reply answers with a structure, or with nothing but that it went well.
+func (r *request) reply(p []byte) uint32 {
+	if !put(r.in, outHeaderSize, p) {
+		return r.fail(EIO)
+	}
+	return r.header(0, len(p))
+}
+
+// text is the string at the start of b that a zero ends, and what follows
+// the zero.
+func text(b []byte) (string, []byte) {
+	if i := bytes.IndexByte(b, 0); i >= 0 {
+		return string(b[:i]), b[i+1:]
+	}
+	return string(b), nil
+}
+
+// owner is whom the request is made for.
+func (r *request) owner() Owner { return Owner{UID: r.uid, GID: r.gid} }
+
+// entry answers with the file under a name in a directory, which the kernel
+// knows by the answer's id from then on.
+func (r *request) entry(parent *node, name, path string) uint32 {
+	a, err := r.d.fs.Stat(path)
+	if err != nil {
+		return r.fail(errno(err))
+	}
+	n := r.d.child(parent, name, &a)
+	b := r.out[:entryOutSize]
+	putEntry(b, n.id, &a, r.d.timeout)
+	if !put(r.in, outHeaderSize, b) {
+		r.d.forget(n.id, 1)
+		return r.fail(EIO)
+	}
+	return r.header(0, len(b))
+}
+
+func (r *request) lookup() uint32 {
+	d := r.d
+	parent := d.node(r.node)
+	if parent == nil {
+		return r.fail(ESTALE)
+	}
+	name, _ := text(r.args)
+	d.tree.RLock()
+	defer d.tree.RUnlock()
+	path, e := d.path(parent, name)
+	if e != 0 {
+		return r.fail(e)
+	}
+	a, err := d.fs.Stat(path)
+	if err != nil {
+		e := errno(err)
+		if e != ENOENT || d.timeout <= 0 {
+			return r.fail(e)
+		}
+		// No file is an answer too, which holds as long as one would.
+		b := r.out[:entryOutSize]
+		clear(b)
+		s, n := split(d.timeout)
+		le.PutUint64(b[16:], s)
+		le.PutUint32(b[32:], n)
+		return r.reply(b)
+	}
+	n := d.child(parent, name, &a)
+	b := r.out[:entryOutSize]
+	putEntry(b, n.id, &a, d.timeout)
+	return r.reply(b)
+}
+
+func (r *request) batchForget() {
+	if len(r.args) < 8 {
+		return
+	}
+	list := r.args[8:]
+	for count := le.Uint32(r.args); count > 0 && len(list) >= 16; count-- {
+		r.d.forget(le.Uint64(list), le.Uint64(list[8:]))
+		list = list[16:]
+	}
+}
+
+// stat is a node's attributes: those of the file under its name, if that is
+// the node's file still, else what an open file of the node says.
+func (d *device) stat(n *node) (Attr, Errno) {
+	d.tree.RLock()
+	path, e := d.path(n, "")
+	var a Attr
+	if e == 0 {
+		var err error
+		if a, err = d.fs.Stat(path); err != nil {
+			e = errno(err)
+		} else if !n.is(&a) {
+			e = ESTALE
+		}
+	}
+	d.tree.RUnlock()
+	if e == ENOENT || e == ESTALE {
+		if f, ok := d.file(n).(interface{ Stat() (Attr, error) }); ok {
+			a, err := f.Stat()
+			return a, errno(err)
+		}
+	}
+	return a, e
+}
+
+func (r *request) attr(n *node) uint32 {
+	a, e := r.d.stat(n)
+	if e != 0 {
+		return r.fail(e)
+	}
+	b := r.out[:attrOutSize]
+	putAttrOut(b, n.id, &a, r.d.timeout)
+	return r.reply(b)
+}
+
+func (r *request) getattr() uint32 {
+	n := r.d.node(r.node)
+	if n == nil {
+		return r.fail(ESTALE)
+	}
+	return r.attr(n)
+}
+
+func (r *request) setattr() uint32 {
+	d := r.d
+	n := d.node(r.node)
+	if n == nil {
+		return r.fail(ESTALE)
+	}
+	if len(r.args) < 88 {
+		return r.fail(EINVAL)
+	}
+	b := r.args
+	valid := le.Uint32(b)
+	var set SetAttr
+	var mode, uid, gid uint32
+	var size uint64
+	var atime, mtime time.Time
+	if valid&setMode != 0 {
+		mode = le.Uint32(b[68:]) & 0o7777
+		set.Mode = &mode
+	}
+	if valid&setUID != 0 {
+		uid = le.Uint32(b[76:])
+		set.UID = &uid
+	}
+	if valid&setGID != 0 {
+		gid = le.Uint32(b[80:])
+		set.GID = &gid
+	}
+	if valid&setSize != 0 {
+		size = le.Uint64(b[16:])
+		set.Size = &size
+	}
+	if valid&setAtime != 0 {
+		atime = time.Unix(int64(le.Uint64(b[32:])), int64(le.Uint32(b[56:])))
+		if valid&setAtimeNow != 0 {
+			atime = time.Now()
+		}
+		set.Atime = &atime
+	}
+	if valid&setMtime != 0 {
+		mtime = time.Unix(int64(le.Uint64(b[40:])), int64(le.Uint32(b[60:])))
+		if valid&setMtimeNow != 0 {
+			mtime = time.Now()
+		}
+		set.Mtime = &mtime
+	}
+	// The program's own open file, if the change is through one.
+	var file File
+	if valid&setHandle != 0 {
+		if h := d.handle(le.Uint64(b[8:])); h != nil {
+			file = h.file
+		}
+	}
+	d.tree.RLock()
+	path, e := d.path(n, "")
+	if e == ESTALE {
+		// A file without a name is changed through an open file of it.
+		if file == nil {
+			file = d.file(n)
+		}
+		if file != nil {
+			path, e = "", 0
+		}
+	}
+	if e == 0 {
+		e = errno(d.fs.SetAttr(path, file, set))
+	}
+	d.tree.RUnlock()
+	if e != 0 {
+		return r.fail(e)
+	}
+	return r.attr(n)
+}
+
+func (r *request) readlink() uint32 {
+	d := r.d
+	n := d.node(r.node)
+	if n == nil {
+		return r.fail(ESTALE)
+	}
+	d.tree.RLock()
+	path, e := d.path(n, "")
+	var target string
+	if e == 0 {
+		var err error
+		target, err = d.fs.Readlink(path)
+		e = errno(err)
+	}
+	d.tree.RUnlock()
+	if e != 0 {
+		return r.fail(e)
+	}
+	if !put(r.in, outHeaderSize, []byte(target)) {
+		return r.fail(ENAMETOOLONG)
+	}
+	return r.header(0, len(target))
+}
+
+// add is the requests that make a file in a directory: f makes it under the
+// path it is given, and the answer is the new file.
+func (r *request) add(name string, f func(path string) error) uint32 {
+	d := r.d
+	parent := d.node(r.node)
+	if parent == nil {
+		return r.fail(ESTALE)
+	}
+	d.tree.RLock()
+	defer d.tree.RUnlock()
+	path, e := d.path(parent, name)
+	if e != 0 {
+		return r.fail(e)
+	}
+	if err := f(path); err != nil {
+		return r.fail(errno(err))
+	}
+	return r.entry(parent, name, path)
+}
+
+func (r *request) symlink() uint32 {
+	name, rest := text(r.args)
+	target, _ := text(rest)
+	return r.add(name, func(path string) error { return r.d.fs.Symlink(target, path, r.owner()) })
+}
+
+func (r *request) mknod() uint32 {
+	if len(r.args) < 16 {
+		return r.fail(EINVAL)
+	}
+	mode, rdev := le.Uint32(r.args), le.Uint32(r.args[4:])
+	name, _ := text(r.args[16:])
+	switch mode & ModeType {
+	case ModeRegular, ModeFIFO, ModeSocket, ModeChar, ModeBlock:
+	default:
+		return r.fail(EINVAL)
+	}
+	return r.add(name, func(path string) error { return r.d.fs.Mknod(path, mode, rdev, r.owner()) })
+}
+
+func (r *request) mkdir() uint32 {
+	if len(r.args) < 8 {
+		return r.fail(EINVAL)
+	}
+	mode := le.Uint32(r.args) & 0o7777
+	name, _ := text(r.args[8:])
+	return r.add(name, func(path string) error { return r.d.fs.Mkdir(path, mode, r.owner()) })
+}
+
+func (r *request) link() uint32 {
+	if len(r.args) < 8 {
+		return r.fail(EINVAL)
+	}
+	d := r.d
+	file := d.node(le.Uint64(r.args))
+	if file == nil {
+		return r.fail(ESTALE)
+	}
+	name, _ := text(r.args[8:])
+	return r.add(name, func(path string) error {
+		from, e := d.path(file, "")
+		if e != 0 {
+			return e
+		}
+		return d.fs.Link(from, path)
+	})
+}
+
+func (r *request) unlink() uint32 {
+	d := r.d
+	parent := d.node(r.node)
+	if parent == nil {
+		return r.fail(ESTALE)
+	}
+	name, _ := text(r.args)
+	d.tree.RLock()
+	defer d.tree.RUnlock()
+	path, e := d.path(parent, name)
+	if e != 0 {
+		return r.fail(e)
+	}
+	var err error
+	if r.opcode == opRmdir {
+		err = d.fs.Rmdir(path)
+	} else {
+		err = d.fs.Unlink(path)
+	}
+	if err != nil {
+		return r.fail(errno(err))
+	}
+	// A file that programs of the guest have open goes on without a name.
+	d.remove(parent, name)
+	return r.reply(nil)
+}
+
+// rename is RENAME and RENAME2, whose names begin at an offset.
+func (r *request) rename(names int, flags uint32) uint32 {
+	d := r.d
+	if len(r.args) < names {
+		return r.fail(EINVAL)
+	}
+	from, to := d.node(r.node), d.node(le.Uint64(r.args))
+	if from == nil || to == nil {
+		return r.fail(ESTALE)
+	}
+	name, rest := text(r.args[names:])
+	toName, _ := text(rest)
+	d.tree.Lock()
+	defer d.tree.Unlock()
+	path, e := d.path(from, name)
+	if e != 0 {
+		return r.fail(e)
+	}
+	toPath, e := d.path(to, toName)
+	if e != 0 {
+		return r.fail(e)
+	}
+	if err := d.fs.Rename(path, toPath, flags); err != nil {
+		return r.fail(errno(err))
+	}
+	d.move(from, name, to, toName, flags&RenameExchange != 0)
+	return r.reply(nil)
+}
+
+// opened answers with a handle.
+func (r *request) opened(b []byte, h *handle, flags uint32) {
+	le.PutUint64(b, h.id)
+	le.PutUint32(b[8:], flags)
+	le.PutUint32(b[12:], 0)
+}
+
+func (r *request) open() uint32 {
+	d := r.d
+	n := d.node(r.node)
+	if n == nil {
+		return r.fail(ESTALE)
+	}
+	if len(r.args) < 8 {
+		return r.fail(EINVAL)
+	}
+	flags := OpenFlags(le.Uint32(r.args))
+	d.tree.RLock()
+	path, e := d.path(n, "")
+	var f File
+	if e == 0 {
+		var err error
+		f, err = d.fs.Open(path, flags)
+		e = errno(err)
+	}
+	d.tree.RUnlock()
+	if e != 0 {
+		return r.fail(e)
+	}
+	b := r.out[:openOutSize]
+	r.opened(b, d.open(n, f, flags), openKeepCache)
+	return r.reply(b)
+}
+
+// The flag of an open that makes a file: fail if there is one.
+const openExclusive = 0o200
+
+func (r *request) create() uint32 {
+	d := r.d
+	parent := d.node(r.node)
+	if parent == nil {
+		return r.fail(ESTALE)
+	}
+	if len(r.args) < 16 {
+		return r.fail(EINVAL)
+	}
+	flags, mode := OpenFlags(le.Uint32(r.args)), le.Uint32(r.args[4:])&0o7777
+	name, _ := text(r.args[16:])
+	d.tree.RLock()
+	defer d.tree.RUnlock()
+	path, e := d.path(parent, name)
+	if e != 0 {
+		return r.fail(e)
+	}
+	f, err := d.fs.Create(path, flags, mode, r.owner())
+	if err != nil && errno(err) == EEXIST && flags&openExclusive == 0 {
+		// Made since the kernel looked.
+		f, err = d.fs.Open(path, flags)
+	}
+	if err != nil {
+		return r.fail(errno(err))
+	}
+	a, err := d.fs.Stat(path)
+	if err != nil {
+		f.Close()
+		return r.fail(errno(err))
+	}
+	n := d.child(parent, name, &a)
+	b := r.out[:entryOutSize+openOutSize]
+	putEntry(b, n.id, &a, d.timeout)
+	r.opened(b[entryOutSize:], d.open(n, f, flags), openKeepCache)
+	return r.reply(b)
+}
+
+// io is the handle, offset and size that a read or a write begins with.
+func (r *request) io() (*handle, int64, int, Errno) {
+	if len(r.args) < 20 {
+		return nil, 0, 0, EINVAL
+	}
+	h := r.d.handle(le.Uint64(r.args))
+	if h == nil {
+		return nil, 0, 0, EBADF
+	}
+	return h, int64(le.Uint64(r.args[8:])), int(le.Uint32(r.args[16:])), 0
+}
+
+// read reads from the host's file into the guest's pages.
+func (r *request) read() uint32 {
+	h, offset, size, e := r.io()
+	if e == 0 && h.file == nil {
+		e = EBADF
+	}
+	if e != 0 {
+		return r.fail(e)
+	}
+	total := 0
+	var err error
+	span(r.in, outHeaderSize, outHeaderSize+size, func(p []byte) bool {
+		n, e := h.file.ReadAt(p, offset+int64(total))
+		total += n
+		if e != nil && e != io.EOF {
+			err = e
+		}
+		return e == nil && n == len(p)
+	})
+	if err != nil && total == 0 {
+		return r.fail(errno(err))
+	}
+	return r.header(0, total)
+}
+
+// write writes the guest's pages to the host's file. A file that was opened
+// to append is written at its end as the host has it, which the kernel may
+// not know: the host's programs append too. What the kernel writes of a
+// mapped file's pages has its place, whichever open file it comes through.
+func (r *request) write() uint32 {
+	h, offset, size, e := r.io()
+	if e == 0 && h.file == nil {
+		e = EBADF
+	}
+	if e != 0 {
+		return r.fail(e)
+	}
+	if h.flags&Append != 0 && le.Uint32(r.args[20:])&writeCache == 0 {
+		if f, ok := h.file.(interface{ Stat() (Attr, error) }); ok {
+			if a, err := f.Stat(); err == nil {
+				offset = int64(a.Size)
+			}
+		}
+	}
+	total := 0
+	var err error
+	span(r.data, 0, size, func(p []byte) bool {
+		n, e := h.file.WriteAt(p, offset+int64(total))
+		total += n
+		err = e
+		return e == nil && n == len(p)
+	})
+	if err != nil && total == 0 {
+		return r.fail(errno(err))
+	}
+	b := r.out[:8]
+	le.PutUint32(b, uint32(total))
+	le.PutUint32(b[4:], 0)
+	return r.reply(b)
+}
+
+func (r *request) release() uint32 {
+	if len(r.args) < 8 {
+		return r.fail(EINVAL)
+	}
+	if h := r.d.release(le.Uint64(r.args)); h != nil && h.file != nil {
+		h.file.Close()
+	}
+	return r.reply(nil)
+}
+
+func (r *request) fsync() uint32 {
+	if len(r.args) < 8 {
+		return r.fail(EINVAL)
+	}
+	h := r.d.handle(le.Uint64(r.args))
+	if h == nil || h.file == nil {
+		return r.fail(EBADF)
+	}
+	if err := h.file.Sync(); err != nil {
+		return r.fail(errno(err))
+	}
+	return r.reply(nil)
+}
+
+func (r *request) opendir() uint32 {
+	n := r.d.node(r.node)
+	if n == nil {
+		return r.fail(ESTALE)
+	}
+	b := r.out[:openOutSize]
+	r.opened(b, r.d.open(n, nil, 0), 0)
+	return r.reply(b)
+}
+
+// readdir answers with the entries of a directory from an offset on, as
+// many as fit: ".", "..", and the files as they were when the guest began
+// to read. With plus each comes with its attributes and counts as a lookup.
+func (r *request) readdir(plus bool) uint32 {
+	d := r.d
+	h, offset, size, e := r.io()
+	if e != 0 {
+		return r.fail(e)
+	}
+	dir := h.node
+	limit := min(size, virtio.Size(r.in)-outHeaderSize)
+	if limit < 0 || offset < 0 {
+		return r.fail(EINVAL)
+	}
+
+	d.tree.RLock()
+	defer d.tree.RUnlock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	path, e := d.path(dir, "")
+	if e != 0 {
+		return r.fail(e)
+	}
+	if !h.loaded || offset == 0 {
+		entries, err := d.fs.ReadDir(path)
+		if err != nil {
+			return r.fail(errno(err))
+		}
+		h.entries, h.loaded = entries, true
+	}
+
+	b := make([]byte, 0, limit)
+	for i := uint64(offset); i < uint64(len(h.entries))+2; i++ {
+		var entry Entry
+		switch i {
+		case 0, 1:
+			// The directory and the one that it is in, which the kernel
+			// knows already.
+			of := dir
+			if i == 1 && dir.parent != nil {
+				of = dir.parent
+			}
+			entry = Entry{Name: [2]string{".", ".."}[i], Ino: of.ino, Mode: ModeDir}
+			if entry.Ino == 0 {
+				entry.Ino = of.id
+			}
+		default:
+			entry = h.entries[i-2]
+			if !valid(entry.Name) {
+				continue
+			}
+		}
+		if !plus {
+			if entry.Ino == 0 {
+				if entry.Ino = d.peek(dir, entry.Name); entry.Ino == 0 {
+					entry.Ino = unknownIno
+				}
+			}
+			var fit bool
+			if b, fit = appendDirent(b, limit, entry.Name, entry.Ino, i+1, entry.Mode); !fit {
+				break
+			}
+			continue
+		}
+
+		if len(b)+entryOutSize+(direntSize+len(entry.Name)+7)&^7 > limit {
+			break
+		}
+		at := len(b)
+		b = append(b, make([]byte, entryOutSize)...)
+		if i >= 2 {
+			// An entry without an id is one that the kernel asks about
+			// when it needs to.
+			if a, err := d.fs.Stat(join(path, entry.Name)); err == nil {
+				n := d.child(dir, entry.Name, &a)
+				putEntry(b[at:], n.id, &a, d.timeout)
+				if entry.Ino = a.Ino; entry.Ino == 0 {
+					entry.Ino = n.id
+				}
+				entry.Mode = a.Mode
+			}
+		}
+		if entry.Ino == 0 {
+			entry.Ino = unknownIno
+		}
+		b, _ = appendDirent(b, limit, entry.Name, entry.Ino, i+1, entry.Mode)
+	}
+	return r.reply(b)
+}
+
+func (r *request) statfs() uint32 {
+	s, err := r.d.fs.StatFS()
+	if err != nil {
+		return r.fail(errno(err))
+	}
+	if s.BlockSize == 0 {
+		s.BlockSize = 4096
+	}
+	if s.NameLength == 0 {
+		s.NameLength = 255
+	}
+	b := r.out[:statfsSize]
+	clear(b)
+	le.PutUint64(b, s.Blocks)
+	le.PutUint64(b[8:], s.BlocksFree)
+	le.PutUint64(b[16:], s.BlocksAvailable)
+	le.PutUint64(b[24:], s.Files)
+	le.PutUint64(b[32:], s.FilesFree)
+	le.PutUint32(b[40:], s.BlockSize)
+	le.PutUint32(b[44:], s.NameLength)
+	le.PutUint32(b[48:], s.BlockSize)
+	return r.reply(b)
+}
+
+// init answers the kernel's first request: a guest mounts the share.
+func (r *request) init() uint32 {
+	d := r.d
+	if len(r.args) < 16 {
+		return r.fail(EINVAL)
+	}
+	major, flags := le.Uint32(r.args), le.Uint32(r.args[12:])
+	if major != protocolMajor {
+		return r.fail(EINVAL)
+	}
+	// What an earlier mount left is no longer anyone's.
+	d.clear()
+
+	want := uint32(initAsyncRead | initAtomicTrunc | initBigWrites | initAutoInval | initAsyncDIO |
+		initParallelDirops | initMaxPages)
+	if d.timeout > 0 {
+		// What the kernel may keep, it is worth giving it ahead of time.
+		want |= initReaddirplus | initReaddirplusAuto | initCacheSymlinks
+	}
+	b := r.out[:initOutSize]
+	clear(b)
+	le.PutUint32(b, protocolMajor)
+	le.PutUint32(b[4:], protocolMinor)
+	le.PutUint32(b[8:], min(le.Uint32(r.args[8:]), readAhead))
+	le.PutUint32(b[12:], want&flags)
+	le.PutUint32(b[20:], maxWrite)
+	le.PutUint32(b[24:], 1) // times to the nanosecond
+	le.PutUint16(b[28:], maxPages)
+	return r.reply(b)
+}

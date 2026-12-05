@@ -1,0 +1,490 @@
+package virtiofs
+
+import (
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+// A Dir is a directory of the host as an FS: the guest has the files below
+// it, with the rights of the program that runs the guest and with no way
+// out of the directory, whatever links there are in it.
+//
+// The files are the host's and what the host's file system can hold of them
+// is in it: their data, names, times and, where the host has them, their
+// permission bits and links. What it cannot hold, a Dir keeps for as long
+// as it is in use, by the file's name:
+//
+//   - A file's owner. The files belong to Owner, except those that a
+//     program of the guest made as another user, or gave to another with
+//     chown.
+//   - FIFOs, sockets and devices that programs of the guest make. The host
+//     has an empty file for each, and the guest's kernel does the rest, as
+//     it does for those of a disk.
+//
+// A FIFO, socket or device that the host has in the directory is one for
+// the guest too, and the guest's: nothing connects a program of the guest
+// to one of the host through it.
+//
+// The fields are for before the guest runs.
+type Dir struct {
+	// Owner is the user and group of the guest that the files belong to.
+	Owner Owner
+	// ReadOnly has the guest change nothing.
+	ReadOnly bool
+
+	root *os.Root
+	path string
+	// marks is what the guest gave files that the host's cannot hold.
+	mu    sync.RWMutex
+	marks map[string]mark
+}
+
+// A mark is the owner of a file that is not the Dir's Owner's, and the type
+// and device number of a file that the host has an empty file for.
+type mark struct {
+	owned bool
+	owner Owner
+	typ   uint32
+	rdev  uint32
+}
+
+// NewDir returns the FS of a directory of the host. Close it after the
+// guest.
+func NewDir(path string) (*Dir, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(abs)
+	if err != nil {
+		return nil, err
+	}
+	return &Dir{root: root, path: abs}, nil
+}
+
+// Close lets go of the directory.
+func (d *Dir) Close() error { return d.root.Close() }
+
+// fileMode is the permission bits of a Linux mode as Go's.
+func fileMode(mode uint32) fs.FileMode {
+	m := fs.FileMode(mode & 0o777)
+	if mode&0o4000 != 0 {
+		m |= fs.ModeSetuid
+	}
+	if mode&0o2000 != 0 {
+		m |= fs.ModeSetgid
+	}
+	if mode&0o1000 != 0 {
+		m |= fs.ModeSticky
+	}
+	return m
+}
+
+// attr is a file's attributes: the host's, and the file's mark.
+func (d *Dir) attr(name string, fi fs.FileInfo) Attr {
+	a := Attr{
+		Mode:  Mode(fi.Mode()),
+		Size:  uint64(fi.Size()),
+		Mtime: fi.ModTime(),
+		UID:   d.Owner.UID,
+		GID:   d.Owner.GID,
+	}
+	hostAttr(fi, &a)
+	if a.Atime.IsZero() {
+		a.Atime = a.Mtime
+	}
+	if a.Ctime.IsZero() {
+		a.Ctime = a.Mtime
+	}
+	if m, ok := d.mark(name); ok {
+		if m.owned {
+			a.UID, a.GID = m.owner.UID, m.owner.GID
+		}
+		if m.typ != 0 && a.Mode&ModeType == ModeRegular {
+			a.Mode = m.typ | a.Mode&^ModeType
+			a.Rdev, a.Size, a.Blocks = m.rdev, 0, 0
+		}
+	}
+	return a
+}
+
+func (d *Dir) mark(name string) (mark, bool) {
+	d.mu.RLock()
+	m, ok := d.marks[name]
+	d.mu.RUnlock()
+	return m, ok
+}
+
+// setMark changes a file's mark, which is there only while it says
+// something.
+func (d *Dir) setMark(name string, change func(m *mark)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	m := d.marks[name]
+	change(&m)
+	if !m.owned || m.owner == d.Owner {
+		m.owned, m.owner = false, Owner{}
+	}
+	if m == (mark{}) {
+		delete(d.marks, name)
+		return
+	}
+	if d.marks == nil {
+		d.marks = map[string]mark{}
+	}
+	d.marks[name] = m
+}
+
+// made is for a file that a program of the guest made: it is that user's,
+// and has the mode's bits above the permissions, which no file is made
+// with. typ and rdev are those of a FIFO, socket or device.
+func (d *Dir) made(name string, mode uint32, as Owner, typ, rdev uint32) {
+	if mode&0o7000 != 0 {
+		d.root.Chmod(name, fileMode(mode))
+	}
+	d.setMark(name, func(m *mark) { *m = mark{owned: true, owner: as, typ: typ, rdev: rdev} })
+}
+
+// moveMarks has the marks follow a rename: the file's, and those of the
+// files below it if it is a directory.
+func (d *Dir) moveMarks(name, to string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.marks) == 0 {
+		return
+	}
+	moved := map[string]mark{}
+	for k, m := range d.marks {
+		switch {
+		case k == name:
+			moved[to] = m
+		case strings.HasPrefix(k, name+"/"):
+			moved[to+k[len(name):]] = m
+		case k == to || strings.HasPrefix(k, to+"/"):
+			// What the rename replaced.
+		default:
+			continue
+		}
+		delete(d.marks, k)
+	}
+	for k, m := range moved {
+		d.marks[k] = m
+	}
+}
+
+func (d *Dir) Stat(name string) (Attr, error) {
+	if badName(name) {
+		return Attr{}, ENOENT
+	}
+	fi, err := d.root.Lstat(name)
+	if err != nil {
+		return Attr{}, err
+	}
+	return d.attr(name, fi), nil
+}
+
+func (d *Dir) ReadDir(name string) ([]Entry, error) {
+	if badName(name) {
+		return nil, ENOENT
+	}
+	f, err := d.root.OpenFile(name, os.O_RDONLY|openDirectory, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	list, err := f.ReadDir(-1)
+	if err != nil && len(list) == 0 {
+		return nil, err
+	}
+	d.mu.RLock()
+	marked := len(d.marks) != 0
+	d.mu.RUnlock()
+	entries := make([]Entry, len(list))
+	for i, e := range list {
+		entries[i] = Entry{Name: e.Name(), Mode: Mode(e.Type()) & ModeType}
+		if marked && entries[i].Mode == ModeRegular {
+			if m, ok := d.mark(join(name, e.Name())); ok && m.typ != 0 {
+				entries[i].Mode = m.typ
+			}
+		}
+	}
+	return entries, nil
+}
+
+func (d *Dir) Readlink(name string) (string, error) {
+	if badName(name) {
+		return "", ENOENT
+	}
+	target, err := d.root.Readlink(name)
+	return filepath.ToSlash(target), err
+}
+
+// hostFlags is how the host opens a file that the guest opens with flags.
+func hostFlags(flags OpenFlags) int {
+	host := os.O_RDONLY
+	switch flags.Access() {
+	case WriteOnly:
+		host = os.O_WRONLY
+	case ReadWrite:
+		host = os.O_RDWR
+	}
+	if flags&Truncate != 0 {
+		host |= os.O_TRUNC
+	}
+	// Whatever the host has under the name, opening it does not wait.
+	return host | openNoWait
+}
+
+func (d *Dir) Open(name string, flags OpenFlags) (File, error) {
+	if badName(name) {
+		return nil, ENOENT
+	}
+	if d.ReadOnly && (flags.Access() != ReadOnly || flags&Truncate != 0) {
+		return nil, EROFS
+	}
+	f, err := d.root.OpenFile(name, hostFlags(flags), 0)
+	if err != nil {
+		return nil, err
+	}
+	// The guest's kernel opens only what it takes for a regular file. If
+	// the host has something else there now, the kernel has to look again.
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, ESTALE
+	}
+	return &dirFile{f: f, d: d, flags: flags}, nil
+}
+
+// change says whether the guest may make or change the file of a name.
+func (d *Dir) change(names ...string) error {
+	if d.ReadOnly {
+		return EROFS
+	}
+	for _, name := range names {
+		if badName(name) {
+			return EINVAL
+		}
+	}
+	return nil
+}
+
+func (d *Dir) Create(name string, flags OpenFlags, mode uint32, as Owner) (File, error) {
+	if err := d.change(name); err != nil {
+		return nil, err
+	}
+	f, err := d.root.OpenFile(name, hostFlags(flags)|os.O_CREATE|os.O_EXCL, fileMode(mode).Perm())
+	if err != nil {
+		return nil, err
+	}
+	d.made(name, mode, as, 0, 0)
+	return &dirFile{f: f, d: d, flags: flags}, nil
+}
+
+func (d *Dir) Mkdir(name string, mode uint32, as Owner) error {
+	if err := d.change(name); err != nil {
+		return err
+	}
+	if err := d.root.Mkdir(name, fileMode(mode).Perm()); err != nil {
+		return err
+	}
+	d.made(name, mode, as, 0, 0)
+	return nil
+}
+
+func (d *Dir) Mknod(name string, mode, rdev uint32, as Owner) error {
+	if err := d.change(name); err != nil {
+		return err
+	}
+	f, err := d.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode(mode).Perm())
+	if err != nil {
+		return err
+	}
+	f.Close()
+	typ := mode & ModeType
+	if typ == ModeRegular {
+		typ, rdev = 0, 0
+	}
+	d.made(name, mode, as, typ, rdev)
+	return nil
+}
+
+func (d *Dir) Symlink(target, name string, as Owner) error {
+	if err := d.change(name); err != nil {
+		return err
+	}
+	if err := d.root.Symlink(filepath.FromSlash(target), name); err != nil {
+		return err
+	}
+	d.made(name, 0, as, 0, 0)
+	return nil
+}
+
+func (d *Dir) Link(name, to string) error {
+	if err := d.change(name, to); err != nil {
+		return err
+	}
+	if err := d.root.Link(name, to); err != nil {
+		return err
+	}
+	m, _ := d.mark(name)
+	d.setMark(to, func(n *mark) { *n = m })
+	return nil
+}
+
+func (d *Dir) Unlink(name string) error {
+	if err := d.change(name); err != nil {
+		return err
+	}
+	if err := d.root.Remove(name); err != nil {
+		return err
+	}
+	d.setMark(name, func(m *mark) { *m = mark{} })
+	return nil
+}
+
+func (d *Dir) Rmdir(name string) error { return d.Unlink(name) }
+
+func (d *Dir) Rename(name, to string, flags uint32) error {
+	if err := d.change(name, to); err != nil {
+		return err
+	}
+	if flags&^RenameNoReplace != 0 {
+		// To swap two names at once takes a system call that not every
+		// host has; a program that asks for it has another way.
+		return EINVAL
+	}
+	if flags&RenameNoReplace != 0 {
+		if _, err := d.root.Lstat(to); err == nil {
+			return EEXIST
+		}
+	}
+	if err := d.root.Rename(name, to); err != nil {
+		return err
+	}
+	d.moveMarks(name, to)
+	return nil
+}
+
+func (d *Dir) SetAttr(name string, file File, set SetAttr) error {
+	if d.ReadOnly {
+		return EROFS
+	}
+	f, _ := file.(*dirFile)
+	if set.Size != nil {
+		var err error
+		switch {
+		case f != nil:
+			err = f.Truncate(int64(*set.Size))
+		case name != "":
+			err = d.truncate(name, int64(*set.Size))
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if name == "" {
+		// A file without a name has what its open file has.
+		if set.Mode != nil && f != nil {
+			return f.f.Chmod(fileMode(*set.Mode))
+		}
+		return nil
+	}
+	if badName(name) {
+		return EINVAL
+	}
+	if set.Mode != nil || set.Atime != nil || set.Mtime != nil {
+		// A link's own mode and times are not the host's to change by
+		// its name: the change would be to the file that it leads to.
+		fi, err := d.root.Lstat(name)
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&fs.ModeSymlink == 0 {
+			if set.Mode != nil {
+				if err := d.root.Chmod(name, fileMode(*set.Mode)); err != nil {
+					return err
+				}
+			}
+			var atime, mtime time.Time
+			if set.Atime != nil {
+				atime = *set.Atime
+			}
+			if set.Mtime != nil {
+				mtime = *set.Mtime
+			}
+			if set.Atime != nil || set.Mtime != nil {
+				if err := d.root.Chtimes(name, atime, mtime); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if set.UID != nil || set.GID != nil {
+		d.setMark(name, func(m *mark) {
+			if !m.owned {
+				m.owned, m.owner = true, d.Owner
+			}
+			if set.UID != nil {
+				m.owner.UID = *set.UID
+			}
+			if set.GID != nil {
+				m.owner.GID = *set.GID
+			}
+		})
+	}
+	return nil
+}
+
+func (d *Dir) truncate(name string, size int64) error {
+	f, err := d.root.OpenFile(name, os.O_WRONLY|openNoWait, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Truncate(size)
+}
+
+func (d *Dir) StatFS() (StatFS, error) { return hostStatFS(d.path) }
+
+// A dirFile is an open file of a Dir.
+type dirFile struct {
+	f     *os.File
+	d     *Dir
+	flags OpenFlags
+}
+
+func (f *dirFile) ReadAt(p []byte, offset int64) (int, error) { return f.f.ReadAt(p, offset) }
+
+func (f *dirFile) WriteAt(p []byte, offset int64) (int, error) {
+	if f.d.ReadOnly {
+		return 0, EROFS
+	}
+	return f.f.WriteAt(p, offset)
+}
+
+func (f *dirFile) Close() error { return f.f.Close() }
+
+// Sync is for the files that were written through this open file: a host
+// does not sync one that was opened to read, or has no need to.
+func (f *dirFile) Sync() error {
+	if f.flags.Access() == ReadOnly {
+		return nil
+	}
+	return f.f.Sync()
+}
+
+// Stat is what the open file says of itself, which is what there is to say
+// of a file that has no name.
+func (f *dirFile) Stat() (Attr, error) {
+	fi, err := f.f.Stat()
+	if err != nil {
+		return Attr{}, err
+	}
+	return f.d.attr("", fi), nil
+}
+
+func (f *dirFile) Truncate(size int64) error { return f.f.Truncate(size) }

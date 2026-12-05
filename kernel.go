@@ -43,6 +43,9 @@ type Config struct {
 	// the guest and the host, with no network between them (vsock.New).
 	// Without it the guest has no such sockets.
 	Sockets *vsock.Device
+	// Shares are the file systems of the host that the guest mounts, each
+	// by its tag: mount -t virtiofs TAG DIRECTORY.
+	Shares []Share
 	// Memory is the guest's memory in bytes: a multiple of 64 KiB, from
 	// MinMemory to MaxMemory. 0 means DefaultMemory. Only the pages the
 	// guest touches take the host's memory.
