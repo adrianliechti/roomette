@@ -73,9 +73,6 @@ CONFIG_NETFILTER_XT_MATCH_CONNTRACK=y
 # CONFIG_NETFILTER_EGRESS is not set
 # CONFIG_NF_CT_PROTO_SCTP is not set
 # CONFIG_BRIDGE_IGMP_SNOOPING is not set
-# conntrack and NAT hash tables of 8 KiB each instead of 1/16384 of RAM
-# per table (512 KiB each above 1 GiB); nf_conntrack_max 8192
-CONFIG_NF_CONNTRACK_HASHSIZE=1024
 # policy routing (ip rule, more than one table): tailscale's table 52,
 # source-based routes
 CONFIG_IP_ADVANCED_ROUTER=y
@@ -100,18 +97,19 @@ CONFIG_DEVTMPFS_MOUNT=y
 # loop devices on demand through /dev/loop-control (8 up front cost 760 KiB)
 CONFIG_BLK_DEV_LOOP=y
 CONFIG_BLK_DEV_LOOP_MIN_COUNT=0
-CONFIG_BLK_DEV_KWBLK=y
+# the host's disks: the stock virtio-blk driver (vda, vdb, ...)
+CONFIG_VIRTIO_BLK=y
 CONFIG_NETDEVICES=y
-# a throwaway interface (ip link add type dummy); none at boot
+# a throwaway interface (ip link add type dummy)
 CONFIG_DUMMY=y
-CONFIG_DUMMY_NUMDUMMIES=0
 # /dev/net/tun: openvpn, wireguard-go, tailscale
 CONFIG_TUN=y
 # a link into a network namespace (containers, ip netns)
 CONFIG_VETH=y
 # CONFIG_ETHERNET is not set
 # CONFIG_WLAN is not set
-CONFIG_KWNET=y
+# the host's network: the stock virtio-net driver (eth0)
+CONFIG_VIRTIO_NET=y
 # no keyboard or mouse: the console is serial
 # CONFIG_INPUT is not set
 # CONFIG_SERIO is not set
@@ -124,9 +122,13 @@ CONFIG_HVC_WASM=y
 # CONFIG_FB is not set
 # CONFIG_USB_SUPPORT is not set
 # kwvirtio: the host's virtio devices, for the stock virtio drivers. Of
-# those the kernel has the two whose devices the host has: virtio-vsock
-# (above) and virtio-fs (below).
+# those the kernel has the ones whose devices the host has: virtio-blk,
+# virtio-net and virtio-vsock (above), virtio-balloon and virtio-fs (below).
 CONFIG_KWVIRTIO=y
+# memory that the guest frees goes back to the host: the balloon's free
+# page reporting, in blocks of 4 MiB
+CONFIG_VIRTIO_BALLOON=y
+CONFIG_PAGE_REPORTING=y
 # CONFIG_DRM is not set
 # CONFIG_VHOST_MENU is not set
 CONFIG_EXT4_FS=y
@@ -144,7 +146,7 @@ CONFIG_PROC_FS=y
 CONFIG_SYSFS=y
 CONFIG_TMPFS=y
 CONFIG_TMPFS_POSIX_ACL=y
-# erofs: a distro's read-only root image on kwblk, compressed with zstd;
+# erofs: a distro's read-only root image on a disk, compressed with zstd;
 # xattrs with ACLs and security.* (file capabilities). lz4, which
 # EROFS_FS_ZIP always brings, fails here: it maps scattered pages with
 # vmap/vm_map_ram, which VMALLOC_FLAT cannot (ENOMEM). microLZMA is off.

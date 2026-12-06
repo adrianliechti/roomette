@@ -18,9 +18,18 @@ const irqVirtio = 1 << 10
 const maxDevices = 32
 
 // virtioDevices is the guest's virtio devices in the order that the kernel
-// finds them in: its sockets, then a file system for each share.
-func virtioDevices(c Config) ([]virtio.Device, error) {
+// finds them in: its disks, which it names in that order, its network, the
+// balloon through which it gives memory back, its sockets, then a file
+// system for each share.
+func virtioDevices(c Config, disks []*disk) ([]virtio.Device, error) {
 	var devices []virtio.Device
+	for _, d := range disks {
+		devices = append(devices, d)
+	}
+	if c.Network != nil {
+		devices = append(devices, c.Network.link)
+	}
+	devices = append(devices, &balloon{})
 	if c.Sockets != nil {
 		devices = append(devices, c.Sockets.Virtio())
 	}
@@ -43,19 +52,19 @@ func virtioDevices(c Config) ([]virtio.Device, error) {
 }
 
 // startVirtio gives the machine its virtio devices. With direct, a
-// goroutine that is none of the kernel's may interrupt the first CPU, which
-// notify wakes; otherwise the first CPU finds out where it calls the host.
-func (m *machine) startVirtio(devices []virtio.Device, direct bool, notify func()) {
+// goroutine that is none of the kernel's may interrupt a CPU, which wake
+// does for the CPU of a number; otherwise the first CPU finds out where it
+// calls the host.
+func (m *machine) startVirtio(devices []virtio.Device, direct bool, wake func(cpu int)) {
 	if len(devices) == 0 {
 		return
 	}
 	m.vioWake = make(chan struct{}, 1)
-	m.vio = virtio.NewBus(m.mem, devices, func() {
+	m.vio = virtio.NewBus(m.mem, devices, func(cpu int) {
 		if direct {
 			// The kernel's handler asks each device for its interrupt
 			// status, which is where a device does what it woke a CPU for.
-			m.raise(irqVirtio)
-			notify()
+			wake(cpu)
 			return
 		}
 		select {
@@ -74,9 +83,9 @@ func (m *machine) pollVirtio() {
 	}
 }
 
-// virtio answers one of the transport's imports. raise interrupts the CPU
-// that calls it.
-func (m *machine) virtio(name string, raise func()) func(s []uint64) {
+// virtio answers one of the transport's imports for the CPU of a number.
+// raise interrupts that CPU.
+func (m *machine) virtio(name string, cpu int, raise func()) func(s []uint64) {
 	b := m.vio
 	switch strings.TrimPrefix(name, "wasm_driver_virtio_") {
 	case "init":
@@ -96,7 +105,7 @@ func (m *machine) virtio(name string, raise func()) func(s []uint64) {
 	case "notify":
 		return func(s []uint64) {
 			// What the device did for this CPU ends on it.
-			if b.Notify(s[0], s[1]) {
+			if b.Notify(cpu, s[0], s[1]) {
 				raise()
 			}
 		}

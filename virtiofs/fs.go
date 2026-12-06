@@ -146,3 +146,27 @@ func (f *fsFile) Stat() (Attr, error) {
 	}
 	return f.fs.attr(fi), nil
 }
+
+// ReadOnlyFS returns the files of another FS as one that refuses every
+// change: for a guest that is to read what others write, the host's programs
+// or another guest whose share is the FS itself.
+func ReadOnlyFS(files FS) FS { return readOnlyFS{files} }
+
+type readOnlyFS struct{ FS }
+
+func (r readOnlyFS) Open(name string, flags OpenFlags) (File, error) {
+	if flags.Access() != ReadOnly || flags&Truncate != 0 {
+		return nil, EROFS
+	}
+	return r.FS.Open(name, flags)
+}
+
+func (readOnlyFS) Create(string, OpenFlags, uint32, Owner) (File, error) { return nil, EROFS }
+func (readOnlyFS) Mkdir(string, uint32, Owner) error                     { return EROFS }
+func (readOnlyFS) Mknod(string, uint32, uint32, Owner) error             { return EROFS }
+func (readOnlyFS) Symlink(string, string, Owner) error                   { return EROFS }
+func (readOnlyFS) Link(string, string) error                             { return EROFS }
+func (readOnlyFS) Unlink(string) error                                   { return EROFS }
+func (readOnlyFS) Rmdir(string) error                                    { return EROFS }
+func (readOnlyFS) Rename(string, string, uint32) error                   { return EROFS }
+func (readOnlyFS) SetAttr(string, File, SetAttr) error                   { return EROFS }

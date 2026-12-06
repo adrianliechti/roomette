@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/adrianliechti/roomette/internal/host"
@@ -249,11 +250,11 @@ func Run(parent context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
-	disks, err := prepareDisks(c.Disks)
+	disks, err := prepareDisks(c.Disks, cpus)
 	if err != nil {
 		return err
 	}
-	devices, err := virtioDevices(c)
+	devices, err := virtioDevices(c, disks)
 	if err != nil {
 		return err
 	}
@@ -270,14 +271,29 @@ func Run(parent context.Context, c Config) error {
 		return fmt.Errorf("guest memory: %w", err)
 	}
 	mem := ram(reserved[:size])
-	m := &machine{mem: mem, net: c.Network, disks: disks, boot: time.Now(), finished: make(chan error, 1)}
-	w := &wasi{mem: mem, console: c.Console, args: []string{"vmlinux", "console=hvc0 rdinit=/init quiet"},
+	m := &machine{mem: mem, disks: disks, boot: time.Now(), finished: make(chan error, 1)}
+	// A disk's worker and the first CPU look for each other's work for a
+	// while before they sleep, where the host has processors to spare.
+	m.spin = runtime.GOMAXPROCS(0) > cpus+1
+	for _, d := range disks {
+		d.spin = m.spin
+	}
+	if c.Network != nil {
+		c.Network.link.spin = m.spin
+	}
+	// The command line is the kernel's own, from its bundle, with what a
+	// host that shows the console has no use for left out.
+	cmdline := "console=hvc0 rdinit=/init"
+	if own, err := Section(c.Kernel, "roomette.cmdline"); err == nil {
+		cmdline = string(own)
+	}
+	w := &wasi{mem: mem, console: c.Console, args: []string{"vmlinux", cmdline + " quiet"},
 		initrd: append(bytes.Clone(initrd), initArchive(c.InitFiles)...), open: map[uint32]int{}, next: 4}
 
 	// ROOMETTE_NATIVE_STATS also says how long the kernel's calls of the
-	// host took, by name: the idle loop is poll_oneoff, the disk requests
-	// served where they are submitted wasm_driver_block_submit. The lines
-	// of the disks time every request, wherever it was served.
+	// host took, by name: the idle loop is poll_oneoff, a device's requests
+	// served where they are sent wasm_driver_virtio_notify. The lines of
+	// the disks time every request, wherever it was served.
 	var spent map[string]*hostTime
 	var counted sync.Mutex
 	if os.Getenv("ROOMETTE_NATIVE_STATS") != "" {
@@ -494,6 +510,9 @@ func Run(parent context.Context, c Config) error {
 		}()
 		return 0
 	}
+	// irqWords is where each CPU has its word of interrupts, once it told
+	// a device of something.
+	var irqWords [MaxCPUs]atomic.Uint64
 	imports = func(v *vcpu) func(module, name string, ft kernel.FuncType) kernel.HostFunc {
 		return func(module, name string, ft kernel.FuncType) kernel.HostFunc {
 			return importFor(v, module, name, ft)
@@ -591,14 +610,24 @@ func Run(parent context.Context, c Config) error {
 				// A CPU after the first has its instance, and with it
 				// its word of interrupts, only once it runs.
 				var word uint64
-				if f := m.virtio(name, func() {
+				own := func() uint64 {
 					if word == 0 {
 						if word = m.irq; v.id != 0 {
 							word, _ = v.inst.Global("kw_irq_word")
 						}
+						irqWords[v.id].Store(word)
 					}
-					m.raiseAt(word, irqVirtio)
-				}); f != nil {
+					return word
+				}
+				if f := m.virtio(name, v.id, func() { m.raiseAt(own(), irqVirtio) }); f != nil {
+					if name == "wasm_driver_virtio_notify" {
+						// From its first notification on, a device can
+						// wake this CPU by itself.
+						return adapt(ft, func(s []uint64) {
+							own()
+							f(s)
+						})
+					}
 					return adapt(ft, f)
 				}
 			}
@@ -619,8 +648,6 @@ func Run(parent context.Context, c Config) error {
 					runtime.Goexit()
 				}
 				if v.id == 0 {
-					m.raiseNetworkIRQ()
-					m.raiseBlockIRQ()
 					m.pollVirtio()
 				}
 				runtime.Gosched()
@@ -644,8 +671,6 @@ func Run(parent context.Context, c Config) error {
 					runtime.Goexit()
 				}
 				if v.id == 0 {
-					m.raiseNetworkIRQ()
-					m.raiseBlockIRQ()
 					m.pollVirtio()
 				}
 				var ns int64
@@ -677,7 +702,15 @@ func Run(parent context.Context, c Config) error {
 	// The virtio devices are there before the kernel's imports resolve.
 	// What wakes the first CPU for them needs its instance, which follows.
 	var first0 *kernel.Instance
-	m.startVirtio(devices, cpus > 1, func() { first0.Notify(m.irq, ^uint32(0)) })
+	m.startVirtio(devices, cpus > 1, func(cpu int) {
+		// The CPU that the device last heard from, or the first.
+		word := irqWords[cpu].Load()
+		if word == 0 {
+			word = m.irq
+		}
+		m.raiseAt(word, irqVirtio)
+		first0.Notify(word, ^uint32(0))
+	})
 
 	// The kernel computes CRC32C a byte at a time; the host's processor
 	// has instructions for it (crc.go). A kernel whose crc32c is not the
@@ -722,8 +755,6 @@ func Run(parent context.Context, c Config) error {
 		return fmt.Errorf("unsupported guest CPU ABI %d (%v)", uint32(v), err)
 	}
 	m.irq, first.fork = irq, fork
-	m.startDisks(cpus, func() { inst.Notify(m.irq, ^uint32(0)) })
-	defer m.stopDisks()
 	// The devices stop once no CPU runs: Run's last step before it returns.
 	defer m.vio.Close()
 	task := inst.NewTask()

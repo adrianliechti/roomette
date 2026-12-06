@@ -88,7 +88,15 @@ func guestSockets(t *testing.T, cpus int) {
 	// The guest tells the host that its services listen, and the host
 	// calls them: a program per stream, and a TCP port of its loopback.
 	ready := listen(1026)
+	// The guest goes on to turn itself off once the host has what it called
+	// the services for.
+	called := listen(1027)
 	go func() {
+		defer func() {
+			if c, err := called.Accept(); err == nil {
+				c.Close()
+			}
+		}()
 		c, err := ready.Accept()
 		if err != nil {
 			results <- err.Error()
@@ -133,10 +141,12 @@ kwbox vsock open 0,1=%d -- busybox sh -c 'busybox wc -c'
 kwbox vsock listen -d 5000 -- busybox sh -c 'read line; echo "guest got $line"'
 kwbox vsock forward -d 5001
 busybox nc -l -p 7000 -s 127.0.0.1 -e busybox sh -c 'read line; echo "TCP got $line"' &
-busybox sleep 0.2
+# Until it listens: port 7000, which is 1B58.
+until busybox grep -q ':1B58 .* 0A ' /proc/net/tcp; do busybox sleep 0.02; done
 kwbox vsock open 1=1026 -- busybox true
 kwbox vsock open 0=9 -- busybox true 2>&1 || echo no-listener
 wait
+kwbox vsock open 0=1027 -- busybox cat
 exec busybox poweroff -f
 `, size>>20, source.Port())
 	err := Run(ctx, Config{Kernel: Bundle, CPUs: cpus, Sockets: sockets, Console: &output, InitFiles: map[string][]byte{"init": []byte(init)}})

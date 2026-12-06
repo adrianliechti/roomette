@@ -29,8 +29,11 @@ import (
 
 // The virtio IDs of the devices that Roomette has.
 const (
-	IDSocket = 19 // virtio-vsock
-	IDFS     = 26 // virtio-fs
+	IDNet     = 1  // virtio-net
+	IDBlock   = 2  // virtio-blk
+	IDBalloon = 5  // virtio-balloon
+	IDSocket  = 19 // virtio-vsock
+	IDFS      = 26 // virtio-fs
 )
 
 // The features of every device: the transport's own.
@@ -91,8 +94,8 @@ type Bus struct {
 	mem   []byte
 	slots []*slot
 	// kick has a CPU of the guest call Poll or Interrupt soon, from any
-	// goroutine.
-	kick func()
+	// goroutine: the CPU of that number, if the host can choose.
+	kick func(cpu int)
 	// work says that a device called wake and was not served since.
 	work atomic.Bool
 }
@@ -114,12 +117,16 @@ type slot struct {
 	pending atomic.Uint32
 	irq     atomic.Bool
 	work    atomic.Bool
+	// last is the CPU that notified the device last: where it is woken
+	// next. What a device does for a guest's program by itself, such as
+	// taking a packet for it, so ends where the program most likely runs.
+	last atomic.Int32
 }
 
 // NewBus is the bus of devices for a guest whose memory is mem. kick has a
 // CPU of the guest call Poll or Interrupt soon and is called from any
-// goroutine.
-func NewBus(mem []byte, devices []Device, kick func()) *Bus {
+// goroutine, with the number of the CPU that it is best to be.
+func NewBus(mem []byte, devices []Device, kick func(cpu int)) *Bus {
 	b := &Bus{mem: mem, kick: kick}
 	for _, d := range devices {
 		b.slots = append(b.slots, &slot{bus: b, dev: d, sizes: d.Queues()})
@@ -220,7 +227,7 @@ func (s *slot) reset() {
 func (s *slot) wake() {
 	s.work.Store(true)
 	s.bus.work.Store(true)
-	s.bus.kick()
+	s.bus.kick(int(s.last.Load()))
 }
 
 // QueueMax is wasm_driver_virtio_queue_max: the size of queue q, or 0 where
@@ -263,13 +270,16 @@ func (b *Bus) QueueSet(i, q, n, desc, avail, used uint64) int32 {
 	return 0
 }
 
-// Notify is wasm_driver_virtio_notify: the driver added buffers to queue q.
-// It says whether to interrupt the CPU that called it: the device returned
-// buffers.
-func (b *Bus) Notify(i, q uint64) bool {
+// Notify is wasm_driver_virtio_notify, on the CPU of that number: the driver
+// added buffers to queue q. It says whether to interrupt the CPU that called
+// it: the device returned buffers.
+func (b *Bus) Notify(cpu int, i, q uint64) bool {
 	s := b.slot(i)
 	if s == nil {
 		return false
+	}
+	if int(s.last.Load()) != cpu {
+		s.last.Store(int32(cpu))
 	}
 	s.mu.RLock()
 	if s.live && q < uint64(len(s.queues)) {

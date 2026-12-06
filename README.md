@@ -61,11 +61,11 @@ hello from Linux 7.3.7+ aarch64
 | `Kernel` | The kernel to boot. `Bundle` is the embedded release, and `KernelBytes(path)` loads another build. `Bundle32` is the kernel for a browser: for one CPU and with 32-bit addresses, which a WebAssembly engine runs faster; it reaches 4 GiB of memory. |
 | `InitFiles` | Executable files added to the initramfs. A name ending in `/` creates a directory. |
 | `Console` | Receives the guest console: the kernel log and whatever PID 1 prints. |
-| `Disks` | Files attached as block devices `/dev/wda`, `/dev/wdb` and so on. |
-| `Network` | An optional private network from `NewNetwork`. |
+| `Disks` | Files attached as block devices `/dev/vda`, `/dev/vdb` and so on. |
+| `Network` | An optional private network from `NewNetwork`: the guest's `eth0`. |
 | `Sockets` | The guest's `AF_VSOCK` sockets, from `vsock.New`: streams between guest programs and this process with no network between them. See [Sockets](#sockets). |
 | `Shares` | File systems of the host, such as a directory, that the guest mounts with `mount -t virtiofs`. See [Shared directories](#shared-directories). |
-| `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 128 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory. The kernel touches about 1.5 % of them when it boots, for its record of every page: 2 GiB and a second for a guest of 128 GiB. |
+| `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 128 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory, and those that it frees go back to the host within seconds. The kernel touches about 1.5 % of them when it boots, for its record of every page: 2 GiB and a second for a guest of 128 GiB. |
 | `CPUs` | How many CPUs the guest has, from 1 to 16. 0 means 1. Each one is a thread of the host, and guest programs run on all of them at once. See [the limitations](#limitations) for what takes turns instead. |
 
 There are three places to hook into the boot:
@@ -122,6 +122,8 @@ Run `file ./app` on the host to see a program's format and target. A static ELF 
 - `Dial(ctx, 80)` connects to a guest port from this process, without opening a host port.
 - The guest reaches the host's loopback at `192.168.127.254` (`HostIP`), which its DNS also resolves for `host.containers.internal` and `host.docker.internal`. Anything listening on the host's loopback is therefore reachable from the guest.
 
+The network is a TCP/IP stack in this process, gVisor's, and the guest's Ethernet device is its only link: a packet goes from the guest's memory into the stack and back with nothing between. The device is standard virtio-net. Neither side computes or verifies checksums, which a packet that never leaves the process's memory does not need, and TCP segments are as large as the window allows in both directions instead of the MTU. On a 4-core x86-64 host a guest with one CPU downloads at about 1.2 GiB/s and uploads at about 550 MiB/s, from and to a server on the host's loopback as well as a listener on the gateway. The network is IPv4.
+
 The network stack logs through logrus at info level. Call `logrus.SetLevel(logrus.WarnLevel)` to quiet it.
 
 ## Sockets
@@ -152,7 +154,7 @@ The device is standard virtio-vsock, which the kernel's own driver serves, so an
 
 With `-d` the command returns once the port listens and serves in the background.
 
-A stream moves about 1.8 GiB/s from the guest to the host and 1.5 to 2.3 GiB/s the other way, measured on a 4-core x86-64 host, where TCP through the user-mode network moves about 130 and 80 MiB/s.
+A stream moves about 1.8 GiB/s from the guest to the host and 1.5 to 2.3 GiB/s the other way, measured on a 4-core x86-64 host, with no address, no DHCP and no TCP in the way.
 
 ## Shared directories
 
@@ -181,7 +183,7 @@ A `Dir` serves the directory with the rights of the process, and nothing outside
 - The owner. Files belong to `Owner`, except those that a guest program created as another user or gave away with `chown`.
 - FIFOs, sockets and device nodes that guest programs create. The host has an empty file for each, which `Close` removes, and the guest's kernel does the rest, as it does for those on a disk: they connect the guest's programs, not the guest and the host.
 
-`ReadOnly` refuses every change.
+`virtiofs.ReadOnlyFS(home)` is the same files for a guest that is not to change them, and one `Dir` can serve several shares, of one guest or of several at once. `Owners` and `SetOwner` carry the owners that a `Dir` keeps from one to the next.
 
 `virtiofs.FromFS` makes a share of any `fs.FS`, for a guest that only reads: files that the program embeds, a zip archive, files in memory, or a directory.
 
@@ -216,14 +218,14 @@ The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskT
 
 A writable disk takes discards (TRIM) and write-zeroes. The space the guest frees goes back to the host where the host's file system can free part of a file: ext4, XFS, Btrfs and APFS can, and on Windows NTFS and ReFS can for a sparse file, as `Seed` makes a data disk. The kernel's `/init` mounts the data disk with `discard`, so the blocks of a deleted file are freed at once, and `fstrim` frees what was deleted before. A data disk can therefore be far larger than what it holds.
 
-Each disk has a thread of its own for reads and writes of more than 64 KiB and for discards, and the guest goes on while it works: read-ahead and write-back overlap with the guest's code. A smaller read or write, or a flush, which the guest usually waits on, is served at once on the guest CPU that asks for it; with several CPUs, each submits its own requests. A request reaches the host's file in one call where the host has vectored I/O (Linux and macOS), and on Windows in one positioned `ReadFile` or `WriteFile` a segment, without the lock and seeks of `os.File.ReadAt`. A flush writes the data and what it takes to find it again, but not the file's times: `fdatasync` on Linux, `NtFlushBuffersFileEx` on Windows where the file system takes it.
+A disk is a standard virtio-blk device with a queue for each guest CPU. Each disk has a thread of its own for reads and writes of more than 64 KiB and for discards, and the guest goes on while it works: read-ahead and write-back overlap with the guest's code. A smaller read or write, or a flush, which the guest usually waits on, is served at once on the guest CPU that asks for it; with several CPUs, each sends its own requests. A request reaches the host's file in one call where the host has vectored I/O (Linux and macOS), and on Windows in one positioned `ReadFile` or `WriteFile` a segment, without the lock and seeks of `os.File.ReadAt`. A flush writes the data and what it takes to find it again, but not the file's times: `fdatasync` on Linux, `NtFlushBuffersFileEx` on Windows where the file system takes it.
 
 ## How it works
 
 | Layer | What Roomette does |
 | --- | --- |
-| Kernel execution | [`internal/kernel`](internal/kernel) compiles the kernel's WebAssembly to native code, provides linear memory, switches kernel stacks and implements the host calls for clocks, console, disk I/O and networking. Networking uses gVisor through gvisor-tap-vsock. |
-| Virtio devices | Sockets and shares are standard virtio devices, which the kernel's stock virtio-vsock and virtio-fs drivers serve. [`internal/virtio`](internal/virtio) is the host's side of the transport: the devices' registers as host calls, and their queues, which are rings in the guest's memory that [`vsock`](vsock) and [`virtiofs`](virtiofs) read and fill in place. Every guest CPU calls the host for a device, and is interrupted for what the device did for it. |
+| Kernel execution | [`internal/kernel`](internal/kernel) compiles the kernel's WebAssembly to native code, provides linear memory, switches kernel stacks and implements the host calls for clocks, the console and the devices. |
+| Virtio devices | Every device but the console is a standard virtio device, which the kernel's stock drivers serve: disks (virtio-blk), the network (virtio-net), sockets (virtio-vsock), shares (virtio-fs) and the balloon through which the guest gives back the memory that it frees (virtio-balloon, free page reporting). [`internal/virtio`](internal/virtio) is the host's side of the transport: the devices' registers as host calls, and their queues, which are rings in the guest's memory that the devices read and fill in place. Every guest CPU calls the host for a device, and is interrupted for what the device did for it; what a device does by itself, such as taking a packet for the guest, it brings to the CPU that it last heard from. The network's stack is gVisor's, with the DNS, DHCP and forwarding services of gvisor-tap-vsock. |
 | Guest CPUs | [`internal/a64`](internal/a64) and [`internal/x64`](internal/x64) translate AArch64 and x86-64 user code to ARM64 or x86-64 host code. Each has a Go interpreter for whatever its translators hand back. Both reach the guest's memory through the kernel's page tables with [`internal/mmu`](internal/mmu). In a browser, their `wasm` subpackages translate to WebAssembly instead, for the runtime in [`internal/wasm`](internal/wasm). |
 | User MMU | Roomette walks each address space's four-level page tables, checks user permissions, caches translations and reports faults. Linux owns the tables, maps pages, does copy-on-write and handles the faults. |
 | Linux and boot | [`tools/kernel`](tools/kernel) holds the `arch/wasm` port and other Linux patches, the CPU ABI and adapter, the initramfs, the disk template and the bundle writer. Upstream Linux supplies system calls, processes, signals, scheduling, file systems and TCP/IP. |
@@ -231,7 +233,7 @@ Each disk has a thread of its own for reads and writes of more than 64 KiB and f
 ### Where the code is
 
 ```
-roomette            Run and its configuration; the devices, the disk, the network
+roomette            Run and its configuration; the disks (blk.go), the network (net.go), the balloon
 vsock/              the guest's AF_VSOCK sockets: the virtio-vsock device, listeners and streams
 virtiofs/           shares: the virtio-fs device, its FUSE server, and a directory of the host
 internal/

@@ -79,12 +79,12 @@ var workloads = []workload{
 	{"smp", "4x fault x33k", 512, `for j in 1 2 3 4; do $B dd if=/dev/zero of=/dev/null bs=128M count=1 status=none & done; wait`},
 	{"smp", "4x tmpfs", 512, `for j in 1 2 3 4; do ($B dd if=/dev/zero of=/tmp/f$j bs=1M count=128 status=none; $B cat /tmp/f$j > /dev/null; $B rm /tmp/f$j) & done; wait`},
 
-	// Disk: /dev/wda is a raw file, /dev/wdb the kernel's ext4 data disk.
-	{"disk", "raw write", 512, `$B dd if=/dev/zero of=/dev/wda bs=1M count=512 conv=fsync status=none`},
-	{"disk", "raw read", 512, `echo 3 > /proc/sys/vm/drop_caches; $B dd if=/dev/wda of=/dev/null bs=1M count=512 status=none`},
-	{"disk", "direct 4k read x20k", 78, `$B dd if=/dev/wda of=/dev/null bs=4k count=20000 iflag=direct status=none`},
-	{"disk", "direct 4k write x20k", 78, `$B dd if=/dev/zero of=/dev/wda bs=4k count=20000 oflag=direct status=none`},
-	{"disk", "fsync x200", 0, `i=0; while [ $i -lt 200 ]; do $B dd if=/dev/zero of=/dev/wda bs=4k count=1 seek=$i conv=fsync status=none; i=$((i+1)); done`},
+	// Disk: /dev/vda is a raw file, /dev/vdb the kernel's ext4 data disk.
+	{"disk", "raw write", 512, `$B dd if=/dev/zero of=/dev/vda bs=1M count=512 conv=fsync status=none`},
+	{"disk", "raw read", 512, `echo 3 > /proc/sys/vm/drop_caches; $B dd if=/dev/vda of=/dev/null bs=1M count=512 status=none`},
+	{"disk", "direct 4k read x20k", 78, `$B dd if=/dev/vda of=/dev/null bs=4k count=20000 iflag=direct status=none`},
+	{"disk", "direct 4k write x20k", 78, `$B dd if=/dev/zero of=/dev/vda bs=4k count=20000 oflag=direct status=none`},
+	{"disk", "fsync x200", 0, `i=0; while [ $i -lt 200 ]; do $B dd if=/dev/zero of=/dev/vda bs=4k count=1 seek=$i conv=fsync status=none; i=$((i+1)); done`},
 	{"disk", "ext4 write", 256, `$B dd if=/dev/zero of=/mnt/big bs=1M count=256 conv=fsync status=none`},
 	{"disk", "ext4 read", 256, `echo 3 > /proc/sys/vm/drop_caches; $B dd if=/mnt/big of=/dev/null bs=1M status=none`},
 	{"disk", "ext4 sha256", 256, `echo 3 > /proc/sys/vm/drop_caches; $B sha256sum /mnt/big > /dev/null`},
@@ -99,7 +99,7 @@ B=%[1]s
 $B mount -t devtmpfs dev /dev
 $B mount -t proc proc /proc
 $B mount -t tmpfs tmp /tmp
-$B mount -t ext4 /dev/wdb /mnt || echo "no data disk"
+$B mount -t ext4 /dev/vdb /mnt || echo "no data disk"
 echo "@@ boot"
 `
 

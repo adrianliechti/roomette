@@ -86,7 +86,7 @@ onmessage = async (e) => {
   }
 };
 
-async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", jit = true, hot = 0, spec = -1, options = {} }) {
+async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, options = {} }) {
   if (!Number.isInteger(memoryMiB) || memoryMiB < LEAST_MIB || memoryMiB > MOST_MIB) {
     throw new Error(`memory of ${memoryMiB} MiB: it must be from ${LEAST_MIB} to ${MOST_MIB}`);
   }
@@ -98,6 +98,8 @@ async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", ji
 
   const kernel = await WebAssembly.compileStreaming(fetch("roomette.wasm"));
   const initrd = new Uint8Array(WebAssembly.Module.customSections(kernel, "roomette.initrd")[0]);
+  // The kernel's own command line, unless the page has another.
+  cmdline ||= new TextDecoder().decode(WebAssembly.Module.customSections(kernel, "roomette.cmdline")[0]);
   const pages = memoryMiB * 16; // of 64 KiB
   memory = new WebAssembly.Memory({ initial: pages, maximum: pages });
   view = new Uint8Array(memory.buffer);
@@ -327,13 +329,6 @@ async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", ji
     wasm_snapshot_point: zero.i32,
     wasm_dump_stacktrace: (buf) => { bytes()[num(buf)] = 0; },
     wasm_driver_console_size: () => (24 << 16) | 80,
-    wasm_driver_block_info: () => ENODEV,
-    wasm_driver_block_reap: zero.i64,
-    wasm_driver_block_submit: zero.i32,
-    wasm_driver_net_init: () => -1n,
-    wasm_driver_net_rx_len: zero.i64,
-    wasm_driver_net_recv: zero.i64,
-    wasm_driver_net_send: zero.i64,
     // No virtio devices: the kernel asks for the first and makes none of
     // the transport's other calls.
     wasm_driver_virtio_init: () => ENODEV,

@@ -3,6 +3,7 @@ package virtiofs
 import (
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -78,6 +79,27 @@ func TestDirOwners(t *testing.T) {
 	}
 	if a := stat(t, d, "link"); a.UID != 7 {
 		t.Errorf("another name of the file: %d", a.UID)
+	}
+	// What the Dir keeps of owners goes to another Dir of the directory.
+	owners := d.Owners()
+	if want := map[string]Owner{"host": {42, 1000}, "moved": {}, "moved/file": {7, 8}, "link": {7, 8}}; !maps.Equal(owners, want) {
+		t.Errorf("owners %v, want %v", owners, want)
+	}
+	next, err := NewDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	next.Owner = d.Owner
+	for name, owner := range owners {
+		next.SetOwner(name, owner)
+	}
+	if a := stat(t, next, "moved/file"); a.UID != 7 || a.GID != 8 {
+		t.Errorf("the file in another Dir: %d:%d", a.UID, a.GID)
+	}
+	next.SetOwner("host", next.Owner)
+	if a, kept := stat(t, next, "host"), next.Owners(); a.UID != 1000 || len(kept) != 3 {
+		t.Errorf("a file given back to the Dir's owner: %d, kept %v", a.UID, kept)
 	}
 	// Back to the Dir's owner, a file has no mark.
 	uid, gid := uint32(1000), uint32(1000)
@@ -251,8 +273,8 @@ func TestDirFiles(t *testing.T) {
 		t.Errorf("the file system: %+v, %v", s, err)
 	}
 
-	d.ReadOnly = true
-	f, err = d.Open("target", ReadOnly)
+	ro := ReadOnlyFS(d)
+	f, err = ro.Open("target", ReadOnly)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,15 +282,18 @@ func TestDirFiles(t *testing.T) {
 	if n, _ := f.ReadAt(buf, 0); string(buf[:n]) != "data" {
 		t.Errorf("read %q", buf[:n])
 	}
+	if a, err := ro.Stat("target"); err != nil || a.Size != 4 {
+		t.Errorf("attributes: %+v, %v", a, err)
+	}
 	for what, err := range map[string]error{
-		"open to write": func() error { _, err := d.Open("target", ReadWrite); return err }(),
-		"truncate":      func() error { _, err := d.Open("target", ReadOnly|Truncate); return err }(),
-		"create":        func() error { _, err := d.Create("new", WriteOnly, 0o644, d.Owner); return err }(),
-		"mkdir":         d.Mkdir("new", 0o755, d.Owner),
-		"unlink":        d.Unlink("target"),
-		"rename":        d.Rename("target", "other", 0),
-		"chmod":         d.SetAttr("target", nil, SetAttr{Mode: &mode}),
-		"symlink":       d.Symlink("target", "other", d.Owner),
+		"open to write": func() error { _, err := ro.Open("target", ReadWrite); return err }(),
+		"truncate":      func() error { _, err := ro.Open("target", ReadOnly|Truncate); return err }(),
+		"create":        func() error { _, err := ro.Create("new", WriteOnly, 0o644, d.Owner); return err }(),
+		"mkdir":         ro.Mkdir("new", 0o755, d.Owner),
+		"unlink":        ro.Unlink("target"),
+		"rename":        ro.Rename("target", "other", 0),
+		"chmod":         ro.SetAttr("target", nil, SetAttr{Mode: &mode}),
+		"symlink":       ro.Symlink("target", "other", d.Owner),
 	} {
 		if errno(err) != EROFS {
 			t.Errorf("%s in a share that is not to be written: %v", what, err)

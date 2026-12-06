@@ -29,12 +29,14 @@ import (
 // the guest too, and the guest's: nothing connects a program of the guest
 // to one of the host through it.
 //
-// The fields are for before the guest runs.
+// One Dir can be the FS of several shares, of one guest or of several at
+// once, which then agree on what it keeps. For a guest that is not to change
+// the files, see ReadOnlyFS.
+//
+// Owner is for before the guest runs.
 type Dir struct {
 	// Owner is the user and group of the guest that the files belong to.
 	Owner Owner
-	// ReadOnly has the guest change nothing.
-	ReadOnly bool
 
 	root *os.Root
 	// marks is what the guest gave files that the host's cannot hold.
@@ -154,6 +156,28 @@ func (d *Dir) setMark(name string, change func(m *mark)) {
 	d.marks[name] = m
 }
 
+// Owners returns the owners of the files that are not Owner's, by the
+// files' names: what programs of the guest made as another user or gave
+// away. A program that wants them to outlast the Dir keeps them, and gives
+// them to the next one with SetOwner.
+func (d *Dir) Owners() map[string]Owner {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	owners := map[string]Owner{}
+	for name, m := range d.marks {
+		if m.owned {
+			owners[name] = m.owner
+		}
+	}
+	return owners
+}
+
+// SetOwner gives a file an owner, as chown in the guest does. The host's
+// file stays whose it is.
+func (d *Dir) SetOwner(name string, owner Owner) {
+	d.setMark(name, func(m *mark) { m.owned, m.owner = true, owner })
+}
+
 // made is for a file that a program of the guest made: it is that user's,
 // and has the mode's bits above the permissions, which no file is made
 // with. typ and rdev are those of a FIFO, socket or device.
@@ -267,9 +291,6 @@ func (d *Dir) Open(name string, flags OpenFlags) (File, error) {
 	if badName(name) {
 		return nil, ENOENT
 	}
-	if d.ReadOnly && (flags.Access() != ReadOnly || flags&Truncate != 0) {
-		return nil, EROFS
-	}
 	f, err := d.root.OpenFile(name, hostFlags(flags), 0)
 	if err != nil {
 		return nil, err
@@ -285,9 +306,6 @@ func (d *Dir) Open(name string, flags OpenFlags) (File, error) {
 
 // change says whether the guest may make or change the file of a name.
 func (d *Dir) change(names ...string) error {
-	if d.ReadOnly {
-		return EROFS
-	}
 	for _, name := range names {
 		if badName(name) {
 			return EINVAL
@@ -394,9 +412,6 @@ func (d *Dir) Rename(name, to string, flags uint32) error {
 }
 
 func (d *Dir) SetAttr(name string, file File, set SetAttr) error {
-	if d.ReadOnly {
-		return EROFS
-	}
 	f, _ := file.(*dirFile)
 	if set.Size != nil {
 		var err error
@@ -483,12 +498,7 @@ type dirFile struct {
 
 func (f *dirFile) ReadAt(p []byte, offset int64) (int, error) { return f.f.ReadAt(p, offset) }
 
-func (f *dirFile) WriteAt(p []byte, offset int64) (int, error) {
-	if f.d.ReadOnly {
-		return 0, EROFS
-	}
-	return f.f.WriteAt(p, offset)
-}
+func (f *dirFile) WriteAt(p []byte, offset int64) (int, error) { return f.f.WriteAt(p, offset) }
 
 func (f *dirFile) Close() error { return f.f.Close() }
 

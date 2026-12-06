@@ -34,7 +34,7 @@ func guestNetwork(t *testing.T, cpus int) {
 		t.Fatal(err)
 	}
 	defer n.Close()
-	ln, err := n.stack.Listen("tcp", "192.168.127.1:8080")
+	ln, err := n.Listen(8080)
 	if err != nil {
 		t.Fatal(err)
 	}

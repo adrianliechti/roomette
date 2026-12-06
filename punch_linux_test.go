@@ -70,7 +70,7 @@ func TestGuestTrimFreesHostSpace(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			var console bytes.Buffer
-			init := "#!/bin/busybox sh\nB=/bin/busybox\n$B mount -t devtmpfs dev /dev\n$B mount -t proc proc /proc\n$B mount -t ext4 /dev/wda /mnt || $B halt -f\n" + script + "$B umount /mnt\nexec $B poweroff -f\n"
+			init := "#!/bin/busybox sh\nB=/bin/busybox\n$B mount -t devtmpfs dev /dev\n$B mount -t proc proc /proc\n$B mount -t ext4 /dev/vda /mnt || $B halt -f\n" + script + "$B umount /mnt\nexec $B poweroff -f\n"
 			err := Run(ctx, Config{Kernel: Bundle, CPUs: cpus, Memory: 512 << 20, Console: &console, Disks: []Disk{{File: f, Size: 4 << 30}},
 				InitFiles: map[string][]byte{"init": []byte(init)}})
 			if err != nil {
@@ -86,7 +86,7 @@ func TestGuestTrimFreesHostSpace(t *testing.T) {
 			"echo \"keep $($B sha256sum /mnt/keep | $B cut -d' ' -f1)\"\n")
 		written := allocated()
 		out := boot("$B rm /mnt/f\n$B sync\n$B fstrim -v /mnt\n" +
-			"$B umount /mnt\necho 3 > /proc/sys/vm/drop_caches\n$B mount -t ext4 /dev/wda /mnt\n" +
+			"$B umount /mnt\necho 3 > /proc/sys/vm/drop_caches\n$B mount -t ext4 /dev/vda /mnt\n" +
 			"echo \"keep $($B sha256sum /mnt/keep | $B cut -d' ' -f1)\"\n")
 		trimmed := allocated()
 		sum := func(out string) string {

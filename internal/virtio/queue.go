@@ -161,6 +161,29 @@ func (q *Queue) push(head uint16, n uint32) {
 	atomic.StoreUint32(word(q.mem, q.used), uint32(q.idx)<<16)
 }
 
+// Used is a chain to return to the driver, with how much was written to
+// its buffers.
+type Used struct {
+	Head uint16
+	Len  uint32
+}
+
+// PushAll returns chains to the driver at once: it finds all of them or
+// none, as it must the buffers of one packet.
+func (q *Queue) PushAll(used []Used) {
+	q.mu.Lock()
+	if q.num != 0 && len(used) != 0 {
+		for i, u := range used {
+			at := q.used + 4 + 8*uint64(uint32(q.idx+uint16(i))%q.num)
+			binary.LittleEndian.PutUint32(q.mem[at:], uint32(u.Head))
+			binary.LittleEndian.PutUint32(q.mem[at+4:], u.Len)
+		}
+		q.idx += uint16(len(used))
+		atomic.StoreUint32(word(q.mem, q.used), uint32(q.idx)<<16)
+	}
+	q.mu.Unlock()
+}
+
 // Interrupt has the driver told that the device returned chains, unless
 // the driver asked not to be told: it is then looking at the ring already,
 // and looks once more after it asks to be told again. The CPU that the
@@ -188,10 +211,15 @@ func Size(bufs [][]byte) int {
 // Undo puts the chain that Pop took last back, to be the next that it
 // takes: the device has no use for it yet. Nothing may have taken or
 // returned a chain since.
-func (q *Queue) Undo() {
+func (q *Queue) Undo() { q.Rewind(1) }
+
+// Rewind puts the last n chains that Pop took back, to be taken again in
+// their order. Nothing may have taken or returned a chain since the first
+// of them was taken.
+func (q *Queue) Rewind(n int) {
 	q.mu.Lock()
 	if q.num != 0 {
-		q.next--
+		q.next -= uint16(n)
 	}
 	q.mu.Unlock()
 }

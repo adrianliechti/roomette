@@ -41,16 +41,16 @@ const expected = several
 if (exported !== expected) {
     throw new Error(`unexpected kernel exports: ${exported}`);
 }
-// The kernel's devices beside the console, the disks and Ethernet are the
-// host's virtio devices: it has the transport's nine imports and none of the
-// drivers that the port has for a display, input, sound, sockets of its own
-// or shared memory.
+// The kernel's devices beside the console are the host's virtio devices: it
+// has the transport's nine imports and none of the drivers that the port
+// has for disks, Ethernet, a display, input, sound, sockets of its own or
+// shared memory.
 const virtio = ["init", "features", "set_features", "config", "status", "queue_max", "queue_set", "notify", "interrupt"]
     .map(name => `wasm_driver_virtio_${name}`).sort().join(" ");
 if (imports.filter(i => i.name.startsWith("wasm_driver_virtio_")).map(i => i.name).sort().join(" ") !== virtio) {
     throw new Error("the virtio transport's imports are not the nine that the host answers");
 }
-const unused = imports.find(i => /^wasm_driver_(fb|input|sound|vsock|shm)_/.test(i.name));
+const unused = imports.find(i => /^wasm_driver_(block|net|fb|input|sound|vsock|shm)_/.test(i.name));
 if (unused) {
     throw new Error(`unexpected import ${unused.name}: the kernel has no such driver`);
 }

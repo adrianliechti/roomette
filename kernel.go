@@ -2,13 +2,10 @@
 package roomette
 
 import (
-	"context"
 	_ "embed"
 	"encoding/binary"
 	"io"
-	"math"
 	"os"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -152,8 +149,9 @@ type hostTime struct {
 type machine struct {
 	mem   ram
 	disks []*disk
-	blk   blockIO
-	net   *Network
+	// spin has the first CPU look for a while, where it would idle, for a
+	// request that a disk's worker is about to finish (awaitDisks).
+	spin bool
 	// The virtio devices, and what wakes the idle loop for them where the
 	// kernel's memory is the kernel goroutine's alone.
 	vio      *virtio.Bus
@@ -168,7 +166,7 @@ func knownDevice(n string) bool {
 	case "wasm_switch_to", "wasm_snapshot_point", "wasm_dump_stacktrace":
 		return true
 	}
-	for _, d := range []string{"block_", "console_", "net_", "virtio_"} {
+	for _, d := range []string{"console_", "virtio_"} {
 		if strings.HasPrefix(n, "wasm_driver_"+d) {
 			return true
 		}
@@ -177,14 +175,6 @@ func knownDevice(n string) bool {
 }
 func (m *machine) device(name string, s []uint64) {
 	switch name {
-	case "wasm_driver_block_info":
-		m.blockInfo(s)
-	case "wasm_driver_block_submit":
-		m.submit(s)
-	case "wasm_driver_block_reap":
-		s[0] = m.reap()
-	case "wasm_driver_net_init", "wasm_driver_net_send", "wasm_driver_net_rx_len", "wasm_driver_net_recv":
-		m.network(name, s)
 	case "wasm_dump_stacktrace":
 		m.mem.WriteUint8(s[0], 0)
 	case "wasm_driver_console_size":
@@ -227,93 +217,6 @@ const ipiStop = 1 << 26
 // CPU.
 func (m *machine) pending() bool {
 	return m.irq != 0 && m.irq%4 == 0 && m.mem.in(m.irq, 4) && atomic.LoadUint32((*uint32)(unsafe.Pointer(&m.mem[m.irq]))) != 0
-}
-
-// poll_oneoff is the kernel idle loop. A device interrupt wakes it even
-// when the requested clock timeout has not expired, a finished disk request
-// among them, and so does, with idle, another CPU's interrupt for the one
-// that is idle: what it notifies the kernel's word of interrupts of.
-func (m *machine) poll(ctx context.Context, idle listener, subs, events, n, count uint64) uint32 {
-	if n == 0 {
-		return wasiInvalid
-	}
-	subscriptions, ok := m.mem.records(subs, n, 48)
-	event, valid := m.mem.Read(events, 32)
-	if !ok || !valid || !m.mem.WriteUint32Le(count, 0) {
-		return wasiFault
-	}
-	var clock []byte
-	shortest := time.Duration(math.MaxInt64)
-	for len(subscriptions) > 0 {
-		sub := subscriptions[:48]
-		subscriptions = subscriptions[48:]
-		if sub[8] != 0 {
-			continue
-		}
-		ns := binary.LittleEndian.Uint64(sub[24:])
-		if binary.LittleEndian.Uint16(sub[40:])&1 != 0 {
-			now := uint64(time.Since(m.boot))
-			if binary.LittleEndian.Uint32(sub[16:]) == 0 {
-				now = uint64(time.Now().UnixNano())
-			}
-			ns -= min(ns, now)
-		}
-		delay := time.Duration(min(ns, math.MaxInt64))
-		if delay <= shortest {
-			shortest, clock = delay, sub
-		}
-	}
-	if shortest > 0 && m.awaitBlock() {
-		return 0
-	}
-	if m.vio.Waiting() {
-		m.pollVirtio()
-		return 0
-	}
-	var notify <-chan struct{}
-	if m.net != nil {
-		// Frames that the kernel has the interrupt for and did not look
-		// at are no reason not to sleep.
-		if !m.net.told && len(m.net.peek()) > 0 {
-			m.raiseNetworkIRQ()
-			return 0
-		}
-		notify = m.net.wake
-	}
-	if shortest > 0 {
-		var wake <-chan struct{}
-		if idle != nil {
-			wake = idle.Listen(m.irq)
-			defer idle.Unlisten(m.irq)
-			if m.pending() {
-				return 0
-			}
-		}
-		t := time.NewTimer(shortest)
-		defer t.Stop()
-		select {
-		case <-ctx.Done():
-			runtime.Goexit()
-		case <-notify:
-			m.raiseNetworkIRQ()
-			return 0
-		case <-m.blk.wake:
-			m.raiseBlockIRQ()
-			return 0
-		case <-m.vioWake:
-			m.pollVirtio()
-			return 0
-		case <-wake:
-			return 0
-		case <-t.C:
-		}
-	}
-	if clock != nil {
-		copy(event, clock[:8]) // userdata
-		clear(event[8:])
-		m.mem.WriteUint32Le(count, 1)
-	}
-	return 0
 }
 
 // KernelBytes uses the release embedded in the executable by default.

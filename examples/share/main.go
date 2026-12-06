@@ -51,15 +51,15 @@ func main() {
 		log.Fatal(err)
 	}
 	defer files.Close()
-	// The guest's root owns the files, and changes none of them.
+	// The guest's root owns the files.
 	files.Owner = virtiofs.Owner{UID: 0, GID: 0}
-	files.ReadOnly = true
 
 	err = roomette.Run(context.Background(), roomette.Config{
 		Kernel:  roomette.Bundle,
 		Console: os.Stdout,
 		Shares: []roomette.Share{
-			{Tag: "host", FS: files},
+			// The guest changes none of them.
+			{Tag: "host", FS: virtiofs.ReadOnlyFS(files)},
 			// These files never change, so the guest need not ask again.
 			{Tag: "embedded", FS: virtiofs.FromFS(embedded), Timeout: time.Hour},
 		},

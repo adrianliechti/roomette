@@ -69,12 +69,8 @@ func guestShares(t *testing.T, cpus int, timeout time.Duration) {
 	}
 	defer home.Close()
 	home.Owner = virtiofs.Owner{UID: 1000, GID: 1000}
-	readonly, err := virtiofs.NewDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer readonly.Close()
-	readonly.ReadOnly = true
+	// The same files for a share that is not to be written.
+	readonly := virtiofs.ReadOnlyFS(home)
 	// Files that are not on a disk at all.
 	memory := fstest.MapFS{
 		"motd":         {Data: []byte("from the host's memory\n"), Mode: 0o644},

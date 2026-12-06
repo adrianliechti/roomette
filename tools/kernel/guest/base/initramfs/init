@@ -64,12 +64,12 @@ case $mode in
 	;;
 esac
 
-# label NAME: the disk (wd*, the host's) whose ext4 or erofs volume label is
+# label NAME: the disk (vd*, the host's) whose ext4 or erofs volume label is
 # NAME, in $found, and its type in $type. The label is read with dd: blkid
 # would probe many formats, and on an image read over a network each probe
 # is a request.
 label() {
-	for b in /sys/class/block/wd*; do
+	for b in /sys/class/block/vd*; do
 		[ -e "$b" ] || continue
 		b=/dev/${b##*/}
 		# The superblock is 1024 bytes in; ext4's label is at 120 in it,
