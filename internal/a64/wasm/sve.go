@@ -457,11 +457,15 @@ func (t *wtr) vmul(eb uint32) {
 }
 
 // vmulh pushes the high halves of the products of the elements of eb bits
-// of Za and Zb, signed or not; it reports false for doublewords.
-func (t *wtr) vmulh(eb uint32, signed bool, a, b uint32) bool {
+// of Za and Zb, signed or not.
+func (t *wtr) vmulh(eb uint32, signed bool, a, b uint32) {
 	c := &t.C
 	if eb == 64 {
-		return false
+		t.zlanes(eb, func(e int) {
+			x, y := t.zelemLocal(a, e, eb, false), t.zelemLocal(b, e, eb, false)
+			t.mulh64(x, y, t.TmpI64(), t.TmpI64(), signed)
+		})
+		return
 	}
 	op := w.VExtMul[zSz(eb)+1]
 	if !signed {
@@ -481,7 +485,6 @@ func (t *wtr) vmulh(eb uint32, signed bool, a, b uint32) bool {
 		lanes[k] = byte(2*size*e + size + j)
 	}
 	c.Shuffle(lanes)
-	return true
 }
 
 // vminmax pushes SMAX, UMAX, SMIN or UMIN (op 8 to 11) of the elements of
@@ -588,7 +591,7 @@ func (t *wtr) zop2(op, eb, a, b uint32) bool {
 		t.vget(b)
 		t.vmul(eb)
 	case 0x12, 0x13:
-		return t.vmulh(eb, op == 0x12, a, b)
+		t.vmulh(eb, op == 0x12, a, b)
 	case 0x14, 0x15:
 		t.zdiv(eb, op == 0x14, a, b)
 	case 0x16, 0x17:
@@ -621,9 +624,6 @@ func (t *wtr) zBinary(inst uint32) bool {
 		return false
 	}
 	eb, d := zEsize(inst), a64.Rd(inst)
-	if (opc == 0x12 || opc == 0x13) && eb == 64 {
-		return false
-	}
 	t.zmerge(d, inst>>10&7, eb, func() { t.zop2(opc, eb, d, a64.Rn(inst)) })
 	return true
 }

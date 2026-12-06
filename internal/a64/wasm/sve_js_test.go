@@ -66,7 +66,10 @@ func svePredicate(r *rand.Rand) uint16 {
 }
 
 // randomSVEImage is randomImage with random predicates and FFR, x5 near
-// the end of the last page of data, and x7 a small index.
+// the end of the last page of data, and x7 a small index. In half of them
+// all of Z0 to Z31 have numbers, mostly ordinary ones, and FPSR mostly has
+// Inexact, as after any arithmetic: the translator works out all the
+// elements at once then.
 func randomSVEImage(r *rand.Rand, words []uint32) []byte {
 	ram := randomImage(r, words)
 	le.PutUint64(ram[wtRegs+regOff(5):], wtData+0x2000-16+4*uint64(r.Intn(5)))
@@ -75,6 +78,27 @@ func randomSVEImage(r *rand.Rand, words []uint32) []byte {
 		le.PutUint16(ram[wtRegs+a64.RegP+2*p:], svePredicate(r))
 	}
 	le.PutUint16(ram[wtRegs+a64.RegFFR:], svePredicate(r))
+	if r.Intn(2) == 0 {
+		for v := range 32 {
+			single := r.Intn(2) == 0
+			for e := range 4 {
+				x := math.Ldexp(2*r.Float64()-1, r.Intn(40)-20)
+				if r.Intn(4) == 0 {
+					x = wtFloats[r.Intn(len(wtFloats))]
+				}
+				at := wtRegs + a64.RegV + 16*v + 4*e
+				switch {
+				case single:
+					le.PutUint32(ram[at:], math.Float32bits(float32(x)))
+				case e%2 == 0:
+					le.PutUint64(ram[at:], math.Float64bits(x))
+				}
+			}
+		}
+		if r.Intn(4) != 0 {
+			le.PutUint32(ram[wtRegs+a64.RegFPSR:], le.Uint32(ram[wtRegs+a64.RegFPSR:])|1<<4)
+		}
+	}
 	return ram
 }
 

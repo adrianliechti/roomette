@@ -11,7 +11,10 @@ import (
 // to WebAssembly (sve.go), element by element with the arithmetic of fp.go
 // and fpvec.go: what raises an exception but Inexact, and all of it while
 // FPCR is not the default, is the interpreter's. An inactive element is
-// not worked out at all, as it raises nothing.
+// not worked out at all, as it raises nothing. While FPSR has Inexact
+// already, FADD, FSUB, FMUL, FDIV and the fused multiply-adds work out all
+// the elements at once, with the host's vectors, where no element raises
+// anything else (zfvec, zfmaFused).
 
 // zfk is the format of the elements of bits 23:22, and their size; half
 // precision is the interpreter's.
@@ -91,14 +94,17 @@ func (t *wtr) zFPBinary(inst uint32) bool {
 	if t.pNone(g, eb) {
 		return true
 	}
-	t.zflanes(eb, int(g), d, func(e int) {
-		x, y := t.felem(k, d, e), t.felem(k, m, e)
-		if opc == 3 || opc == 12 { // FSUBR, FDIVR
-			x, y = y, x
-		}
-		t.fop(op, k, x, y, 0)
-	})
+	reversed := opc == 3 || opc == 12 // FSUBR, FDIVR
+	xR, yR := d, m
+	if reversed {
+		xR, yR = m, d
+	}
+	fast := t.zfvec(op, k, eb, int(g), d, xR, yR)
+	t.zflanes(eb, int(g), d, func(e int) { t.fop(op, k, t.felem(k, xR, e), t.felem(k, yR, e), 0) })
 	t.zput(d)
+	if fast {
+		t.C.End()
+	}
 	return true
 }
 
@@ -146,10 +152,14 @@ func (t *wtr) zFPUnpredicated(inst uint32) bool {
 	if !ok || op < 0 {
 		return false
 	}
-	n, m := a64.Rn(inst), a64.Rm(inst)
+	n, m, d := a64.Rn(inst), a64.Rm(inst), a64.Rd(inst)
 	t.fbegin()
+	fast := t.zfvec(op, k, eb, -1, d, n, m)
 	t.zflanes(eb, -1, 0, func(e int) { t.fop(op, k, t.felem(k, n, e), t.felem(k, m, e), 0) })
-	t.zput(a64.Rd(inst))
+	t.zput(d)
+	if fast {
+		t.C.End()
+	}
 	return true
 }
 
@@ -231,6 +241,95 @@ func (t *wtr) zfmaFused(k wfp, eb, g, d, aR, xR, yR uint32, negX, negA bool) boo
 	t.zput(d)
 	c.Else()
 	t.exactFMA = true
+	return true
+}
+
+// zfvec writes Zd from the host's FADD, FSUB, FMUL or FDIV (op) of all the
+// active elements of Zx and Zy at once, of Pg (all of them if g is
+// negative), while FPSR has Inexact already: each is rounded once, as the
+// interpreter rounds it, and the block leaves for the interpreter unless
+// every element raises nothing but Inexact. That is a finite result of at
+// least w.FusedLeast, which no NaN or infinite operand, no overflow and no
+// underflow gives, or an exact zero: any of a sum, and of a product or a
+// quotient where a zero operand gives it. It says whether it did: the code
+// of the other case is the caller's, in an Else that the caller ends.
+func (t *wtr) zfvec(op int, k wfp, eb uint32, g int, d, xR, yR uint32) bool {
+	var arith uint32
+	switch op {
+	case a64.FAdd:
+		arith = w.F32x4Add
+	case a64.FSub:
+		arith = w.F32x4Sub
+	case a64.FMul:
+		arith = w.F32x4Mul
+	case a64.FDiv:
+		arith = w.F32x4Div
+	default:
+		return false
+	}
+	c := &t.C
+	all := g < 0 || t.pAll(uint32(g), eb)
+	var mk uint32
+	if !all {
+		mk = t.pmaskLocal(uint32(g), eb)
+	}
+	cmp, sign, allTrue := uint32(0), uint32(0), uint32(w.I32x4AllTrue)
+	if k.Dbl {
+		cmp, sign, allTrue = w.F64x2CmpDelta, w.F64x2Delta, w.I64x2AllTrue
+	}
+	t.sticky()
+	c.If(w.Void)
+	x, y, r := t.TmpV128(), t.TmpV128(), t.TmpV128()
+	t.vget(xR)
+	c.LocalTee(x)
+	t.vget(yR)
+	c.LocalTee(y)
+	c.SIMD(arith + sign)
+	c.LocalSet(r)
+	abs := func(cmpOp uint32, v float64) {
+		c.LocalGet(r)
+		c.SIMD(w.F32x4Abs + sign)
+		t.fconst(k, v)
+		c.SIMD(fsplat(k))
+		c.SIMD(cmpOp + cmp)
+	}
+	abs(w.F32x4Ge, w.FusedLeast(k))
+	abs(w.F32x4Lt, math.Inf(1))
+	c.SIMD(w.V128And)
+	zero := func(l uint32) {
+		c.LocalGet(l)
+		t.zeros()
+		c.SIMD(w.F32x4Eq + cmp)
+	}
+	zero(r)
+	switch op {
+	case a64.FMul:
+		zero(x)
+		zero(y)
+		c.SIMD(w.V128Or)
+		c.SIMD(w.V128And)
+	case a64.FDiv:
+		zero(x)
+		c.SIMD(w.V128And)
+	}
+	c.SIMD(w.V128Or)
+	if !all {
+		// The inactive elements are not the instruction's.
+		c.LocalGet(mk)
+		c.SIMD(w.V128Not)
+		c.SIMD(w.V128Or)
+	}
+	c.SIMD(allTrue)
+	c.Op(w.I32Eqz)
+	t.bail()
+	c.LocalGet(r)
+	if !all {
+		t.vget(d)
+		c.LocalGet(mk)
+		c.SIMD(w.V128Bitselect)
+	}
+	t.zput(d)
+	c.Else()
 	return true
 }
 

@@ -448,7 +448,10 @@ func (c *Code) V128Store(mem, off uint32) { c.b = append(c.b, 0xfd); c.Mem(11, m
 
 // SIMDMem emits the SIMD load or store op (after the 0xfd prefix), of
 // memory mem, with the log2 of its usual alignment and the offset.
-func (c *Code) SIMDMem(op byte, mem, align, off uint32) { c.b = append(c.b, 0xfd); c.Mem(op, mem, align, off) }
+func (c *Code) SIMDMem(op byte, mem, align, off uint32) {
+	c.b = append(c.b, 0xfd)
+	c.Mem(op, mem, align, off)
+}
 
 // SIMD loads of part of a vector: of 64 bits extended to lanes of twice
 // the size (signed, +1 unsigned), and of 32 or 64 bits with zeros above.
@@ -514,14 +517,19 @@ const (
 	I32x4AllTrue  = 0xa3
 	I64x2AllTrue  = 0xc3
 
-	// Comparisons and the sign of floating point: the f64x2 instruction
-	// of each is the f32x4 one + F64x2CmpDelta or + F64x2Delta.
+	// Comparisons, the sign and the arithmetic of floating point: the
+	// f64x2 instruction of each is the f32x4 one + F64x2CmpDelta or +
+	// F64x2Delta.
 	F32x4Eq       = 0x41
 	F32x4Lt       = 0x43
 	F32x4Ge       = 0x46
 	F64x2CmpDelta = 6
 	F32x4Abs      = 0xe0
 	F32x4Neg      = 0xe1
+	F32x4Add      = 0xe4
+	F32x4Sub      = 0xe5
+	F32x4Mul      = 0xe6
+	F32x4Div      = 0xe7
 	F64x2Delta    = 12
 
 	// Relaxed SIMD's multiply-adds: a*b + c, and -(a*b) + c, rounded once

@@ -1435,63 +1435,70 @@ func (t *wtr) threeSource(inst, sf uint32) bool {
 		if o0 != 0 {
 			return false
 		}
-		const m = 0xffffffff
 		t.gx(a64.Rn(inst))
 		c.LocalSet(t.t0)
 		t.gx(a64.Rm(inst))
 		c.LocalSet(t.t1)
-		half := func(l uint32, hi bool) {
-			c.LocalGet(l)
-			if hi {
-				c.I64Const(32)
-				c.Op(w.I64ShrU)
-			} else {
-				c.I64Const(m)
-				c.Op(w.I64And)
-			}
-		}
-		// t2 = x1*y0 + (x0*y0 >> 32)
-		half(t.t0, true)
-		half(t.t1, false)
-		c.Op(w.I64Mul)
-		half(t.t0, false)
-		half(t.t1, false)
-		c.Op(w.I64Mul)
-		c.I64Const(32)
-		c.Op(w.I64ShrU, w.I64Add)
-		c.LocalSet(t.t2)
-		// t3 = x0*y1 + (t2 & m)
-		half(t.t0, false)
-		half(t.t1, true)
-		c.Op(w.I64Mul)
-		half(t.t2, false)
-		c.Op(w.I64Add)
-		c.LocalSet(t.t3)
-		// x1*y1 + (t2 >> 32) + (t3 >> 32)
-		half(t.t0, true)
-		half(t.t1, true)
-		c.Op(w.I64Mul)
-		half(t.t2, true)
-		c.Op(w.I64Add)
-		half(t.t3, true)
-		c.Op(w.I64Add)
-		if op31 == 2 {
-			c.LocalGet(t.t0)
-			c.I64Const(63)
-			c.Op(w.I64ShrS)
-			c.LocalGet(t.t1)
-			c.Op(w.I64And, w.I64Sub)
-			c.LocalGet(t.t1)
-			c.I64Const(63)
-			c.Op(w.I64ShrS)
-			c.LocalGet(t.t0)
-			c.Op(w.I64And, w.I64Sub)
-		}
+		t.mulh64(t.t0, t.t1, t.t2, t.t3, op31 == 2)
 		t.sx(a64.Rd(inst))
 	default:
 		return false
 	}
 	return true
+}
+
+// mulh64 pushes the high half of the product of the i64 locals x and y,
+// signed or not, with t2 and t3 for its own.
+func (t *wtr) mulh64(x, y, t2, t3 uint32, signed bool) {
+	c := &t.C
+	const m = 0xffffffff
+	half := func(l uint32, hi bool) {
+		c.LocalGet(l)
+		if hi {
+			c.I64Const(32)
+			c.Op(w.I64ShrU)
+		} else {
+			c.I64Const(m)
+			c.Op(w.I64And)
+		}
+	}
+	// t2 = x1*y0 + (x0*y0 >> 32)
+	half(x, true)
+	half(y, false)
+	c.Op(w.I64Mul)
+	half(x, false)
+	half(y, false)
+	c.Op(w.I64Mul)
+	c.I64Const(32)
+	c.Op(w.I64ShrU, w.I64Add)
+	c.LocalSet(t2)
+	// t3 = x0*y1 + (t2 & m)
+	half(x, false)
+	half(y, true)
+	c.Op(w.I64Mul)
+	half(t2, false)
+	c.Op(w.I64Add)
+	c.LocalSet(t3)
+	// x1*y1 + (t2 >> 32) + (t3 >> 32)
+	half(x, true)
+	half(y, true)
+	c.Op(w.I64Mul)
+	half(t2, true)
+	c.Op(w.I64Add)
+	half(t3, true)
+	c.Op(w.I64Add)
+	if signed {
+		c.LocalGet(x)
+		c.I64Const(63)
+		c.Op(w.I64ShrS)
+		c.LocalGet(y)
+		c.Op(w.I64And, w.I64Sub)
+		c.LocalGet(y)
+		c.I64Const(63)
+		c.Op(w.I64ShrS)
+		c.LocalGet(x)
+		c.Op(w.I64And, w.I64Sub)
+	}
 }
 
 func (t *wtr) branchSys(inst uint32) (ok, end bool) {

@@ -7,12 +7,13 @@ import (
 
 // SVE's contiguous loads and stores, for the translator to WebAssembly
 // (sve.go). An access looks up all the bytes of its elements, the inactive
-// ones too, as one access of the table of pages; one that the table does
-// not have, that crosses pages, or that faults, the interpreter runs, so
-// that a fault is its own, at the element it is of. A load of no active
-// element touches no memory, nor does a store; a store writes the active
-// elements alone: all of the vector, a run of bytes from its start, or
-// one element after another.
+// ones too, as one access of the table of pages, or two where they cross
+// into the next page; one that the table does not have, or that faults,
+// the interpreter runs, so that a fault is its own, at the element it is
+// of. A load of no active element touches no memory, nor does a store; a
+// store writes the active elements alone: all of the vector, a run of
+// bytes from its start, or one element after another, and the interpreter
+// does what crosses pages but all of the vector.
 //
 // LDFF1 and LDNF1 load all that they would within a page, as LD1 does, and
 // leave FFR as it is: the interpreter loads them so too.
@@ -59,6 +60,78 @@ func (t *wtr) zvaReg(n, m, sh uint32) {
 // or leaves the block for the interpreter.
 func (t *wtr) zlookup(size int, access int) {
 	w.Lookup(&t.C, t.va, t.E, size, access, t.fill, func() { t.exitAt(t.i, wbHost) })
+}
+
+// zcrosses pushes whether the span bytes at va cross into the next page,
+// an i32.
+func (t *wtr) zcrosses(span int) {
+	c := &t.C
+	c.LocalGet(t.va)
+	c.Op(w.I32WrapI64)
+	c.I32Const(0xfff)
+	c.Op(w.I32And)
+	c.I32Const(int32(4096 - span))
+	c.Op(w.I32GtU)
+}
+
+// zpages copies the span bytes at va, which cross into the next page, to
+// or from those at from in the kernel's memory, as two copies, one in each
+// page: or leaves the block for the interpreter if the table and the page
+// tables do not give both pages.
+func (t *wtr) zpages(span int, access int, from func()) {
+	c := &t.C
+	h1, h2, k := t.TmpI32(), t.TmpI32(), t.TmpI32()
+	w.Lookup(c, t.va, t.E, 1, access, t.fill, func() { t.exitAt(t.i, wbHost) })
+	c.LocalSet(h1)
+	next := t.TmpI64()
+	c.LocalGet(t.va)
+	c.I64Const(-4096)
+	c.Op(w.I64And)
+	c.I64Const(4096)
+	c.Op(w.I64Add)
+	c.LocalSet(next)
+	w.Lookup(c, next, t.E, 1, access, t.fill, func() { t.exitAt(t.i, wbHost) })
+	c.LocalSet(h2)
+	// k bytes in the first page.
+	c.I32Const(4096)
+	c.LocalGet(t.va)
+	c.Op(w.I32WrapI64)
+	c.I32Const(0xfff)
+	c.Op(w.I32And, w.I32Sub)
+	c.LocalSet(k)
+	part := func(page uint32, second bool) {
+		at := func() {
+			from()
+			if second {
+				c.LocalGet(k)
+				c.Op(w.I32Add)
+			}
+		}
+		if access == w.Peek {
+			at()
+			c.LocalGet(page)
+		} else {
+			c.LocalGet(page)
+			at()
+		}
+		if second {
+			c.I32Const(int32(span))
+			c.LocalGet(k)
+			c.Op(w.I32Sub)
+		} else {
+			c.LocalGet(k)
+		}
+		c.MemoryCopy(0, 0)
+	}
+	part(h1, false)
+	part(h2, true)
+}
+
+// zslot pushes the address of Zn in the kernel's memory.
+func (t *wtr) zslot(n uint32) {
+	t.C.LocalGet(lRegs)
+	t.C.I32Const(int32(vOff(n)))
+	t.C.Op(w.I32Add)
 }
 
 // log2 of a size in bytes, 1 to 8.
@@ -117,7 +190,15 @@ func (t *wtr) zloadContig(tr, g, mb, eb uint32, signed bool) {
 		c.If(w.V128)
 	}
 	span := zLanes(eb) * int(mb/8)
+	// What crosses into the next page goes to Zt's place first, whole,
+	// to be loaded from there.
+	t.zcrosses(span)
+	c.If(w.I32)
+	t.zpages(span, w.Peek, func() { t.zslot(tr) })
+	t.zslot(tr)
+	c.Else()
 	t.zlookup(span, w.Peek)
+	c.End()
 	cur := mb
 	switch span {
 	case 16:
@@ -210,6 +291,35 @@ func (t *wtr) zstoreContig(tr, g, mb, eb uint32) {
 		c.LocalGet(pl)
 		c.If(w.Void)
 	}
+	// What crosses into the next page: all of Zt as two copies, and the
+	// rest the interpreter's.
+	t.zcrosses(span)
+	c.If(w.Void)
+	if mb != eb {
+		t.exitAt(t.i, wbHost)
+	} else {
+		if !all {
+			c.LocalGet(pl)
+			c.I32Const(int32(zPred(eb)))
+			c.Op(w.I32Ne)
+			c.If(w.Void)
+			t.exitAt(t.i, wbHost)
+			c.End()
+		}
+		t.zpages(span, w.Modify, func() { t.zslot(tr) })
+	}
+	c.Else()
+	t.zstoreInPage(tr, pl, all, span, mb, eb)
+	c.End()
+	if !all {
+		c.End()
+	}
+}
+
+// zstoreInPage is zstoreContig's store of span bytes in one page; pl is
+// the local of the predicate, if not all of it is active.
+func (t *wtr) zstoreInPage(tr, pl uint32, all bool, span int, mb, eb uint32) {
+	c := &t.C
 	host := t.TmpI32()
 	t.zlookup(span, w.Modify)
 	c.LocalSet(host)
@@ -290,7 +400,6 @@ func (t *wtr) zstoreContig(tr, g, mb, eb uint32) {
 	} else {
 		t.zstoreEach(tr, host, pl, mb, eb)
 	}
-	c.End()
 	c.End()
 }
 
