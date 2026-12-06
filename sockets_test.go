@@ -182,3 +182,47 @@ exec busybox poweroff -f
 		t.Log(output.String())
 	}
 }
+
+// What a guest wrote to the host just before it ended is read after it
+// ended, through an Accept that comes only then.
+func TestGuestSocketsLastWords(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	sockets := vsock.New()
+	defer sockets.Close()
+	ln, err := sockets.Listen(1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	init := `#!/bin/busybox sh
+/bin/busybox mkdir -p /usr/bin
+echo result | /usr/bin/kwbox vsock open 1=1024 -- /bin/busybox cat
+exec /bin/busybox poweroff -f
+`
+	var output bytes.Buffer
+	if err := Run(ctx, Config{Kernel: Bundle, Sockets: sockets, Console: &output, InitFiles: map[string][]byte{"init": []byte(init)}}); err != nil {
+		t.Fatalf("%v\n%s", err, output.String())
+	}
+	accepted := make(chan string, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			accepted <- err.Error()
+			return
+		}
+		defer c.Close()
+		b, err := io.ReadAll(c)
+		accepted <- fmt.Sprintf("%q, %v", b, err)
+	}()
+	select {
+	case got := <-accepted:
+		if got != `"result\n", <nil>` {
+			t.Fatalf("the guest's last words: %s\n%s", got, output.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("no stream to accept after the guest ended\n%s", output.String())
+	}
+}

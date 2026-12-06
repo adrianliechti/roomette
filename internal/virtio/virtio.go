@@ -98,6 +98,10 @@ type Bus struct {
 	kick func(cpu int)
 	// work says that a device called wake and was not served since.
 	work atomic.Bool
+	// closing keeps the wakes that are under way apart from Close, after
+	// which nothing of the guest is there to wake: its memory may be gone.
+	closing sync.RWMutex
+	closed  bool
 }
 
 type slot struct {
@@ -224,10 +228,18 @@ func (s *slot) reset() {
 	s.work.Store(false)
 }
 
+// wake is what a device calls, from any goroutine and for as long as it
+// likes: a goroutine may have taken it just before the device stopped.
 func (s *slot) wake() {
+	b := s.bus
+	b.closing.RLock()
+	defer b.closing.RUnlock()
+	if b.closed {
+		return
+	}
 	s.work.Store(true)
-	s.bus.work.Store(true)
-	s.bus.kick(int(s.last.Load()))
+	b.work.Store(true)
+	b.kick(int(s.last.Load()))
 }
 
 // QueueMax is wasm_driver_virtio_queue_max: the size of queue q, or 0 where
@@ -338,11 +350,15 @@ func (b *Bus) Poll() bool {
 	return irq
 }
 
-// Close stops the devices: the guest ended.
+// Close stops the devices: the guest ended. No wake is under way when it
+// returns, and none comes after.
 func (b *Bus) Close() {
 	if b == nil {
 		return
 	}
+	b.closing.Lock()
+	b.closed = true
+	b.closing.Unlock()
 	for _, s := range b.slots {
 		s.mu.Lock()
 		s.reset()

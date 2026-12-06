@@ -75,6 +75,31 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
+// eager is a reader that says io.EOF with the read that reaches its end, as
+// an io.ReaderAt may.
+type eager struct{ b []byte }
+
+func (e eager) ReadAt(p []byte, off int64) (int, error) {
+	n := copy(p, e.b[off:])
+	if off+int64(n) == int64(len(e.b)) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestReaderThatEndsWithEOF(t *testing.T) {
+	data := sample(DefaultFrame + 100)
+	packed := compress(t, data)
+	m, err := Open(eager{packed}, int64(len(packed)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(data))
+	if n, err := m.ReadAt(got, 0); n != len(data) || err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("read %d, %v", n, err)
+	}
+}
+
 // Frames of other sizes than the default: smaller, larger, and larger than
 // the image.
 func TestFrameSizes(t *testing.T) {

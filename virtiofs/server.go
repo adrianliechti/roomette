@@ -745,8 +745,10 @@ func (r *request) read() uint32 {
 
 // write writes the guest's pages to the host's file. A file that was opened
 // to append is written at its end as the host has it, which the kernel may
-// not know: the host's programs append too. What the kernel writes of a
-// mapped file's pages has its place, whichever open file it comes through.
+// not know: the host's programs append too. Such a write is one write of
+// the host, so that it stays in one piece among theirs. What the kernel
+// writes of a mapped file's pages has its place, whichever open file it
+// comes through.
 func (r *request) write() uint32 {
 	h, offset, size, e := r.io()
 	if e == 0 && h.file == nil {
@@ -755,21 +757,23 @@ func (r *request) write() uint32 {
 	if e != 0 {
 		return r.fail(e)
 	}
-	if h.flags&Append != 0 && le.Uint32(r.args[20:])&writeCache == 0 {
-		if f, ok := h.file.(interface{ Stat() (Attr, error) }); ok {
-			if a, err := f.Stat(); err == nil {
-				offset = int64(a.Size)
-			}
-		}
-	}
 	total := 0
 	var err error
-	span(r.data, 0, size, func(p []byte) bool {
-		n, e := h.file.WriteAt(p, offset+int64(total))
-		total += n
-		err = e
-		return e == nil && n == len(p)
-	})
+	if end, ok := h.file.(interface{ Append([]byte) (int, error) }); ok && h.flags&Append != 0 && le.Uint32(r.args[20:])&writeCache == 0 {
+		p := make([]byte, 0, size)
+		span(r.data, 0, size, func(b []byte) bool {
+			p = append(p, b...)
+			return true
+		})
+		total, err = end.Append(p)
+	} else {
+		span(r.data, 0, size, func(p []byte) bool {
+			n, e := h.file.WriteAt(p, offset+int64(total))
+			total += n
+			err = e
+			return e == nil && n == len(p)
+		})
+	}
 	if err != nil && total == 0 {
 		return r.fail(errno(err))
 	}

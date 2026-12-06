@@ -183,11 +183,12 @@ func (d *device) Stop() {
 		d.wake.Store(nil)
 		d.up = make(chan struct{})
 	}
+	// The streams that no Accept has returned yet stay with their
+	// listeners: what the guest sent on them is as much there to read.
 	var waiting []*Conn
 	for _, l := range d.listeners {
 		l.mu.Lock()
 		waiting = append(waiting, l.queue...)
-		l.queue = nil
 		l.mu.Unlock()
 	}
 	d.mu.Unlock()

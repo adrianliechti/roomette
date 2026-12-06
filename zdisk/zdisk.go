@@ -165,7 +165,7 @@ func Open(r io.ReaderAt, size int64) (*Image, error) {
 	if size < headerSize+footerSize {
 		return nil, ErrFormat
 	}
-	if _, err := r.ReadAt(foot[:], size-footerSize); err != nil {
+	if err := readAt(r, foot[:], size-footerSize); err != nil {
 		return nil, fmt.Errorf("zdisk: %w", err)
 	}
 	count, descriptor := int64(binary.LittleEndian.Uint32(foot[:])), foot[4]
@@ -181,7 +181,7 @@ func Open(r io.ReaderAt, size int64) (*Image, error) {
 		return nil, ErrFormat
 	}
 	table := make([]byte, headerSize+count*entry)
-	if _, err := r.ReadAt(table, start); err != nil {
+	if err := readAt(r, table, start); err != nil {
 		return nil, fmt.Errorf("zdisk: %w", err)
 	}
 	if binary.LittleEndian.Uint32(table) != skippableMagic ||
@@ -203,6 +203,18 @@ func Open(r io.ReaderAt, size int64) (*Image, error) {
 		return nil, ErrFormat
 	}
 	return m, nil
+}
+
+// readAt fills p from r at off. A read that ends where r ends may come with
+// io.EOF, as io.ReaderAt allows, and is a whole read nonetheless.
+func readAt(r io.ReaderAt, p []byte, off int64) error {
+	if n, err := r.ReadAt(p, off); n < len(p) {
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		return err
+	}
+	return nil
 }
 
 // Size is the image's size in bytes.
@@ -281,7 +293,7 @@ func (m *Image) decompress(i int) ([]byte, error) {
 		*b = make([]byte, size)
 	}
 	packed := (*b)[:size]
-	if _, err := m.r.ReadAt(packed, m.packed[i]); err != nil {
+	if err := readAt(m.r, packed, m.packed[i]); err != nil {
 		return nil, fmt.Errorf("zdisk: frame %d: %w", i, err)
 	}
 	data, err := decoder().DecodeAll(packed, make([]byte, 0, want))

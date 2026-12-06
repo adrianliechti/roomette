@@ -300,3 +300,54 @@ func TestDirFiles(t *testing.T) {
 		}
 	}
 }
+
+// A file that the guest opened to append is written at the end that the
+// host has for it, which a program of the host moved since the guest's
+// kernel looked.
+func TestDirAppend(t *testing.T) {
+	d, path := newDir(t)
+	host := filepath.Join(path, "log")
+	if err := os.WriteFile(host, []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := d.Open("log", WriteOnly|Append)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	end, ok := f.(interface{ Append([]byte) (int, error) })
+	if !ok {
+		t.Fatal("a file of a Dir has no Append")
+	}
+	theirs, err := os.OpenFile(host, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer theirs.Close()
+	for _, line := range []string{"two\n", "three\n"} {
+		if _, err := theirs.WriteString("host " + line); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := end.Append([]byte("guest " + line)); n != len("guest "+line) || err != nil {
+			t.Fatalf("append: %d, %v", n, err)
+		}
+	}
+	// What the kernel writes of a mapped page has its place, through the
+	// same open file.
+	if _, err := f.WriteAt([]byte("ONE"), 0); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(host)
+	if want := "ONE\nhost two\nguest two\nhost three\nguest three\n"; err != nil || string(got) != want {
+		t.Fatalf("the file is %q, not %q: %v", got, want, err)
+	}
+	// A file opened to read, or to write at its offsets, has one open file.
+	plain, err := d.Open("log", WriteOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Close()
+	if plain.(*dirFile).end != nil || f.(*dirFile).end == nil {
+		t.Fatal("the second open file is for appending alone")
+	}
+}

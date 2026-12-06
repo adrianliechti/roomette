@@ -96,8 +96,11 @@ type FS interface {
 //
 // A File that also has Stat() (Attr, error) says what the file is like now
 // whatever became of its name: a file that was removed while it is open has
-// attributes still, and one that was opened to append is written at the end
-// that it has when it is written, which is not for the guest alone to know.
+// attributes still. One that also has Append(p []byte) (int, error) is
+// written with it where a guest's program opened it to append: at the end
+// that the file has when it is written, which is not for the guest alone to
+// know. Without it such a write goes where the guest's kernel saw the file
+// end.
 type File interface {
 	io.ReaderAt
 	io.WriterAt

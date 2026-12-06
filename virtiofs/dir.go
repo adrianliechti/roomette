@@ -179,10 +179,12 @@ func (d *Dir) SetOwner(name string, owner Owner) {
 }
 
 // made is for a file that a program of the guest made: it is that user's,
-// and has the mode's bits above the permissions, which no file is made
-// with. typ and rdev are those of a FIFO, socket or device.
+// and has the mode that the guest gave it, which its kernel has masked
+// already: the host made the file with less, by this process's own mask and
+// without the bits above the permissions. typ and rdev are those of a FIFO,
+// socket or device. A symbolic link has no mode.
 func (d *Dir) made(name string, mode uint32, as Owner, typ, rdev uint32) {
-	if mode&0o7000 != 0 {
+	if mode&0o7777 != 0 {
 		d.root.Chmod(name, fileMode(mode))
 	}
 	d.setMark(name, func(m *mark) { *m = mark{owned: true, owner: as, typ: typ, rdev: rdev} })
@@ -301,7 +303,31 @@ func (d *Dir) Open(name string, flags OpenFlags) (File, error) {
 		f.Close()
 		return nil, ESTALE
 	}
-	return &dirFile{f: f, d: d, flags: flags}, nil
+	return d.opened(name, f, flags), nil
+}
+
+// opened is the open file f of a name, as the guest opened it. For a
+// program that appends, the file is opened once more, to append: the host
+// then puts each write at the file's end as it is at that moment, also when
+// its own programs append to the file.
+func (d *Dir) opened(name string, f *os.File, flags OpenFlags) *dirFile {
+	file := &dirFile{f: f, d: d, flags: flags}
+	if flags&Append == 0 || flags.Access() == ReadOnly {
+		return file
+	}
+	end, err := d.root.OpenFile(name, os.O_WRONLY|os.O_APPEND|openNoWait, 0)
+	if err != nil {
+		return file
+	}
+	// The name may be another file's by now.
+	a, err1 := f.Stat()
+	b, err2 := end.Stat()
+	if err1 != nil || err2 != nil || !os.SameFile(a, b) {
+		end.Close()
+		return file
+	}
+	file.end = end
+	return file
 }
 
 // change says whether the guest may make or change the file of a name.
@@ -323,7 +349,7 @@ func (d *Dir) Create(name string, flags OpenFlags, mode uint32, as Owner) (File,
 		return nil, err
 	}
 	d.made(name, mode, as, 0, 0)
-	return &dirFile{f: f, d: d, flags: flags}, nil
+	return d.opened(name, f, flags), nil
 }
 
 func (d *Dir) Mkdir(name string, mode uint32, as Owner) error {
@@ -400,6 +426,9 @@ func (d *Dir) Rename(name, to string, flags uint32) error {
 		return EINVAL
 	}
 	if flags&RenameNoReplace != 0 {
+		// Looked at and then renamed: a file that a program of the host
+		// makes in between is replaced. To rename without replacing takes
+		// a system call of its own on every host, and none through a Root.
 		if _, err := d.root.Lstat(to); err == nil {
 			return EEXIST
 		}
@@ -489,18 +518,38 @@ func (d *Dir) truncate(name string, size int64) error {
 
 func (d *Dir) StatFS() (StatFS, error) { return hostStatFS(d.root.Name()) }
 
-// A dirFile is an open file of a Dir.
+// A dirFile is an open file of a Dir. end is the same file opened to
+// append, for a guest's program that does (opened).
 type dirFile struct {
-	f     *os.File
-	d     *Dir
-	flags OpenFlags
+	f, end *os.File
+	d      *Dir
+	flags  OpenFlags
 }
 
 func (f *dirFile) ReadAt(p []byte, offset int64) (int, error) { return f.f.ReadAt(p, offset) }
 
 func (f *dirFile) WriteAt(p []byte, offset int64) (int, error) { return f.f.WriteAt(p, offset) }
 
-func (f *dirFile) Close() error { return f.f.Close() }
+// Append writes p at the file's end, wherever the host has it by now.
+func (f *dirFile) Append(p []byte) (int, error) {
+	if f.end != nil {
+		return f.end.Write(p)
+	}
+	// Without the second open file: where the file ends at this moment,
+	// which a program of the host may change before the write.
+	fi, err := f.f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	return f.f.WriteAt(p, fi.Size())
+}
+
+func (f *dirFile) Close() error {
+	if f.end != nil {
+		f.end.Close()
+	}
+	return f.f.Close()
+}
 
 // Sync is for the files that were written through this open file: a host
 // does not sync one that was opened to read, or has no need to.
