@@ -99,6 +99,10 @@ type translator struct {
 	stray bool
 	late  []late
 	exits []int
+	// The opmask register that the instruction before wrote and a general
+	// register has (translate_evex_arm64.go), and the one that the
+	// instruction being translated writes so.
+	kIn, kOut kHold
 }
 
 // jumpAbs emits a branch to a host address.
@@ -2260,8 +2264,15 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 	t.looked, t.again, t.sp, t.locked = false, false, false, false
 	t.need, t.parity = ti.need, ti.need&(fP|fA) != 0
 	t.grouped, t.page = noReg, hB
+	t.kIn, t.kOut = t.kOut, kHold{}
+	if t.kIn.at != t.n {
+		t.kIn = kHold{}
+	}
 	i := &ti.inst
 	next := int64(ti.off + i.Len)
+	if IsEVEX(i) {
+		return t.evex(i), false
+	}
 	if IsVEX(i) || i.Op >= OpANDN {
 		return t.vex(i), false
 	}
@@ -2601,6 +2612,9 @@ func liveness(insts []tinst, safe func(int) bool) {
 // instruction: it is what ends a block before the instruction, and what
 // counts the instructions that the interpreter runs in a row.
 func translatable(i *x.Inst) bool {
+	if IsEVEX(i) {
+		return evexArm64(i)
+	}
 	if IsVEX(i) || i.Op >= OpANDN {
 		return vexArm64(i)
 	}
@@ -2658,18 +2672,22 @@ func groupAccess(i *x.Inst) access {
 func (t *translator) body(insts []tinst, from int, mem []byte, joined bool) (end int, ok bool) {
 	e := t.e
 	t.n = from
+	t.kOut = kHold{}
 	ended := false
 	for i := from; i < len(insts) && !ended; {
 		if t.plain {
 			// A leader's code in the copy is where the path that has
 			// the group's goes on, which may not have the guest's
-			// control of floating point in place.
+			// control of floating point in place, nor an opmask
+			// register in a general register.
 			t.at[i], t.carryAt[i] = t.pos(), t.carry
 			if g := t.in[i]; g >= 0 && t.groups[g].first == i {
 				t.fpOn = false
+				t.kOut = kHold{}
 			}
 		} else if g := t.in[i]; g >= 0 && t.groups[g].first == i {
 			t.lead(&t.groups[g], i)
+			t.kOut = kHold{}
 		}
 		ok, end := t.one(&insts[i])
 		if !ok {

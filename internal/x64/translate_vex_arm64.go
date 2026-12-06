@@ -134,6 +134,9 @@ func vexArm64(i *x.Inst) bool {
 	case OpANDN, OpBEXTR, OpBLSI, OpBLSMSK, OpBLSR, OpBZHI, OpMULX, OpRORX, OpSARX, OpSHLX, OpSHRX:
 		return true
 	}
+	if IsVEX(i) && vexFeature(i) >= vexAVX512F {
+		return opmaskArm64(i)
+	}
 	if !IsVEX(i) || !vexInterpreted(i.Op) {
 		return false
 	}
@@ -200,6 +203,9 @@ func sseArm64(op x.Op) bool {
 func (t *translator) vex(i *x.Inst) bool {
 	if i.Op >= OpANDN {
 		return t.bmi(i)
+	}
+	if vexFeature(i) >= vexAVX512F {
+		return opmaskArm64(i) && t.kInst(i)
 	}
 	switch i.Op {
 	case x.VMOVDQU, x.VMOVUPS, x.VMOVUPD, x.VLDDQU:

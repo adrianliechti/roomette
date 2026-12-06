@@ -62,7 +62,9 @@ const (
 	// blocks of a CPU among several look at (CPU.Share).
 	slotIRQ  = 32
 	slotNone = 33 // always zero
-	nSlots   = 34
+	// From slotEvexConst (translate_evex_arm64.go) on: constants of the
+	// opmasks.
+	nSlots = 40
 
 	tlbOff = nSlots * 8
 )
@@ -237,6 +239,7 @@ func (e *engine) emitStubs() {
 	e.stackRead, e.stackWrite = e.entry+uintptr(4*helpers[0]), e.entry+uintptr(4*helpers[1])
 	e.st.slot[slotStack] = noStack
 	e.strConsts()
+	e.evexConsts()
 	e.stubs = e.pos
 	e.st.own()
 }
@@ -331,9 +334,11 @@ func (e *engine) missAt(d *exitDesc) (i, va uint64, ok bool) {
 // control of floating point: not with denormals taken for zero or results
 // flushed to it, which AArch64 does otherwise than x86-64.
 func hostUsable(r *registers) bool {
-	// A guest that is offered AVX runs VEX instructions here: they need
-	// the kernel to have enabled them in XCR0, as it does.
-	return r.mxcsr&(1<<15|1<<6) == 0 && (SupportedISA&isaAVX == 0 || r.xcr0&6 == 6)
+	// A guest that is offered AVX runs VEX instructions here, and one
+	// offered AVX-512 EVEX instructions and those of the opmask registers:
+	// they need the kernel to have enabled them in XCR0, as it does.
+	return r.mxcsr&(1<<15|1<<6) == 0 && (SupportedISA&isaAVX == 0 || r.xcr0&6 == 6) &&
+		(SupportedISA&isaAVX512F == 0 || r.xcr0&0xe6 == 0xe6)
 }
 
 // load gives the state what translated code has there of the task's
