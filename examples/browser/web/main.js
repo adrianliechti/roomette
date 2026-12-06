@@ -1,8 +1,9 @@
 // The page: a plain terminal for the console of the guest that the worker
 // runs (worker.js). ?mem=MiB sets its memory and ?cmdline= its kernel
 // command line; ?sve=0 takes SVE from AArch64 guests, as ROOMETTE_A64_SVE=0
-// does on the Go host, and ?initrd= names an archive of files, in cpio's
-// newc format, to add to the kernel's initramfs.
+// does on the Go host, and ?x64= sets the level of x86-64 that x86-64
+// guests see, v2, v3 or v4 (AVX-512), as ROOMETTE_X64_LEVEL does: v3 if
+// not given.
 const screen = document.getElementById("screen");
 const status = document.getElementById("status");
 const params = new URLSearchParams(location.search);
@@ -63,7 +64,7 @@ worker.postMessage({
   hot: Number(params.get("hot") || 0),
   spec: Number(params.get("spec") ?? -1),
   sve: params.get("sve") !== "0",
-  initrd: params.get("initrd") || undefined,
+  x64: params.get("x64") || undefined,
   // Switches of the translators, for measuring: ?loops=0, ?follow=0, ?chain=0.
   options: Object.fromEntries(["loops", "follow", "chain"].filter((k) => params.has(k)).map((k) => [k, params.get(k) !== "0"])),
 });

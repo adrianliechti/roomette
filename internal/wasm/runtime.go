@@ -645,16 +645,16 @@ func rtWalk() *rfn {
 
 func rtFill(fWalk uint32) *rfn {
 	f := &rfn{params: 3}
-	const va, size, write = 0, 1, 2
-	need, e, host, pva, writes := f.local(I64), f.local(I32), f.local(I64), f.local(I64), f.local(I32)
+	const va, size, access = 0, 1, 2
+	need, e, host, pva, write := f.local(I64), f.local(I32), f.local(I64), f.local(I64), f.local(I32)
 	fail := func() { f.I32Const(0); f.Return() }
-	// writes: the access is a Store or a Modify.
-	f.LocalGet(write)
+	// write: the access is a Store or a Modify.
+	f.LocalGet(access)
 	f.I32Const(Store)
 	f.Op(I32Sub)
 	f.I32Const(Modify - Store + 1)
 	f.Op(I32LtU)
-	f.LocalSet(writes)
+	f.LocalSet(write)
 	// One page.
 	f.LocalGet(va)
 	f.Op(I32WrapI64)
@@ -669,7 +669,7 @@ func rtFill(fWalk uint32) *rfn {
 	f.End()
 	f.I64Const(int64(accessPerms[accWrite]))
 	f.I64Const(int64(accessPerms[accRead]))
-	f.LocalGet(writes)
+	f.LocalGet(write)
 	f.Select()
 	f.LocalSet(need)
 	f.LocalGet(va)
@@ -681,7 +681,7 @@ func rtFill(fWalk uint32) *rfn {
 	f.If(Void)
 	// A page fault, which run reports as the interpreter would: for a
 	// load or a store of an address in the lower half.
-	f.LocalGet(write)
+	f.LocalGet(access)
 	f.I32Const(Modify)
 	f.Op(I32LtU)
 	f.LocalGet(va)
@@ -692,7 +692,7 @@ func rtFill(fWalk uint32) *rfn {
 	f.LocalGet(va)
 	f.Mem(I64Store, 1, 3, wjFaultVA)
 	f.I32Const(0)
-	f.LocalGet(write)
+	f.LocalGet(access)
 	f.Mem(I32Store, 1, 2, wjFaultAcc)
 	f.I32Const(0)
 	f.I32Const(1)
@@ -703,7 +703,7 @@ func rtFill(fWalk uint32) *rfn {
 
 	f.Block(Void) // fail
 	// A store to a page that blocks were made from is the host's.
-	f.LocalGet(writes)
+	f.LocalGet(write)
 	f.If(Void)
 	f.LocalGet(host)
 	f.I64Const(15)
@@ -750,7 +750,7 @@ func rtFill(fWalk uint32) *rfn {
 	f.LocalGet(pva)
 	f.Op(I32WrapI64, I32Sub)
 	f.Mem(I32Store, 1, 2, wjTLB+16)
-	f.LocalGet(writes)
+	f.LocalGet(write)
 	f.If(Void)
 	f.LocalGet(e)
 	f.LocalGet(pva)
@@ -1358,8 +1358,8 @@ const blockType = 0
 
 // How an access that Lookup emits uses memory: a load, a store, or both,
 // of which a fault is the interpreter's to report (it reads first); Peek
-// is a load whose fault is the interpreter's to report, as one of SVE that
-// may not touch all that it looks up.
+// is a load whose fault is the interpreter's to report, as one of SVE or a
+// masked one of AVX-512, that may not touch all that it looks up.
 const (
 	Load = iota
 	Store

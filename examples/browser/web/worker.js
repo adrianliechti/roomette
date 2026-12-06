@@ -15,9 +15,12 @@
 // cpu_run and cpu_x64_run call the translators' runtimes, and the guest CPU
 // only for what those leave.
 //
-// The page sends {type: "start", memoryMiB, cmdline, jit, sve, initrd} and
+// The page sends {type: "start", memoryMiB, cmdline, jit, sve, x64} and
 // then {type: "input", data} with what is typed; the worker sends {type:
 // "output", data} with what the console prints, and {type: "exit", code}.
+//
+// The initramfs is the kernel's, and files.cpio after it: what the server
+// adds (its -files), if anything.
 
 importScripts("wasm_exec.js");
 
@@ -138,29 +141,30 @@ onmessage = async (e) => {
   }
 };
 
-async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, sve = true, initrd: extra, options = {} }) {
+async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, sve = true, x64, options = {} }) {
   if (!Number.isInteger(memoryMiB) || memoryMiB < LEAST_MIB || memoryMiB > MOST_MIB) {
     throw new Error(`memory of ${memoryMiB} MiB: it must be from ${LEAST_MIB} to ${MOST_MIB}`);
   }
+  if (x64 !== undefined && !["v2", "v3", "v4"].includes(x64)) {
+    throw new Error(`x86-64 level ${x64}: it must be v2, v3 or v4`);
+  }
   // The guest CPU first: its main registers globalThis.roometteCPU. It
   // reads from its environment, as the Go host does, whether AArch64
-  // guests are offered SVE.
+  // guests are offered SVE and the level of x86-64.
   const go = new Go();
   if (!sve) go.env = { ...go.env, ROOMETTE_A64_SVE: "0" };
+  if (x64) go.env = { ...go.env, ROOMETTE_X64_LEVEL: x64 };
   const cpuInst = await WebAssembly.instantiateStreaming(fetch("cpu.wasm"), go.importObject);
   go.run(cpuInst.instance);
   const cpu = globalThis.roometteCPU;
 
   const kernel = await WebAssembly.compileStreaming(fetch("roomette.wasm"));
   let initrd = new Uint8Array(WebAssembly.Module.customSections(kernel, "roomette.initrd")[0]);
-  if (extra) {
-    // The kernel unpacks one archive after the other.
-    const res = await fetch(extra);
-    if (!res.ok) throw new Error(`${extra}: ${res.status} ${res.statusText}`);
-    const more = new Uint8Array(await res.arrayBuffer());
-    const both = new Uint8Array(initrd.length + more.length);
+  const extra = new Uint8Array(await (await fetch("files.cpio")).arrayBuffer());
+  if (extra.length) {
+    const both = new Uint8Array(((initrd.length + 3) & ~3) + extra.length);
     both.set(initrd);
-    both.set(more, initrd.length);
+    both.set(extra, both.length - extra.length);
     initrd = both;
   }
   // The kernel's own command line, unless the page has another.

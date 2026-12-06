@@ -54,15 +54,41 @@ const (
 func ymmOff(n int) uint32 { return xrYMM + 64*uint32(n) }
 
 // clearZMM zeros the upper half of ZMM register n, as an instruction of
-// VEX does that writes the register, where the guest may have AVX-512.
+// VEX does that writes the register, where the guest may have AVX-512:
+// once in a block, until an instruction of EVEX writes the register, and
+// of a loop, the first time round only where the half is zeros wherever
+// it goes round (zclean).
 func (t *xwtr) clearZMM(n int) {
 	if x64.SupportedISA&x64.V4ISA == 0 {
 		return
 	}
+	c := &t.C
+	bit := uint32(1) << n
+	if t.zclean&bit != 0 {
+		return
+	}
+	// Of code that the instruction runs only at times, the half is not
+	// zeros after it.
+	top := c.Depth() == t.zdepth
+	again := top && t.Loop && t.zloop&^t.zsince&bit != 0
+	if again {
+		if t.zagain == 0 {
+			t.zagain = t.Local(w.I32) + 1
+		}
+		c.LocalGet(t.zagain - 1)
+		c.Op(w.I32Eqz)
+		c.If(w.Void)
+	}
 	for k := uint32(32); k < 64; k += 16 {
-		t.C.LocalGet(xlRegs)
-		t.C.V128Const([16]byte{})
-		t.C.V128Store(0, ymmOff(n)+k)
+		c.LocalGet(xlRegs)
+		c.V128Const([16]byte{})
+		c.V128Store(0, ymmOff(n)+k)
+	}
+	if again {
+		c.End()
+	}
+	if top {
+		t.zclean |= bit
 	}
 }
 
