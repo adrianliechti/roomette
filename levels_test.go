@@ -9,18 +9,25 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/adrianliechti/roomette/internal/x64"
 )
 
-// Two static programs built for the levels the guest CPUs offer, an
-// x86-64-v3 one and an AArch64 one with what Docker's Linux VM has on Apple
+// Static programs built for the levels the guest CPUs offer, x86-64-v3,
+// x86-64-v4 and an AArch64 one with what Docker's Linux VM has on Apple
 // silicon, print a hash of each feature area. Their outputs (*.out) are what
-// real hardware printed: an AMD EPYC for v3, an Apple M4 for AArch64.
-// testdata/levels/README.md says how they were built and recorded.
+// real hardware printed: an AMD EPYC for v3, an Intel Xeon for v4, an Apple
+// M4 for AArch64. testdata/levels/README.md says how they were built and
+// recorded.
 var (
 	//go:embed testdata/levels/v3.elf.gz
 	levelsV3 []byte
 	//go:embed testdata/levels/v3.out
 	levelsV3Out string
+	//go:embed testdata/levels/v4.elf.gz
+	levelsV4 []byte
+	//go:embed testdata/levels/v4.out
+	levelsV4Out string
 	//go:embed testdata/levels/arm.elf.gz
 	levelsARM []byte
 	//go:embed testdata/levels/arm.out
@@ -42,32 +49,54 @@ func TestCPULevels(t *testing.T) {
 		}
 		return out
 	}
-	files := map[string][]byte{
-		"init": []byte("#!/bin/busybox sh\n/v3\necho \"@@ $?\"\n/arm\necho \"@@ $?\"\nexec /bin/busybox poweroff -f\n"),
-		"v3":   unzip(levelsV3),
-		"arm":  unzip(levelsARM),
-	}
-	want := levelsV3Out + "@@ 0\n" + levelsARMOut + "@@ 0\n"
-	for _, mode := range []string{"translated", "interpreted"} {
-		t.Run(mode, func(t *testing.T) {
-			if mode == "interpreted" {
-				t.Setenv("ROOMETTE_NATIVE", "0")
-				t.Setenv("ROOMETTE_X64_NATIVE", "0")
-			}
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
-			defer cancel()
-			var console bytes.Buffer
-			err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: files})
-			var got strings.Builder
-			for line := range strings.SplitSeq(strings.ReplaceAll(console.String(), "\r", ""), "\n") {
-				// The programs' lines, without the kernel's log.
-				if line != "" && !strings.HasPrefix(line, "[") {
-					got.WriteString(line + "\n")
+	programs := map[string]struct {
+		elf []byte
+		out string
+	}{"v3": {levelsV3, levelsV3Out}, "v4": {levelsV4, levelsV4Out}, "arm": {levelsARM, levelsARMOut}}
+	// A guest offered x86-64-v4 runs the v3 program too, which looks at
+	// no more than v3 of what it is offered.
+	for _, level := range [][]string{{"v3", "arm"}, {"v4", "v3", "arm"}} {
+		init := "#!/bin/busybox sh\n"
+		files := map[string][]byte{}
+		want := ""
+		for _, p := range level {
+			init += "/" + p + "\necho \"@@ $?\"\n"
+			files[p] = unzip(programs[p].elf)
+			want += programs[p].out + "@@ 0\n"
+		}
+		files["init"] = []byte(init + "exec /bin/busybox poweroff -f\n")
+		for _, mode := range []string{"translated", "interpreted"} {
+			t.Run(level[0]+"/"+mode, func(t *testing.T) {
+				if level[0] == "v4" {
+					offerV4(t)
 				}
-			}
-			if err != nil || got.String() != want {
-				t.Fatalf("%v\ngot:\n%s\nwant (real hardware):\n%s", err, got.String(), want)
-			}
-		})
+				if mode == "interpreted" {
+					t.Setenv("ROOMETTE_NATIVE", "0")
+					t.Setenv("ROOMETTE_X64_NATIVE", "0")
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+				defer cancel()
+				var console bytes.Buffer
+				err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: files})
+				var got strings.Builder
+				for line := range strings.SplitSeq(strings.ReplaceAll(console.String(), "\r", ""), "\n") {
+					// The programs' lines, without the kernel's log.
+					if line != "" && !strings.HasPrefix(line, "[") {
+						got.WriteString(line + "\n")
+					}
+				}
+				if err != nil || got.String() != want {
+					t.Fatalf("%v\ngot:\n%s\nwant (real hardware):\n%s", err, got.String(), want)
+				}
+			})
+		}
 	}
+}
+
+// offerV4 offers x86-64 guests x86-64-v4, as ROOMETTE_X64_LEVEL=v4 does,
+// until the test ends. Tests that call it may not run in parallel.
+func offerV4(t *testing.T) {
+	isa := x64.SupportedISA
+	x64.SupportedISA |= x64.V4ISA
+	t.Cleanup(func() { x64.SupportedISA = isa })
 }

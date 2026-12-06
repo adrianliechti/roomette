@@ -103,7 +103,8 @@ The bundled kernel runs little-endian Linux ELF64 programs. Linux reads the mach
 | --- | --- | --- |
 | AArch64 Linux (`linux/arm64`), ARMv8.0 up to what Docker's Linux VM offers on Apple silicon | Translated | Translated |
 | x86-64 Linux (`linux/amd64`), baseline, v2 or v3 | Translated | Translated |
-| x86-64-v4 (AVX-512); AArch64 with SVE, SME or MTE | Unsupported | Unsupported |
+| x86-64-v4 (AVX-512), with `ROOMETTE_X64_LEVEL=v4` | Translated, AVX-512 interpreted | Translated on processors with AVX-512, else as on ARM64 |
+| AArch64 with SVE, SME or MTE | Unsupported | Unsupported |
 | 32-bit Arm, i386, RISC-V and other Linux targets | Unsupported | Unsupported |
 | Mach-O, PE, or a standalone Wasm/WASI program | Unsupported | Unsupported |
 
@@ -111,7 +112,20 @@ Run `file ./app` on the host to see a program's format and target. A static ELF 
 
 **AArch64 guests** see the features that Docker's Linux VM reports on Apple silicon, in `/proc/cpuinfo` and `AT_HWCAP` alike: AES, PMULL, SHA1, SHA2, SHA3, SHA512, CRC32, LSE and LSE2, RDM, DotProd, FP16 and FHM, BF16, FCMA, JSCVT, FRINT32/64, LRCPC and LRCPC2, FlagM and FlagM2, DPB and DPB2, DIT, SB, pointer authentication and AFP. Pointer authentication uses an implementation-defined algorithm whose PAC is zero: a signed pointer looks unsigned, and a failed authentication leaves a pointer that faults where Apple's processors trap.
 
-**x86-64 guests** see x86-64-v3 by default: v2 (CX16, LAHF/SAHF, POPCNT, SSE3, SSSE3, SSE4.1, SSE4.2) plus AVX, AVX2, FMA, F16C, BMI1, BMI2, LZCNT, MOVBE and XSAVE with 256-bit state. `ROOMETTE_X64_V3=0` offers v2 and only the scalar v3 extensions. Guests see the same features on either host.
+**x86-64 guests** see x86-64-v3 by default: v2 (CX16, LAHF/SAHF, POPCNT, SSE3, SSSE3, SSE4.1, SSE4.2) plus AVX, AVX2, FMA, F16C, BMI1, BMI2, LZCNT, MOVBE and XSAVE with 256-bit state. `ROOMETTE_X64_LEVEL=v2` offers v2 and only the scalar v3 extensions. `ROOMETTE_X64_LEVEL=v4` offers x86-64-v4 as well: AVX-512 F, DQ, CD, BW and VL, with ZMM0-31 and the opmask registers in XSAVE, signal frames and `ptrace`, and `avx512f`, `avx512dq`, `avx512cd`, `avx512bw` and `avx512vl` in `/proc/cpuinfo`. Guests see the same features on either host.
+
+x86-64-v4 is not the default because programs that were not built for it gain nothing and lose much where the host cannot translate AVX-512. glibc picks its EVEX string functions once AVX512VL and AVX512BW are there: on an x86-64 host with AVX-512 they run translated about as fast as the AVX2 ones, and anywhere else the interpreter runs each of their EVEX instructions. A program built for v4 runs faster or slower as it does natively: its `dot` takes 306 ms on the Xeon itself, against 185 ms for v3's. Small C programs built for v3 and for v4, in milliseconds on a 4-core Intel Xeon (Emerald Rapids), the best of 15 runs; the last column is one run with the host's AVX-512 left unused, as on a processor without it (`memcpy`, `strlen` and `memchr` are glibc's):
+
+| Workload | v3 program, v3 guest | v3 program, v4 guest | v4 program, v4 guest | v3 program, v4 guest, no AVX-512 on the host |
+| --- | --: | --: | --: | --: |
+| `dot` | 210 | 201 | 303 | 252 |
+| `saxpy` | 100 | 107 | 63 | 125 |
+| `isum` | 175 | 174 | 77 | 231 |
+| `histogram` | 170 | 204 | 162 | 250 |
+| `matmul` | 15 | 17 | 13 | 53 |
+| `memcpy` | 247 | 260 | 278 | 38,050 |
+| `strlen` | 74 | 76 | 76 | 52,965 |
+| `memchr` | 72 | 74 | 78 | 41,990 |
 
 ## Networking
 
@@ -290,13 +304,13 @@ Linux hands the user register frame, page tables and an instruction budget to th
 
 **AArch64 on x86-64 hosts** rewrites every instruction. x0–x4, x8, x19 and the stack pointer live in host registers and the flags in x86 flags. Scalar floating point runs on SSE2 while FPCR is zero, and a result the two architectures could disagree on goes to the interpreter. AdvSIMD has translations for what C libraries, checksums and a Java virtual machine use most; SHA-256 and AES use the processor's instructions, while SHA-512, SHA-3 and CRC-32 use general registers and carry-less multiplication.
 
-**x86-64 on x86-64 hosts** runs most instructions as the guest wrote them, re-encoded with host registers and host addresses. RAX, RCX, RDX, RBX, RBP, RSI, RDI and R10 stay in their own registers and RSP, R12 and R13 in others. XMM and YMM registers are the host's, so AVX, AVX2, FMA and F16C run natively, except gathers, masked moves and instructions the host lacks. Guest flags stay in host flags, saved around lookups only where something still reads them. Divisions run natively after a check that they cannot trap, and repeated MOVS and STOS within their pages run as the host's string instructions.
+**x86-64 on x86-64 hosts** runs most instructions as the guest wrote them, re-encoded with host registers and host addresses. RAX, RCX, RDX, RBX, RBP, RSI, RDI and R10 stay in their own registers and RSP, R12 and R13 in others. XMM and YMM registers are the host's, so AVX, AVX2, FMA and F16C run natively, except gathers, masked moves and instructions the host lacks. With AVX-512 on both sides ZMM0-31 and the opmask registers are the host's too, and EVEX instructions run as the guest wrote them, except gathers, scatters, VRCP14 and VRSQRT14 where the host's approximations are not the interpreter's, and masked accesses that reach a page that is not there. Guest flags stay in host flags, saved around lookups only where something still reads them. Divisions run natively after a check that they cannot trap, and repeated MOVS and STOS within their pages run as the host's string instructions.
 
 **x86-64 on ARM64 hosts** keeps all sixteen general registers in X0–X15 and the XMM registers in V0–V15. N, Z and V map to SF, ZF and OF, and C to inverted CF, so every x86 condition is one ARM64 condition; each instruction computes only the flags something reads. SSE floating point uses FPCR's alternate handling where available (ARMv8.7, Apple M2 and later) to match x86 NaN and min/max behaviour. AVX and AVX2 become AdvSIMD on two 128-bit halves, FMA becomes FMADD/FMLA, and BMI and MOVBE become their ARM64 equivalents. SSE4.2 string compares, which glibc uses for `strcmp`, `strspn` and `strcspn`, are AdvSIMD code for every mode. Long 64-bit divisions run in a flag-preserving stub. Processors without the ARMv8.4/8.5 flag instructions run the same translations with a few more instructions.
 
 **In a browser** ([examples/browser](examples/browser)), [`internal/a64/wasm`](internal/a64/wasm) and [`internal/x64/wasm`](internal/x64/wasm) translate the architectures' blocks to WebAssembly modules that the browser compiles, with the format, the block builder and the runtime of [`internal/wasm`](internal/wasm). They use the kernel's memory directly, keep guest registers in locals, and turn a compare and the branch that reads its flags into one comparison. A runtime module per architecture dispatches between blocks through a jump cache and fills a table of guest pages from the page tables, so the Go interpreters, compiled to WebAssembly and working on a copy of the kernel's memory, see only code that is cold, faults, and the instructions without a translation: x87, MMX and system instructions, and rare forms of the others (`WT_COVERAGE=1`, below, lists them).
 
-Faults, cross-page accesses and anything without a translation go back to the interpreter at the original instruction, with registers and flags exactly as the guest's processor would have left them. The interpreters raise SSE exceptions as an AMD EPYC does, masked or not, and implement every x86-64-v3 instruction.
+Faults, cross-page accesses and anything without a translation go back to the interpreter at the original instruction, with registers and flags exactly as the guest's processor would have left them. The interpreters raise SSE exceptions as an AMD EPYC does, masked or not, and implement every x86-64-v3 and x86-64-v4 instruction.
 
 ### Correctness
 
@@ -304,9 +318,10 @@ Both CPUs are checked against real hardware:
 
 - `go test -run TestCPUConformance -v .` compares both execution modes with records from native ARM64 and x86-64 Linux. `python3 tools/cpu/generate.py` reports dedicated forms and missing mnemonic families. [Conformance suite](tools/cpu)
 - The VEX decoder was checked against GNU objdump, LLVM and an AMD EPYC. AVX, FMA and F16C floating point agree with the EPYC in results, MXCSR flags and signals, including special values, every rounding mode, DAZ and FTZ.
+- The EVEX decoder was checked against GNU objdump, LLVM and an Intel Xeon (Emerald Rapids) on 258,960 encodings: which of them fault, and what the others are. Random AVX-512 instructions, with opmasks, zeroing, broadcasts, embedded rounding and at each vector length, agree with the Xeon in results, MXCSR flags and faults, interpreted and translated: `go test -run TestEVEXGolden ./internal/x64`.
 - AArch64 floating-point extensions were checked against an Apple M4.
 - Random differential tests compare both translators with the interpreter, and random programs with the hardware.
-- `TestCPULevels` runs a program built for each CPU level and compares its output with what an AMD EPYC and an Apple M4 printed.
+- `TestCPULevels` runs a program built for each CPU level and compares its output with what an AMD EPYC, an Intel Xeon and an Apple M4 printed.
 - `TestNative` compares an interpreted boot with a translated one.
 
 ## Environment variables
@@ -315,7 +330,7 @@ Both CPUs are checked against real hardware:
 | --- | --- |
 | `ROOMETTE_NATIVE=0` | Run all guest user code in the Go interpreters. |
 | `ROOMETTE_X64_NATIVE=0` | Interpret x86-64 code while still translating AArch64 code. |
-| `ROOMETTE_X64_V3=0` | Offer x86-64 guests v2 and the scalar v3 extensions only. |
+| `ROOMETTE_X64_LEVEL=v2`, `v4` | Offer x86-64 guests v2 and the scalar v3 extensions only, or x86-64-v4 (AVX-512) as well. The default is v3. |
 | `ROOMETTE_NATIVE_CODE=<MiB>` | Code cache size. The defaults are 96 MiB for AArch64 guests, and for x86-64 guests 120 MiB on ARM64 hosts and 256 MiB on x86-64 hosts. The x86-64 cache is mapped when the first x86-64 program runs. |
 | `ROOMETTE_NATIVE_STATS=1` | Print what was translated and handed back, by instruction kind (`2`: by instruction), and time the run: translated code, translation, the kernel and each host call, with per-disk I/O. On macOS trust these over a CPU profile, which overcounts code that enters the kernel often. |
 | `ROOMETTE_A64_TESTS=<dir>` | Directory of the upstream static AArch64 instruction-test programs, for `TestNativeInstructions`. |
@@ -335,7 +350,7 @@ The kernel command line takes `kw.isa=` and `kw.x86isa=` to offer guests fewer f
 - A share serves a request on the guest CPU that makes it, and that CPU waits for the host's file system: a directory on a slow drive holds it for as long.
 - A system call crosses from compiled kernel code into Go and from there into translated code, and back, so code that makes many system calls runs slower.
 - An x86-64 host has fewer registers to spare than an AArch64 guest uses, so most AArch64 guest registers live in memory there.
-- AVX-512 (x86-64-v4) and SVE, SME and MTE are not implemented.
+- SVE, SME and MTE are not implemented. AVX-512 runs translated only on x86-64 hosts that have it, and only with `ROOMETTE_X64_LEVEL=v4`.
 
 ## Development
 

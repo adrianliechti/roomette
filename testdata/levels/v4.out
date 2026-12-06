@@ -1,0 +1,10 @@
+cpuid7.ebx d0030000 xcr0 e7
+cpu        577684cdfed58ef9
+autovec    8460654e0b8dd593
+fp         82994302a4ef4c9e
+integer    b0e54f893a0f900c
+opmask     6b01df5417a51c66
+memory     05689b349c89b792
+strings    395077c8579a1226
+signals    b95c31b535d7137f
+xsave      1280127ccacc3c45
