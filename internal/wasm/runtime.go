@@ -645,9 +645,16 @@ func rtWalk() *rfn {
 
 func rtFill(fWalk uint32) *rfn {
 	f := &rfn{params: 3}
-	const va, size, write = 0, 1, 2
-	need, e, host, pva := f.local(I64), f.local(I32), f.local(I64), f.local(I64)
+	const va, size, access = 0, 1, 2
+	need, e, host, pva, write := f.local(I64), f.local(I32), f.local(I64), f.local(I64), f.local(I32)
 	fail := func() { f.I32Const(0); f.Return() }
+	// write: a Store or a Modify.
+	f.LocalGet(access)
+	f.I32Const(Store)
+	f.Op(I32Sub)
+	f.I32Const(2)
+	f.Op(I32LtU)
+	f.LocalSet(write)
 	// One page.
 	f.LocalGet(va)
 	f.Op(I32WrapI64)
@@ -674,9 +681,9 @@ func rtFill(fWalk uint32) *rfn {
 	f.If(Void)
 	// A page fault, which run reports as the interpreter would: for a
 	// load or a store of an address in the lower half.
-	f.LocalGet(write)
-	f.I32Const(Modify)
-	f.Op(I32Ne)
+	f.LocalGet(access)
+	f.I32Const(2)
+	f.Op(I32LtU)
 	f.LocalGet(va)
 	f.I64Const(48)
 	f.Op(I64ShrU, I64Eqz, I32And)
@@ -685,7 +692,7 @@ func rtFill(fWalk uint32) *rfn {
 	f.LocalGet(va)
 	f.Mem(I64Store, 1, 3, wjFaultVA)
 	f.I32Const(0)
-	f.LocalGet(write)
+	f.LocalGet(access)
 	f.Mem(I32Store, 1, 2, wjFaultAcc)
 	f.I32Const(0)
 	f.I32Const(1)
@@ -1350,11 +1357,14 @@ var Chaining = true
 const blockType = 0
 
 // How an access that Lookup emits uses memory: a load, a store, or both,
-// of which a fault is the interpreter's to report (it reads first).
+// of which a fault is the interpreter's to report (it reads first); or a
+// load whose fault is the interpreter's too (Peek), as of an access that
+// may fault for some of its bytes only, such as a masked one.
 const (
 	Load = iota
 	Store
 	Modify
+	Peek
 )
 
 // Lookup emits the look-up of a guest access of size bytes at the address
@@ -1373,7 +1383,7 @@ func Lookup(c *Code, va, e uint32, size int, access int, fill uint32, fail func(
 	c.Op(I32Shl)
 	c.LocalTee(e)
 	tag := uint32(wjTLB)
-	if access != Load {
+	if access == Store || access == Modify {
 		tag += 8
 	}
 	c.Mem(I64Load, 1, 3, tag)

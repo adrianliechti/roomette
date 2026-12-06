@@ -764,7 +764,11 @@ var xtFloats = []float64{0, math.Copysign(0, -1), 1, -1, 1, 0.5, -2.5, 1e300, ma
 	math.Float64frombits(0x7ff0000000000001), 0x1p-1030, 0x1p-130, 0x1p-1022, 0x1p-126, math.MaxFloat64}
 
 func xRandomImage(r *rand.Rand, code []byte) []byte {
-	m := newXMachine()
+	return xRandomImageOn(r, newXMachine(), code)
+}
+
+// xRandomImageOn is xRandomImage of machine m, which may have more pages.
+func xRandomImageOn(r *rand.Rand, m *xmachine, code []byte) []byte {
 	m.code(append(code, 0x0f, 0x05)) // SYSCALL
 	for i := range 16 {
 		v := r.Uint64()

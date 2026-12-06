@@ -48,6 +48,13 @@ const (
 // xMaxBlock is the most instructions in a block.
 const xMaxBlock = 64
 
+// xMaxCode is about the most bytes of WebAssembly in a block: it ends at
+// the first instruction past them. The engine takes long to optimize a
+// function much larger, and runs it slower meanwhile, and the 512-bit
+// loops that compilers unroll grow that large: a VFMADD of 16 singles is
+// some 8 KB.
+const xMaxCode = 32 << 10
+
 // An xwtr translates a block: it is a w.Block, whose registers are
 // RAX to R15, with the flags and the instructions of x86-64.
 type xwtr struct {
@@ -57,6 +64,25 @@ type xwtr struct {
 	// XMM2 while a VEX instruction runs as one of SSE on a lane of its
 	// operands (vex.go).
 	lane *[3]uint32
+	// ev, when not nil, is the EVEX instruction being translated, kept in
+	// evs, and guard, when not nil, pushes whether its opmask selects
+	// element e of the lane that an instruction of SSE computes (evex.go).
+	ev    *xevex
+	evs   xevex
+	guard func(e int)
+	// k512 says that the block has left for the interpreter already
+	// unless XCR0 enables the state of AVX-512.
+	k512 bool
+	// Of the ZMM registers, a bit for each: zclean, those whose upper
+	// halves are zeros here, as an instruction of VEX left them, at depth
+	// zdepth of the code, which is an instruction's own; zsince, those
+	// that an instruction of EVEX wrote, here or before. zround has those
+	// that are clean wherever the block goes round again, and zloop, of
+	// the block as a loop, those that its first translation found to be;
+	// zagain is 1 + an i32 local, 0 until the loop goes round.
+	zclean, zsince, zround, zloop uint32
+	zdepth                        int
+	zagain                        uint32
 	// em emits the floating point, for all the blocks that the translator
 	// makes.
 	em *w.Emitter
@@ -85,11 +111,15 @@ type xwtr struct {
 	end    uint64
 }
 
-// xArch is x86-64 for a w.Block.
+// xArch is x86-64 for a w.Block: its registers are RAX to R15, and the
+// opmask registers K0 to K7 from xrK on.
 var xArch = func() *w.Arch {
 	a := &w.Arch{PC: xrRIP, Align: 1, KindBits: 5}
 	for n := range 16 {
 		a.RegOff[n] = uint32(8 * n)
+	}
+	for n := range 8 {
+		a.RegOff[xrK+n] = x64.FrameK + uint32(8*n)
 	}
 	return a
 }()
@@ -103,6 +133,8 @@ func newXwtr(cpu *x64.CPU, page []byte, off uint64, feat w.Features) *xwtr {
 	t.Arch, t.Flags = xArch, t
 	t.Reset()
 	t.lane, t.fk, t.fn, t.fdirty = nil, 0, 0, false
+	t.ev, t.guard, t.k512 = nil, nil, false
+	t.zclean, t.zsince, t.zround, t.zloop, t.zagain = 0, 0, ^uint32(0), 0, 0
 	t.cpu, t.page, t.off, t.at, t.k, t.fill = cpu, page, off, t.at[:0], 0, 0
 	t.follow, t.end = 0, 0
 	if t.em == nil {
@@ -128,16 +160,21 @@ func (t *xwtr) free() {
 // what it began of one that it then could not translate.
 type xsnap struct {
 	w.Snap
-	fk     uint8
-	fn     int
-	fdirty bool
+	fk                     uint8
+	fn                     int
+	fdirty                 bool
+	k512                   bool
+	zclean, zsince, zround uint32
 }
 
-func (t *xwtr) save() xsnap { return xsnap{t.Save(), t.fk, t.fn, t.fdirty} }
+func (t *xwtr) save() xsnap {
+	return xsnap{t.Save(), t.fk, t.fn, t.fdirty, t.k512, t.zclean, t.zsince, t.zround}
+}
 
 func (t *xwtr) restore(s xsnap) {
 	t.Restore(s.Snap)
-	t.fk, t.fn, t.fdirty = s.fk, s.fn, s.fdirty
+	t.fk, t.fn, t.fdirty, t.k512 = s.fk, s.fn, s.fdirty, s.k512
+	t.zclean, t.zsince, t.zround = s.zclean, s.zsince, s.zround
 }
 
 func (t *xwtr) mask(n int) {
@@ -690,6 +727,7 @@ func (t *xwtr) again(to int64) bool {
 		return false
 	}
 	t.SelfLoop = true
+	t.zround &= t.zclean
 	if !t.Loop {
 		return false
 	}
@@ -697,6 +735,10 @@ func (t *xwtr) again(to int64) bool {
 	if t.fk != xfLocal {
 		t.flags()
 		t.C.LocalSet(t.fl)
+	}
+	if t.zagain != 0 {
+		t.C.I32Const(1)
+		t.C.LocalSet(t.zagain - 1)
 	}
 	t.Again()
 	return true
@@ -714,7 +756,7 @@ func (t *xwtr) body() int {
 		t.k = k
 		t.ResetTmp()
 		t.at = append(t.at[:k], at)
-		if at >= 4096 || k == xMaxBlock {
+		if at >= 4096 || k == xMaxBlock || k > 0 && t.C.Len() > xMaxCode {
 			t.ExitIn(-1, int64(at), w.ResultContinue)
 			return k
 		}
@@ -725,7 +767,7 @@ func (t *xwtr) body() int {
 		}
 		s := t.save()
 		end := false
-		t.follow = -1
+		t.follow, t.zdepth = -1, t.C.Depth()
 		if ok {
 			ok, end = t.one()
 		}
@@ -772,6 +814,9 @@ func (t *xwtr) decode(at uint64) (x.Inst, bool) {
 // their order: the first that takes it.
 func (t *xwtr) one() (ok, end bool) {
 	i := &t.inst
+	if x64.IsEVEX(i) {
+		return t.evex(), false
+	}
 	for _, arg := range i.Args[:2] {
 		if r, isReg := arg.(x.Reg); isReg && r >= x.M0 && r <= x.M7 {
 			return false, false // MMX
@@ -823,9 +868,10 @@ func translate(cpu *x64.CPU, page []byte, off uint64, feat w.Features) (f w.Func
 	}
 	if t.SelfLoop && optLoops {
 		// Again, as a loop.
+		round := t.zround
 		t.free()
 		t = newXwtr(cpu, page, off, feat)
-		t.Loop = true
+		t.Loop, t.zloop = true, round
 		if t.body() != n {
 			panic("x64: a block translates to another length as a loop")
 		}
