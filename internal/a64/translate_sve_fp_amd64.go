@@ -37,6 +37,41 @@ func (t *translator) sveFP(i uint32) bool {
 		t.vguard(double, 3)
 		t.zstore(3, rd)
 		return true
+	case i&0xff3ce000 == 0x65042000: // FMAXNMV, FMINNMV, FMAXV, FMINV
+		// The inactive elements are the infinity that the others are
+		// all on the right side of, which the guard of the result
+		// leaves to the reference if it comes out.
+		max := i>>16&1 == 0
+		t.fpDefault()
+		if i>>17&1 == 0 { // FMAXNMV and FMINNMV of none are the default NaN
+			t.movzx16(rax, preg(pg))
+			t.aluImm(xAnd, false, xr(rax), int32(predMask(8<<esz)))
+			t.step(ccE)
+		}
+		inf, sign := uint64(0x7f800000), uint64(1)<<31
+		if double {
+			inf, sign = 0x7ff0000000000000, 1<<63
+		}
+		if max {
+			inf |= sign
+		}
+		t.constants()
+		t.pmask(0, preg(pg), esz)
+		t.vload(1, rn)
+		t.splatConst(2, pattern(inf, 8<<esz))
+		t.blend(2, 1)
+		t.noNaN(double, 2, 2)
+		t.ins(0x66, false, 1, xr(2), 0x0f, 0x70)
+		t.raw(0x4e) // pshufd: halves swapped
+		t.maxMin(double, max, 2, 1)
+		if !double {
+			t.ins(0x66, false, 1, xr(2), 0x0f, 0x70)
+			t.raw(0xb1) // neighbours swapped
+			t.maxMin(false, max, 2, 1)
+		}
+		t.movaps(0, 2)
+		t.commit(double, rd, true)
+		return true
 	case i&0xff38e000 == 0x65002000: // FADDV: the inactive elements +0, added pairwise
 		if i>>16&7 != 0 {
 			return false

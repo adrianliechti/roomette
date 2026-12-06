@@ -108,8 +108,8 @@ func (t *translator) svePermute(i uint32) bool {
 	return false
 }
 
-// zPermuteT translates DUP of an element or of a general register, and
-// the unpacks.
+// zPermuteT translates DUP of an element or of a general register, TBL of
+// all but doublewords, and the unpacks.
 func (t *translator) zPermuteT(i uint32) bool {
 	esz, rd, rn := i>>22&3, uint8(i&31), uint8(i>>5&31)
 	switch i >> 10 & 7 {
@@ -132,6 +132,33 @@ func (t *translator) zPermuteT(i uint32) bool {
 			t.splat(1, k)
 			t.zstore(1, rd)
 		}
+		return true
+	case 4: // TBL: PSHUFB, with the indexes of bytes of each element
+		rm := uint8(i >> 16 & 31)
+		t.vload(1, rn)
+		t.vload(2, rm)
+		switch esz {
+		case 1: // 2k and 2k+1 of halfword k, k at most 8
+			t.splatConst(3, pattern(8, 16))
+			t.p38(0x3a, 2, 3) // pminuw
+			t.splatConst(3, pattern(0x0202, 16))
+			t.p(0xd5, 2, 3) // pmullw
+			t.splatConst(3, pattern(0x0100, 16))
+			t.p(0xfd, 2, 3) // paddw
+		case 2: // 4k to 4k+3 of word k, k at most 4
+			t.splatConst(3, pattern(4, 32))
+			t.p38(0x3b, 2, 3) // pminud
+			t.splatConst(3, pattern(0x04040404, 32))
+			t.p38(0x40, 2, 3) // pmulld
+			t.splatConst(3, pattern(0x03020100, 32))
+			t.p(0xfe, 2, 3) // paddd
+		case 3:
+			return false
+		}
+		t.splatConst(3, pattern(0x70, 8))
+		t.p(0xdc, 2, 3)   // paddusb: those past the vector to 0x80 and up, which PSHUFB clears
+		t.p38(0x00, 1, 2) // pshufb
+		t.zstore(1, rd)
 		return true
 	case 6:
 		switch op := i >> 16 & 31; {
@@ -465,15 +492,20 @@ func (t *translator) pWhileT(i uint32) bool {
 			t.movsxd(r, gx(g))
 		}
 	}
-	operand(rax, rn)
-	operand(rcx, rm)
 	// rsi is the count where the condition holds of Xn, and 0 where not.
 	l := int32(lanes(eb))
-	t.mov(true, rsi, xr(rcx))
-	t.alu(xSub, true, rsi, xr(rax))
 	most := l
 	if eq {
 		most = l - 1
+	}
+	from0 := rn == 31 && unsigned // as memcpy has it: Xm itself, or one more
+	if from0 {
+		operand(rsi, rm)
+	} else {
+		operand(rax, rn)
+		operand(rcx, rm)
+		t.mov(true, rsi, xr(rcx))
+		t.alu(xSub, true, rsi, xr(rax))
 	}
 	t.movImm(false, xr(rdx), most)
 	t.alu(xCmp, true, rsi, xr(rdx))
@@ -481,11 +513,13 @@ func (t *translator) pWhileT(i uint32) bool {
 	if eq {
 		t.aluImm(xAdd, false, xr(rsi), 1)
 	}
-	t.movImm(false, xr(rdx), 0)
-	t.alu(xCmp, true, rax, xr(rcx))
-	never := [2][2]uint8{{ccGE, ccG}, {ccAE, ccA}}[bit(unsigned)][bit(eq)]
-	t.cmov(never, false, rsi, xr(rdx))
-	if eq { // Xn counts round past the largest Xm, which it is never above
+	if !from0 {
+		t.movImm(false, xr(rdx), 0)
+		t.alu(xCmp, true, rax, xr(rcx))
+		never := [2][2]uint8{{ccGE, ccG}, {ccAE, ccA}}[bit(unsigned)][bit(eq)]
+		t.cmov(never, false, rsi, xr(rdx))
+	}
+	if eq && !from0 { // Xn counts round past the largest Xm, which it is never above
 		most := uint64(math.MaxInt32)
 		switch {
 		case wide && unsigned:
@@ -504,10 +538,15 @@ func (t *translator) pWhileT(i uint32) bool {
 	// lowest bytes.
 	t.mov(false, rcx, xr(rsi))
 	t.shift(xShl, false, xr(rcx), uint8(esz))
-	t.movImm(false, xr(rdx), 1)
-	t.shiftCL(xShl, false, xr(rdx))
-	t.aluImm(xSub, false, xr(rdx), 1)
-	t.aluImm(xAnd, false, xr(rdx), int32(predMask(eb)))
+	if hostBMI2 {
+		t.movImm(false, xr(rdx), int32(predMask(eb)))
+		t.raw(0xc4, 0xe2, 0x70, 0xf5, 0xd2) // bzhi edx, edx, ecx
+	} else {
+		t.movImm(false, xr(rdx), 1)
+		t.shiftCL(xShl, false, xr(rdx))
+		t.aluImm(xSub, false, xr(rdx), 1)
+		t.aluImm(xAnd, false, xr(rdx), int32(predMask(eb)))
+	}
 	t.mov16To(preg(i&15), rdx)
 	if t.flagsDead() {
 		return true

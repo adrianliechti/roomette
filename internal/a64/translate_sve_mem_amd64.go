@@ -35,13 +35,15 @@ func zldrImm(i uint32, size int32) int32 {
 }
 
 // sveLoad translates LD1*, LDFF1* and LDNF1* of scalar plus scalar and of
-// scalar plus immediate, LD1R*, and LDR. A first-fault or no-fault load
-// that the table has all of loads as LD1 does.
+// scalar plus immediate, LD1R*, LDR, and the prefetches of those forms. A
+// first-fault or no-fault load that the table has all of loads as LD1 does.
 func (t *translator) sveLoad(i uint32) bool {
 	zt, pg := uint8(i&31), i>>10&7
 	resume := len(t.b)
 	n, _ := sveSpan(i)
 	switch {
+	case i&0xffc08010 == 0x85c00000, i&0xfe60e010 == 0x8400c000 && i>>16&31 != 31:
+		return true // PRF* of scalar plus immediate or scalar, which do nothing
 	case n == 0:
 		return false
 	case i&0xffc0e010 == 0x85800000: // LDR of a predicate
@@ -58,6 +60,8 @@ func (t *translator) sveLoad(i uint32) bool {
 		return true
 	case i&0xfe408000 == 0x84408000: // LD1R*: if any element is active
 		mb, eb, signed := dtype(i>>21&12 | i>>13&3)
+		esz := uint32(bitsLen(eb))
+		none := t.zNone(pg, esz)
 		t.zaddr(i, false, 0, int32(i>>16&63)*int32(mb/8))
 		t.zcheck(n, false, i, resume)
 		at := xm(rax, 0)
@@ -72,22 +76,22 @@ func (t *translator) sveLoad(i uint32) bool {
 			t.movsxd(rcx, at)
 		}
 		t.ins(0x66, true, 1, xr(rcx), 0x0f, 0x6e) // movq
-		esz := uint32(bitsLen(eb))
 		t.splat(1, esz)
 		t.constants()
 		t.pmask(0, preg(pg), esz)
 		t.p(0xdb, 1, 0)
-		t.zstore(1, zt)
+		t.zLoaded(zt, none)
 		return true
 	}
 	// LD1, LDFF1 of scalar plus scalar, LD1, LDNF1 of scalar plus
 	// immediate.
 	mb, eb, signed := dtype(i >> 21 & 15)
 	msz, esz := uint32(bitsLen(mb)), uint32(bitsLen(eb))
+	if i>>14&1 != 0 && i>>13&1 == 0 && i>>16&31 == 31 {
+		return false
+	}
+	none := t.zNone(pg, esz)
 	if i>>14&1 != 0 {
-		if i>>13&1 == 0 && i>>16&31 == 31 {
-			return false
-		}
 		t.zaddr(i, true, uint8(msz), 0)
 	} else {
 		t.zaddr(i, false, 0, int32(Sextend(uint64(i>>16&15), 4))*int32(n))
@@ -105,8 +109,28 @@ func (t *translator) sveLoad(i uint32) bool {
 	t.constants()
 	t.pmask(0, preg(pg), esz)
 	t.p(0xdb, 1, 0)
-	t.zstore(1, zt)
+	t.zLoaded(zt, none)
 	return true
+}
+
+// zNone leaves in esi the bits of predicate pg that elements of 8<<esz bits
+// have, and returns the jump taken if there are none: a load or store of
+// SVE with no active element accesses nothing, and so faults at nothing.
+func (t *translator) zNone(pg, esz uint32) int {
+	t.movzx16(rsi, preg(pg))
+	t.aluImm(xAnd, false, xr(rsi), int32(predMask(8<<esz)))
+	return t.jcc(ccE)
+}
+
+// zLoaded writes XMM1 to Z register zt, or zero to it if the jump none
+// was taken.
+func (t *translator) zLoaded(zt uint8, none int) {
+	t.zstore(1, zt)
+	done := t.jmp()
+	t.bind(none)
+	t.p(0xef, 1, 1)
+	t.zstore(1, zt)
+	t.bind(done)
 }
 
 // sveStore translates ST1* of scalar plus scalar and of scalar plus
@@ -132,24 +156,27 @@ func (t *translator) sveStore(i uint32) bool {
 		return true
 	}
 	msz, esz := i>>23&3, i>>21&3
+	if i>>13&7 == 2 && i>>16&31 == 31 {
+		return false
+	}
+	none := t.zNone(pg, esz)
 	if i>>13&7 == 2 { // of scalar plus scalar
-		if i>>16&31 == 31 {
-			return false
-		}
 		t.zaddr(i, true, uint8(msz), 0)
 	} else {
 		t.zaddr(i, false, 0, int32(Sextend(uint64(i>>16&15), 4))*int32(n))
 	}
 	t.zcheck(n, true, i, resume)
-	t.zput(zt, pg, msz, esz)
+	t.zput(zt, msz, esz)
+	t.bind(none)
 	return true
 }
 
 // zput stores at the host address in rax the active elements of Z register
-// zt, of 8<<esz bits, the low 8<<msz bits of each. All of them are one
-// store; those from the first on are stores of 8, 4, 2 or 1 bytes from
-// both ends, which may overlap; any others are a store for each.
-func (t *translator) zput(zt uint8, pg, msz, esz uint32) {
+// zt, of 8<<esz bits, the low 8<<msz bits of each, whose bits of the
+// predicate zNone left in esi. All of them are one store; those from the
+// first on are stores of 8, 4, 2 or 1 bytes from both ends, which may
+// overlap; any others are a store for each.
+func (t *translator) zput(zt uint8, msz, esz uint32) {
 	n, size := int32(16>>(esz-msz)), uint8(1)<<msz
 	src := vreg(zt, 0)
 	if msz != esz { // the low bytes of each element, together
@@ -169,8 +196,6 @@ func (t *translator) zput(zt uint8, pg, msz, esz uint32) {
 	}
 	var done []int
 	all := int32(predMask(8 << esz))
-	t.movzx16(rsi, preg(pg))
-	t.aluImm(xAnd, false, xr(rsi), all)
 	t.aluImm(xCmp, false, xr(rsi), all)
 	some := t.jcc(ccNE)
 	switch n {

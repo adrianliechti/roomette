@@ -212,6 +212,27 @@ func TestSVEDifferential(t *testing.T) {
 	}
 }
 
+// TestSVEWithoutBMI2 runs WHILE* and the unpacks of predicates, which use
+// PDEP and BZHI where the host has them, as for a host without.
+func TestSVEWithoutBMI2(t *testing.T) {
+	defer func(was bool) { hostBMI2 = was }(hostBMI2)
+	hostBMI2 = false
+	p := newTiers(t)
+	r := rand.New(rand.NewPCG(11, 12))
+	for _, c := range []struct{ mask, value uint32 }{
+		{0xff20e000, 0x25200000}, // WHILE*
+		{0xff3ee000, 0x05304000}, // PUNPKLO, PUNPKHI
+	} {
+		for range sveCases() {
+			p.load(c.value|r.Uint32()&^c.mask, svc)
+			runSVE(p, "without BMI2", sveSetup(r))
+			if t.Failed() && testing.Short() {
+				return
+			}
+		}
+	}
+}
+
 // TestSVEMemory runs the loads and stores that the translator has, from
 // bases at the ends of pages that may be read and written, read or
 // neither, with small indexes: in one page, across two, partly or wholly
@@ -351,6 +372,20 @@ func TestSVETranslated(t *testing.T) {
 		0x25d8e3ed, // ptrue p13.d
 		0x2510402e, // brka p14.b, p0/z, p1.b
 		0x2558c001, // pfirst p1.b, p0, p1.b
+		0x85c10000, // prfb pldl1keep, p0, [x0, #1, mul vl]
+		0x8501c400, // prfw pldl1keep, p1, [x0, x1, lsl #2]
+		0x0522303d, // tbl z29.b, {z1.b}, z2.b
+		0x05b0303d, // tbl z29.s, {z1.s}, z16.s
+		0x0488203e, // smaxv s30, p0, z1.s
+		0x04d8203e, // orv d30, p0, z1.d
+		0x6586203f, // fmaxv s31, p0, z1.s
+		0x65c5203f, // fminnmv d31, p0, z1.d
+		0x04c80023, // smax z3.d, p0/m, z3.d, z1.d
+		0x04fd9084, // asr z4.d, z4.d, #3
+		0x04d00025, // mul z5.d, p0/m, z5.d, z1.d
+		0x04d30025, // umulh z5.d, p0/m, z5.d, z1.d
+		0x042e94c6, // lsr z6.b, z6.b, #2
+		0x04d6a027, // abs z7.d, p0/m, z1.d
 		svc,
 	}
 	p.load(code...)

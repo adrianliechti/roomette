@@ -456,7 +456,8 @@ func (t *translator) merge(pg, esz uint32, rd uint8) {
 }
 
 // intOp computes x op y in XMM register x for the operations of
-// zBinaryOps. It uses XMM4 and XMM5.
+// zBinaryOps. It uses XMM4 and XMM5, and for doublewords rax, rcx, rdx and
+// XMM0 too.
 func (t *translator) intOp(opc, esz uint32, x, y uint8) bool {
 	switch opc {
 	case 0x00:
@@ -468,14 +469,12 @@ func (t *translator) intOp(opc, esz uint32, x, y uint8) bool {
 		t.px(psub[esz], 4, x)
 		t.movaps(x, 4)
 		return true
-	case 0x08:
-		return t.px(pmaxs[esz], x, y)
-	case 0x09:
-		return t.px(pmaxu[esz], x, y)
-	case 0x0a:
-		return t.px(pmins[esz], x, y)
-	case 0x0b:
-		return t.px(pminu[esz], x, y)
+	case 0x08, 0x09, 0x0a, 0x0b:
+		if esz == 3 {
+			t.maxMin64(opc&1 == 0, opc&2 == 0, x, y)
+			return true
+		}
+		return t.px([4][4]uint16{pmaxs, pmaxu, pmins, pminu}[opc&3][esz], x, y)
 	case 0x0c, 0x0d: // SABD, UABD: the larger less the smaller
 		hi, lo := pmaxs[esz], pmins[esz]
 		if opc == 0x0d {
@@ -525,6 +524,29 @@ func (t *translator) intOp(opc, esz uint32, x, y uint8) bool {
 		return true
 	}
 	return false
+}
+
+// maxMin64 leaves in XMM register x the larger (max) or the smaller of each
+// pair of doublewords of x and y, signed or not, which SSE has no
+// instruction for: by PCMPGTQ, of them with their sign bits flipped if
+// unsigned. It uses rcx, XMM0, XMM4 and XMM5.
+func (t *translator) maxMin64(signed, max bool, x, y uint8) {
+	t.movaps(4, x)
+	t.movaps(5, y)
+	if !signed {
+		t.constants()
+		t.pxm(0xef, 4, xm(rcx, cMSB+48))
+		t.pxm(0xef, 5, xm(rcx, cMSB+48))
+	}
+	t.p38(0x37, 4, 5) // pcmpgtq: where x is the larger
+	t.movaps(0, 4)
+	if max {
+		t.movaps(5, y)
+		t.blend(5, x)
+		t.movaps(x, 5)
+	} else {
+		t.blend(x, y)
+	}
 }
 
 // mulHigh leaves in XMM register x the high halves of the products of the
@@ -624,6 +646,8 @@ func (t *translator) zReduceT(i uint32) bool {
 		t.blend(1, 2)
 		t.zstore(1, rd)
 		return true
+	case opc >= 0x08 && opc <= 0x0b, opc >= 0x18 && opc <= 0x1a:
+		return t.zReduceOp(opc, esz, rd)
 	case opc > 1 || opc == 0 && esz == 3:
 		return false
 	}
@@ -672,6 +696,53 @@ func (t *translator) zReduceT(i uint32) bool {
 	t.ins(0x66, true, 2, xr(rax), 0x0f, 0x7e) // movq rax, xmm2
 	if bias != 0 {
 		t.aluImm(xSub, true, xr(rax), bias)
+	}
+	t.setV(rd)
+	return true
+}
+
+// zReduceOp leaves in V register rd SMAXV, UMAXV, SMINV, UMINV, ORV, EORV
+// or ANDV (opc) of the elements of XMM2 that XMM0 has the mask of, the
+// others the identity of the operation: halves of the vector put together
+// until one element is left. It uses rax, XMM1 and XMM3.
+func (t *translator) zReduceOp(opc, esz uint32, rd uint8) bool {
+	eb := uint32(8) << esz
+	var op uint16
+	id := uint64(0)
+	switch opc {
+	case 0x08: // SMAXV: from the least number
+		op, id = pmaxs[esz], 1<<(eb-1)
+	case 0x09:
+		op = pmaxu[esz]
+	case 0x0a:
+		op, id = pmins[esz], Ones(eb)>>1
+	case 0x0b:
+		op, id = pminu[esz], Ones(eb)
+	case 0x18:
+		op = 0xeb // por
+	case 0x19:
+		op = 0xef // pxor
+	case 0x1a:
+		op, id = 0xdb, Ones(eb) // pand
+	}
+	if op == 0 {
+		return false
+	}
+	t.splatConst(1, pattern(id, eb))
+	t.blend(1, 2)
+	for w := uint32(8); w >= eb/8; w /= 2 {
+		t.movaps(3, 1)
+		t.pshift(0x73, 3, 3, uint8(w)) // psrldq
+		t.px(op, 1, 3)
+	}
+	t.ins(0x66, true, 1, xr(rax), 0x0f, 0x7e) // movq rax, xmm1
+	switch eb {
+	case 8:
+		t.movzx8(rax, xr(rax))
+	case 16:
+		t.movzx16(rax, xr(rax))
+	case 32:
+		t.mov(false, rax, xr(rax))
 	}
 	t.setV(rd)
 	return true
