@@ -15,8 +15,8 @@
 // cpu_run and cpu_x64_run call the translators' runtimes, and the guest CPU
 // only for what those leave.
 //
-// The page sends {type: "start", memoryMiB, cmdline, jit} and then
-// {type: "input", data} with what is typed; the worker sends {type:
+// The page sends {type: "start", memoryMiB, cmdline, jit, sve, initrd} and
+// then {type: "input", data} with what is typed; the worker sends {type:
 // "output", data} with what the console prints, and {type: "exit", code}.
 
 importScripts("wasm_exec.js");
@@ -138,18 +138,31 @@ onmessage = async (e) => {
   }
 };
 
-async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, options = {} }) {
+async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, sve = false, initrd: extra, options = {} }) {
   if (!Number.isInteger(memoryMiB) || memoryMiB < LEAST_MIB || memoryMiB > MOST_MIB) {
     throw new Error(`memory of ${memoryMiB} MiB: it must be from ${LEAST_MIB} to ${MOST_MIB}`);
   }
-  // The guest CPU first: its main registers globalThis.roometteCPU.
+  // The guest CPU first: its main registers globalThis.roometteCPU. It
+  // reads from its environment, as the Go host does, whether AArch64
+  // guests are offered SVE.
   const go = new Go();
+  if (sve) go.env = { ...go.env, ROOMETTE_A64_SVE: "1" };
   const cpuInst = await WebAssembly.instantiateStreaming(fetch("cpu.wasm"), go.importObject);
   go.run(cpuInst.instance);
   const cpu = globalThis.roometteCPU;
 
   const kernel = await WebAssembly.compileStreaming(fetch("roomette.wasm"));
-  const initrd = new Uint8Array(WebAssembly.Module.customSections(kernel, "roomette.initrd")[0]);
+  let initrd = new Uint8Array(WebAssembly.Module.customSections(kernel, "roomette.initrd")[0]);
+  if (extra) {
+    // The kernel unpacks one archive after the other.
+    const res = await fetch(extra);
+    if (!res.ok) throw new Error(`${extra}: ${res.status} ${res.statusText}`);
+    const more = new Uint8Array(await res.arrayBuffer());
+    const both = new Uint8Array(initrd.length + more.length);
+    both.set(initrd);
+    both.set(more, initrd.length);
+    initrd = both;
+  }
   // The kernel's own command line, unless the page has another.
   cmdline ||= new TextDecoder().decode(WebAssembly.Module.customSections(kernel, "roomette.cmdline")[0]);
   const pages = memoryMiB * 16; // of 64 KiB
