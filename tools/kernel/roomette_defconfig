@@ -126,11 +126,11 @@ CONFIG_VIRTIO_CONSOLE=y
 # CONFIG_HWMON is not set
 # CONFIG_FB is not set
 # CONFIG_USB_SUPPORT is not set
-# kwvirtio: the host's virtio devices, for the stock virtio drivers. Of
-# those the kernel has the ones whose devices the host has: virtio-blk,
-# virtio-net, virtio-vsock and virtio-console (above), virtio-balloon and
-# virtio-fs (below).
-CONFIG_KWVIRTIO=y
+# the host's devices are virtio-mmio devices (the port registers them), for
+# the stock virtio drivers. Of those the kernel has the ones whose devices
+# the host has: virtio-blk, virtio-net, virtio-vsock and virtio-console
+# (above), virtio-balloon and virtio-fs (below).
+CONFIG_VIRTIO_MMIO=y
 # memory that the guest frees goes back to the host: the balloon's free
 # page reporting, in blocks of 4 MiB
 CONFIG_VIRTIO_BALLOON=y

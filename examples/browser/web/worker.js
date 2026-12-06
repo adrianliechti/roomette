@@ -7,9 +7,9 @@
 // (poll_oneoff). JSPI does both: every task runs on a stack of its own
 // that WebAssembly.promising makes, and those imports suspend it.
 //
-// The console is a virtio-console device, which the kernel's stock driver
-// serves through the port's virtio transport (kwvirtio): hvc0. Until the
-// driver has it, the kernel writes its messages to standard output.
+// The console is a virtio-mmio device, a virtio-console, which the kernel's
+// stock drivers serve: hvc0. Until the driver has it, the kernel writes its
+// messages to standard output.
 //
 // AArch64 and x86-64 code runs translated to WebAssembly where it can:
 // cpu_run and cpu_x64_run call the translators' runtimes, and the guest CPU
@@ -27,14 +27,12 @@ const MISS_HP = 8;
 const SPACES = 9;
 
 const WASI = { ok: 0, again: 6, badf: 8, fault: 21, inval: 28, io: 29, noent: 44 };
-const EINVAL = -22;
 
 // The guest's memory in MiB, at least and at most. The kernel's addresses
 // reach 4 GiB, and the guest CPU keeps a copy of the memory in its own,
 // whose addresses reach as far and which it needs some of for itself.
 const LEAST_MIB = 64;
 const MOST_MIB = 3968;
-const ENODEV = -19;
 
 let memory, view;
 const bytes = () => (view.buffer === memory.buffer ? view : (view = new Uint8Array(memory.buffer)));
@@ -76,11 +74,17 @@ function addInput(chunk) {
   deliver();
 }
 
-// The guest's virtio devices (virtio 1.2): split virtqueues in the guest's
-// memory, which the host reads and fills in place, as the Go host's
-// internal/virtio does. A queue's addresses are offsets into the memory.
+// The guest's virtio devices (virtio 1.2): virtio-mmio devices, whose
+// registers the kernel reads and writes through two imports, and split
+// virtqueues in the guest's memory, which the host reads and fills in
+// place, as the Go host's internal/virtio does. A device's registers are a
+// window of MMIO_WINDOW bytes from MMIO_BASE on (WASM_MMIO_BASE in the
+// kernel's asm/io.h), and a queue's addresses are offsets into the memory.
+const MMIO_BASE = 1n << 40n;
+const MMIO_WINDOW = 0x200n;
 const VIRTIO_F_VERSION_1 = 1n << 32n;
 const VIRTIO_STATUS_DRIVER_OK = 4;
+const VIRTIO_STATUS_FEATURES_OK = 8;
 const VIRTIO_INT_RING = 1;
 const WASM_IRQ_VIRTIO = 1 << 10;
 
@@ -419,47 +423,94 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
     if (delivered && !rx.quiet()) interrupt(consoleDevice);
   };
   const devices = [consoleDevice];
-  for (const dev of devices) Object.assign(dev, { queues: [], live: false, pending: 0, accepted: 0n });
+  // What a driver has not set up: the state of a device after a reset.
+  const reset = (dev) => Object.assign(dev, {
+    queues: [], setup: [], live: false, pending: 0, status: 0, accepted: 0n, deviceSel: 0, driverSel: 0, queueSel: 0,
+  });
+  devices.forEach(reset);
+  // The device whose registers have the address, and the offset in them.
+  const register = (addr) => {
+    if (addr < MMIO_BASE) return [];
+    return [devices[Number((addr - MMIO_BASE) / MMIO_WINDOW)], Number((addr - MMIO_BASE) % MMIO_WINDOW)];
+  };
+  const offered = (dev) => dev.features | VIRTIO_F_VERSION_1;
+  // A queue's size and rings as the driver writes them, until it says
+  // that the queue is ready; an address a half at a time.
+  const half = (addr, high, v) => (high ? addr % 2 ** 32 + v * 2 ** 32 : addr - addr % 2 ** 32 + v);
+  const queueRegs = { 0x38: "num", 0x80: "desc", 0x84: "desc", 0x90: "avail", 0x94: "avail", 0xa0: "used", 0xa4: "used" };
 
   const roomette = {
     wasm_switch_to: switchTo,
     wasm_dump_stacktrace: (buf) => { bytes()[num(buf)] = 0; },
-    // The virtio transport (kwvirtio.c), for the devices above.
-    wasm_driver_virtio_init: (i) => (devices[i] ? devices[i].id : ENODEV),
-    wasm_driver_virtio_features: (i) => (devices[i] ? devices[i].features | VIRTIO_F_VERSION_1 : 0n),
-    wasm_driver_virtio_set_features: (i, f) => {
-      const dev = devices[i];
-      if (!dev || f & ~(dev.features | VIRTIO_F_VERSION_1) || !(f & VIRTIO_F_VERSION_1)) return EINVAL;
-      dev.accepted = f;
-      return 0;
+    // The registers of virtio-mmio's version 2 (virtio 1.2, 4.2.2), for
+    // the devices above; where there is no device they read as zeros.
+    wasm_mmio_read: (addr, size) => {
+      const [dev, off] = register(addr);
+      if (!dev) return 0n;
+      if (off >= 0x100) {
+        let v = 0n;
+        for (let k = size - 1; k >= 0; k--) v = (v << 8n) | BigInt(dev.config[off - 0x100 + k] ?? 0);
+        return v;
+      }
+      switch (off) {
+        case 0x000: return 0x74726976n; // "virt"
+        case 0x004: return 2n;
+        case 0x008: return BigInt(dev.id);
+        case 0x00c: return 0x45544d52n;
+        case 0x010: return dev.deviceSel < 2 ? (offered(dev) >> BigInt(32 * dev.deviceSel)) & 0xffffffffn : 0n;
+        case 0x034: return BigInt(dev.sizes[dev.queueSel] ?? 0);
+        case 0x044: return dev.queues[dev.queueSel] ? 1n : 0n;
+        case 0x060: return BigInt(dev.pending);
+        case 0x070: return BigInt(dev.status);
+      }
+      return 0n;
     },
-    wasm_driver_virtio_config: (i, offset, buf, len, write) => {
-      const at = num(buf);
-      bytes().fill(0, at, at + len);
-      if (devices[i] && !write) bytes().set(devices[i].config.subarray(offset, offset + len), at);
-    },
-    wasm_driver_virtio_status: (i, status) => {
-      const dev = devices[i];
+    wasm_mmio_write: (addr, size, value) => {
+      const [dev, off] = register(addr);
       if (!dev) return;
-      if (status === 0) Object.assign(dev, { queues: [], live: false, pending: 0, accepted: 0n });
-      else if (status & VIRTIO_STATUS_DRIVER_OK) dev.live = true;
-    },
-    wasm_driver_virtio_queue_max: (i, q) => devices[i]?.sizes[q] ?? 0,
-    wasm_driver_virtio_queue_set: (i, q, n, desc, avail, used) => {
-      const dev = devices[i];
-      if (!dev || q >= dev.sizes.length || n > dev.sizes[q] || n & (n - 1)) return EINVAL;
-      dev.queues[q] = n ? new Queue(n, num(desc), num(avail), num(used)) : undefined;
-      return 0;
-    },
-    wasm_driver_virtio_notify: (i, q) => {
-      if (devices[i]?.live) devices[i].kick(q);
-    },
-    wasm_driver_virtio_interrupt: (i) => {
-      const dev = devices[i];
-      if (!dev) return 0;
-      const status = dev.pending;
-      dev.pending = 0;
-      return status;
+      const v = Number(BigInt.asUintN(32, value));
+      if (off in queueRegs) {
+        const q = dev.sizes[dev.queueSel] ? (dev.setup[dev.queueSel] ??= { num: 0, desc: 0, avail: 0, used: 0 }) : null;
+        const name = queueRegs[off];
+        if (q) q[name] = name === "num" ? v : half(q[name], off & 4, v);
+        return;
+      }
+      switch (off) {
+        case 0x014: dev.deviceSel = v; break;
+        case 0x020:
+          if (dev.driverSel < 2) {
+            const shift = BigInt(32 * dev.driverSel);
+            dev.accepted = (dev.accepted & ~(0xffffffffn << shift)) | (BigInt(v) << shift);
+          }
+          break;
+        case 0x024: dev.driverSel = v; break;
+        case 0x030: dev.queueSel = v; break;
+        case 0x044: {
+          const n = dev.sizes[dev.queueSel], q = dev.setup[dev.queueSel];
+          dev.queues[dev.queueSel] = v && q && q.num && q.num <= n && !(q.num & (q.num - 1)) &&
+            Math.max(q.desc, q.avail, q.used) < memory.buffer.byteLength
+            ? new Queue(q.num, q.desc, q.avail, q.used) : undefined;
+          break;
+        }
+        case 0x050: if (dev.live) dev.kick(v); break;
+        case 0x064: dev.pending &= ~v; break;
+        case 0x070:
+          if (v === 0) {
+            reset(dev);
+            break;
+          }
+          // The driver reads the status back to see whether the device
+          // takes the features.
+          if (v & VIRTIO_STATUS_FEATURES_OK && !(dev.status & VIRTIO_STATUS_FEATURES_OK) &&
+            (dev.accepted & ~offered(dev) || !(dev.accepted & VIRTIO_F_VERSION_1))) {
+            dev.status = v & ~VIRTIO_STATUS_FEATURES_OK;
+            break;
+          }
+          dev.status = v;
+          // A device works once the driver took features that it has.
+          if (v & VIRTIO_STATUS_FEATURES_OK && v & VIRTIO_STATUS_DRIVER_OK) dev.live = true;
+          break;
+      }
     },
     // The guest CPU: cpu.wasm. Addresses fit in a Number; what may not
     // travels as a decimal string.

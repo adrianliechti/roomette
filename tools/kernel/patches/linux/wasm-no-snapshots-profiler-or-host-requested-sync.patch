@@ -455,7 +455,7 @@ diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
  static u32 *kw_this_irq_word(void)
  {
  	u32 *word;
-@@ -163,10 +148,6 @@ void wasm_poll_irqs(struct pt_regs *regs)
+@@ -154,10 +139,6 @@ void wasm_poll_irqs(struct pt_regs *regs)
  		kw_handle_ipis(pending & KW_IPI_MASK);
  	pending &= ~KW_IPI_MASK;
  #endif
@@ -466,7 +466,7 @@ diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
  	for (irq = 0; pending; irq++, pending >>= 1)
  		if (pending & 1)
  			generic_handle_irq(irq);
-@@ -232,27 +213,6 @@ void arch_cpu_idle(void)
+@@ -223,27 +204,6 @@ void arch_cpu_idle(void)
  	irqentry_state_t state;
  	long long timeout = wasm_timer_timeout();
  

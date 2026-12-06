@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"io"
 	"os"
-	"strings"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -163,20 +162,15 @@ type machine struct {
 
 func knownDevice(n string) bool {
 	switch n {
-	case "wasm_switch_to", "wasm_dump_stacktrace":
+	case "wasm_switch_to", "wasm_dump_stacktrace", "wasm_mmio_read", "wasm_mmio_write":
 		return true
 	}
-	return strings.HasPrefix(n, "wasm_driver_virtio_")
+	return false
 }
+
 func (m *machine) device(name string, s []uint64) {
-	switch name {
-	case "wasm_dump_stacktrace":
+	if name == "wasm_dump_stacktrace" {
 		m.mem.WriteUint8(s[0], 0)
-	default:
-		// The virtio transport's imports where the machine has no bus.
-		if len(s) > 0 {
-			s[0] = 0
-		}
 	}
 }
 

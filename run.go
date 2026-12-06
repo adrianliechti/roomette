@@ -322,7 +322,7 @@ func Run(parent context.Context, c Config) error {
 
 	// ROOMETTE_NATIVE_STATS also says how long the kernel's calls of the
 	// host took, by name: the idle loop is poll_oneoff, a device's requests
-	// served where they are sent wasm_driver_virtio_notify. The lines of
+	// served where they are sent wasm_mmio_write. The lines of
 	// the disks time every request, wherever it was served.
 	var spent map[string]*hostTime
 	var counted sync.Mutex
@@ -641,7 +641,7 @@ func Run(parent context.Context, c Config) error {
 			if !knownDevice(name) {
 				return nil
 			}
-			if strings.HasPrefix(name, "wasm_driver_virtio_") {
+			if name == "wasm_mmio_read" || name == "wasm_mmio_write" {
 				// A CPU after the first has its instance, and with it
 				// its word of interrupts, only once it runs.
 				var word uint64
@@ -654,17 +654,16 @@ func Run(parent context.Context, c Config) error {
 					}
 					return word
 				}
-				if f := m.virtio(name, v.id, func() { m.raiseAt(own(), irqVirtio) }); f != nil {
-					if name == "wasm_driver_virtio_notify" {
-						// From its first notification on, a device can
-						// wake this CPU by itself.
-						return adapt(ft, func(s []uint64) {
-							own()
-							f(s)
-						})
-					}
-					return adapt(ft, f)
+				f := m.virtio(name, v.id, func() { m.raiseAt(own(), irqVirtio) })
+				if name == "wasm_mmio_write" {
+					// From the first write of its registers on, a
+					// device can wake this CPU by itself.
+					return adapt(ft, func(s []uint64) {
+						own()
+						f(s)
+					})
 				}
+				return adapt(ft, f)
 			}
 			return adapt(ft, func(s []uint64) { m.device(name, s) })
 		}

@@ -4,7 +4,6 @@ package roomette
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/adrianliechti/roomette/internal/virtio"
 )
@@ -13,8 +12,8 @@ import (
 // (WASM_IRQ_VIRTIO).
 const irqVirtio = 1 << 10
 
-// maxDevices is how many virtio devices the kernel's transport looks for
-// (KWVIRTIO_MAX_DEVICES).
+// maxDevices is how many virtio-mmio devices the kernel looks for, a
+// window of registers each from virtio.Base on (arch/wasm/kernel/virtio.c).
 const maxDevices = 32
 
 // virtioDevices is the guest's virtio devices in the order that the kernel
@@ -79,34 +78,21 @@ func (m *machine) pollVirtio() {
 	}
 }
 
-// virtio answers one of the transport's imports for the CPU of a number.
-// raise interrupts that CPU.
+// virtio answers one of the imports through which the kernel reads and
+// writes the registers of the virtio-mmio devices, for the CPU of a
+// number. raise interrupts that CPU.
 func (m *machine) virtio(name string, cpu int, raise func()) func(s []uint64) {
 	b := m.vio
-	switch strings.TrimPrefix(name, "wasm_driver_virtio_") {
-	case "init":
-		return func(s []uint64) { s[0] = uint64(uint32(b.Init(s[0]))) }
-	case "features":
-		return func(s []uint64) { s[0] = b.Features(s[0]) }
-	case "set_features":
-		return func(s []uint64) { s[0] = uint64(uint32(b.SetFeatures(s[0], s[1]))) }
-	case "config":
-		return func(s []uint64) { b.Config(s[0], s[1], s[2], s[3], s[4]) }
-	case "status":
-		return func(s []uint64) { b.Status(s[0], s[1]) }
-	case "queue_max":
-		return func(s []uint64) { s[0] = uint64(b.QueueMax(s[0], s[1])) }
-	case "queue_set":
-		return func(s []uint64) { s[0] = uint64(uint32(b.QueueSet(s[0], s[1], s[2], s[3], s[4], s[5]))) }
-	case "notify":
+	switch name {
+	case "wasm_mmio_read":
+		return func(s []uint64) { s[0] = b.Read(cpu, s[0], int(s[1])) }
+	case "wasm_mmio_write":
 		return func(s []uint64) {
-			// What the device did for this CPU ends on it.
-			if b.Notify(cpu, s[0], s[1]) {
+			// What a device did for a notification ends on this CPU.
+			if b.Write(cpu, s[0], int(s[1]), s[2]) {
 				raise()
 			}
 		}
-	case "interrupt":
-		return func(s []uint64) { s[0] = uint64(b.Interrupt(s[0])) }
 	}
 	return nil
 }

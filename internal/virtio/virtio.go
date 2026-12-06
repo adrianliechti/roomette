@@ -1,14 +1,16 @@
-// Package virtio is the host's side of the kernel's virtio transport
-// (kwvirtio.c): the devices that the kernel's stock virtio drivers find, and
-// their queues, which are rings in the guest's memory that the host reads
-// and fills in place.
+// Package virtio is the host's side of the kernel's virtio devices: the
+// virtio-mmio devices (virtio 1.2, 4.2) that the kernel's stock drivers
+// find, and their queues, which are rings in the guest's memory that the
+// host reads and fills in place.
 //
-// The kernel reaches a device through the host's imports, where a machine
-// has registers: its ID and features, its configuration, its status, each
-// queue's size and rings, and the notification that a queue has buffers. A
-// Bus answers those for its devices. A device takes the buffers of a queue
-// (Queue.Pop), reads and writes them, returns them (Queue.Push) and
-// interrupts the driver (Queue.Interrupt).
+// The kernel reaches a device's registers through two of the host's
+// imports, a read and a write at an address from Base on, where each device
+// has Window bytes of them: its ID and features, each queue's size and
+// rings, its status, the notification that a queue has buffers, the
+// interrupt's status and its acknowledgement, and the device's
+// configuration. A Bus answers those for its devices. A device takes the
+// buffers of a queue (Queue.Pop), reads and writes them, returns them
+// (Queue.Push) and interrupts the driver (Queue.Interrupt).
 //
 // A queue belongs to the kernel's CPUs: a device touches it only where one
 // of them called the host, which is where the Bus calls the device (Kick
@@ -17,7 +19,7 @@
 // Start gave the device: a CPU of the guest then calls Serve.
 //
 // The interrupt is the machine's to raise, and on the CPU that the Bus
-// answered: Notify and Poll say whether a device returned buffers during
+// answered: Write and Poll say whether a device returned buffers during
 // the call. What a device did for a CPU's notification so ends on that CPU,
 // which then runs the driver's completion and the task that waits for it.
 package virtio
@@ -44,25 +46,13 @@ const (
 )
 
 // The bits of a device's status that the host looks at.
-const statusDriverOK = 4
-
-// What Interrupt reports, as kwvirtio.c has it: the driver has buffers to
-// take back, and the host did work during the call, which makes the
-// interrupt one that was not spurious even when no buffer came back.
 const (
-	interruptRing = 1 << 0
-	interruptHost = 1 << 2
+	statusDriverOK   = 4
+	statusFeaturesOK = 8
 )
 
-// AnyCPU is what Init adds to a device's ID: every CPU of the kernel may
-// call the host's imports for it, and none of them goes through the first.
-const AnyCPU = 1 << 30
-
-// The kernel's errors that the imports answer with.
-const (
-	errInvalid  = -22
-	errNoDevice = -19
-)
+// The interrupt status: the driver has buffers to take back.
+const interruptRing = 1 << 0
 
 // A Device is a virtio device as the host implements it. The Bus calls it
 // on the CPUs of the guest, and on several of them at once.
@@ -93,8 +83,9 @@ type Device interface {
 type Bus struct {
 	mem   []byte
 	slots []*slot
-	// kick has a CPU of the guest call Poll or Interrupt soon, from any
-	// goroutine: the CPU of that number, if the host can choose.
+	// kick has a CPU of the guest call Poll or read an interrupt status
+	// soon, from any goroutine: the CPU of that number, if the host can
+	// choose.
 	kick func(cpu int)
 	// closing keeps the wakes that are under way apart from Close, after
 	// which nothing of the guest is there to wake: its memory may be gone.
@@ -106,12 +97,13 @@ type slot struct {
 	bus *Bus
 	dev Device
 	// mu keeps the driver's changes of the device (a reset, a queue) apart
-	// from the device's work on it, which several CPUs do at once.
-	mu       sync.RWMutex
-	features uint64
-	live     bool
-	sizes    []uint16
-	queues   []*Queue
+	// from the device's work on it, which several CPUs do at once. It also
+	// keeps the registers below.
+	mu     sync.RWMutex
+	sizes  []uint16
+	queues []*Queue
+	live   bool
+	regs   registers
 	// pending is the interrupt status that the kernel's handler takes;
 	// irq, that no CPU was told of it yet; work, that the device called
 	// wake.
@@ -125,8 +117,8 @@ type slot struct {
 }
 
 // NewBus is the bus of devices for a guest whose memory is mem. kick has a
-// CPU of the guest call Poll or Interrupt soon and is called from any
-// goroutine, with the number of the CPU that it is best to be.
+// CPU of the guest call Poll or read an interrupt status soon and is called
+// from any goroutine, with the number of the CPU that it is best to be.
 func NewBus(mem []byte, devices []Device, kick func(cpu int)) *Bus {
 	b := &Bus{mem: mem, kick: kick}
 	for _, d := range devices {
@@ -135,83 +127,17 @@ func NewBus(mem []byte, devices []Device, kick func(cpu int)) *Bus {
 	return b
 }
 
-func (b *Bus) slot(i uint64) *slot {
-	if i >= uint64(len(b.slots)) {
-		return nil
+// start has the device work: the driver set it up. The caller holds mu.
+func (s *slot) start() {
+	for len(s.queues) < len(s.sizes) {
+		s.queues = append(s.queues, &Queue{slot: s})
 	}
-	return b.slots[i]
+	s.live = true
+	s.dev.Start(s.regs.accepted, s.queues, s.wake)
 }
 
-// Init is wasm_driver_virtio_init: the ID of device i, with AnyCPU, or that
-// there is none.
-func (b *Bus) Init(i uint64) int32 {
-	s := b.slot(i)
-	if s == nil {
-		return errNoDevice
-	}
-	return int32(s.dev.ID() | AnyCPU)
-}
-
-// Features is wasm_driver_virtio_features.
-func (b *Bus) Features(i uint64) uint64 {
-	s := b.slot(i)
-	if s == nil {
-		return 0
-	}
-	return s.dev.Features() | featureVersion1 | featureIndirect
-}
-
-// SetFeatures is wasm_driver_virtio_set_features: what the driver took of
-// the features.
-func (b *Bus) SetFeatures(i, features uint64) int32 {
-	s := b.slot(i)
-	if s == nil || features&^b.Features(i) != 0 || features&featureVersion1 == 0 {
-		return errInvalid
-	}
-	s.mu.Lock()
-	s.features = features
-	s.mu.Unlock()
-	return 0
-}
-
-// Config is wasm_driver_virtio_config: n bytes of the configuration space
-// at offset, copied to the kernel's buffer at p. What lies past the space's
-// end reads as zeros. No device has configuration that the driver writes.
-func (b *Bus) Config(i, offset, p, n, write uint64) {
-	s := b.slot(i)
-	if s == nil || write != 0 || n > uint64(len(b.mem)) || p > uint64(len(b.mem))-n {
-		return
-	}
-	buf := b.mem[p : p+n]
-	clear(buf)
-	if config := s.dev.Config(); offset < uint64(len(config)) {
-		copy(buf, config[offset:])
-	}
-}
-
-// Status is wasm_driver_virtio_status: the driver's status byte, with which
-// it resets the device (0) and says that it is set up (DRIVER_OK).
-func (b *Bus) Status(i, status uint64) {
-	s := b.slot(i)
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if status == 0 {
-		s.reset()
-		return
-	}
-	if status&statusDriverOK != 0 && !s.live {
-		for len(s.queues) < len(s.sizes) {
-			s.queues = append(s.queues, &Queue{slot: s})
-		}
-		s.live = true
-		s.dev.Start(s.features, s.queues, s.wake)
-	}
-}
-
-// reset is the device as it was before the driver found it.
+// reset is the device as it was before the driver found it. The caller
+// holds mu.
 func (s *slot) reset() {
 	if s.live {
 		s.live = false
@@ -220,7 +146,8 @@ func (s *slot) reset() {
 	for _, q := range s.queues {
 		q.set(nil, 0, 0, 0, 0)
 	}
-	s.queues, s.features = nil, 0
+	s.queues = nil
+	s.regs = registers{}
 	s.pending.Store(0)
 	s.irq.Store(false)
 	s.work.Store(false)
@@ -239,54 +166,35 @@ func (s *slot) wake() {
 	b.kick(int(s.last.Load()))
 }
 
-// QueueMax is wasm_driver_virtio_queue_max: the size of queue q, or 0 where
-// the device has no such queue.
-func (b *Bus) QueueMax(i, q uint64) uint32 {
-	s := b.slot(i)
-	if s == nil || q >= uint64(len(s.sizes)) {
-		return 0
+// setQueue has queue q of n entries and its rings at these addresses of
+// the guest's memory, or with n 0 no longer in use, and says whether the
+// driver's values make a queue. The caller holds mu.
+func (s *slot) setQueue(q int, n uint32, desc, avail, used uint64) bool {
+	if q >= len(s.sizes) || s.live && n != 0 {
+		return false
 	}
-	return uint32(s.sizes[q])
-}
-
-// QueueSet is wasm_driver_virtio_queue_set: queue q has n entries and its
-// rings at these addresses of the guest's memory, or with n 0 is no longer
-// in use.
-func (b *Bus) QueueSet(i, q, n, desc, avail, used uint64) int32 {
-	s := b.slot(i)
-	if s == nil || q >= uint64(len(s.sizes)) {
-		return errInvalid
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.live && n != 0 {
-		return errInvalid
-	}
-	for uint64(len(s.queues)) <= q {
+	for len(s.queues) <= q {
 		s.queues = append(s.queues, &Queue{slot: s})
 	}
 	if n == 0 {
 		s.queues[q].set(nil, 0, 0, 0, 0)
-		return 0
+		return true
 	}
-	size := uint64(len(b.mem))
+	mem := s.bus.mem
+	size := uint64(len(mem))
 	in := func(at, length uint64) bool { return length <= size && at <= size-length }
-	if n > uint64(s.sizes[q]) || n&(n-1) != 0 || desc%8 != 0 || avail%4 != 0 || used%4 != 0 ||
-		!in(desc, 16*n) || !in(avail, 6+2*n) || !in(used, 6+8*n) {
-		return errInvalid
-	}
-	s.queues[q].set(b.mem, uint32(n), desc, avail, used)
-	return 0
-}
-
-// Notify is wasm_driver_virtio_notify, on the CPU of that number: the driver
-// added buffers to queue q. It says whether to interrupt the CPU that called
-// it: the device returned buffers.
-func (b *Bus) Notify(cpu int, i, q uint64) bool {
-	s := b.slot(i)
-	if s == nil {
+	if n > uint32(s.sizes[q]) || n&(n-1) != 0 || desc%8 != 0 || avail%4 != 0 || used%4 != 0 ||
+		!in(desc, 16*uint64(n)) || !in(avail, 6+2*uint64(n)) || !in(used, 6+8*uint64(n)) {
 		return false
 	}
+	s.queues[q].set(mem, n, desc, avail, used)
+	return true
+}
+
+// notify is the driver's notification, on the CPU of that number, that it
+// added buffers to queue q. It says whether to interrupt that CPU: the
+// device returned buffers.
+func (s *slot) notify(cpu int, q uint64) bool {
 	if int(s.last.Load()) != cpu {
 		s.last.Store(int32(cpu))
 	}
@@ -296,23 +204,6 @@ func (b *Bus) Notify(cpu int, i, q uint64) bool {
 	}
 	s.mu.RUnlock()
 	return s.irq.Swap(false)
-}
-
-// Interrupt is wasm_driver_virtio_interrupt, which the kernel's handler
-// calls for each device: the device's interrupt status, which the call
-// clears. A device that called wake is served first.
-func (b *Bus) Interrupt(i uint64) uint32 {
-	s := b.slot(i)
-	if s == nil {
-		return 0
-	}
-	var host uint32
-	if s.serve() {
-		host = interruptHost
-	}
-	// The CPU that asks is the one that is told.
-	s.irq.Store(false)
-	return s.pending.Swap(0) | host
 }
 
 // serve has the device do what it called wake for, and says whether it had.

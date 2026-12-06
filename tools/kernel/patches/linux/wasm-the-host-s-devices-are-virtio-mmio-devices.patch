@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sun, 6 Dec 2026 14:00:00 +0000
+Subject: [PATCH] wasm: the host's devices are virtio-mmio devices
+
+The host's devices had a transport of their own, kwvirtio, a driver in
+drivers/virtio whose registers were nine calls of the host. They are
+virtio-mmio devices now, which the stock virtio-mmio driver serves: the
+port makes an access to the registers, at addresses above any guest's
+memory, a call of the host (asm/io.h), and registers a platform device
+for each device that the host has (virtio.c). The device's queues are
+in the guest's memory as before.
+
+A CPU calls the host itself for its accesses, and the host raises the
+devices' shared interrupt on the CPU that it wants, as it did for
+kwvirtio's hosts that answered on every CPU: the interrupt takes the
+edge flow, with which a CPU that finds another one in the handler
+leaves it pending for that one.
+
+diff --git a/arch/wasm/include/asm/io.h b/arch/wasm/include/asm/io.h
+--- a/arch/wasm/include/asm/io.h
++++ b/arch/wasm/include/asm/io.h
+@@ -3,10 +3,61 @@
+ #ifndef _ASM_WASM_IO_H
+ #define _ASM_WASM_IO_H
+ 
++#include <linux/compiler.h>
++#include <linux/types.h>
++
+ /* asm-generic/io.h defines this as NULL which leads to compiler warnings. */
+ #define PCI_IOBASE ((void __iomem *)sizeof(long))
+ 
+-/* No MMIO devices; "I/O memory" is just memory. */
++/*
++ * The host's devices are virtio-mmio devices: their registers are at
++ * addresses from WASM_MMIO_BASE on, above any guest's memory, where an
++ * access is a call of the host (wasm_mmio_read() and wasm_mmio_write(),
++ * with the size of the access in bytes). The rest of "I/O memory" is
++ * memory.
++ */
++#define WASM_MMIO_BASE		(1UL << 40)
++
++u64 wasm_mmio_read(unsigned long addr, u32 size)
++	__attribute__((import_module("roomette"), import_name("wasm_mmio_read")));
++void wasm_mmio_write(unsigned long addr, u32 size, u64 value)
++	__attribute__((import_module("roomette"), import_name("wasm_mmio_write")));
++
++#define wasm_is_mmio(addr) ((unsigned long)(addr) >= WASM_MMIO_BASE)
++
++#define __wasm_raw_read(name, type, size)					\
++static inline type name(const volatile void __iomem *addr)			\
++{										\
++	if (wasm_is_mmio(addr))							\
++		return wasm_mmio_read((unsigned long)addr, size);		\
++	return *(const volatile type __force *)addr;				\
++}
++#define __wasm_raw_write(name, type, size)					\
++static inline void name(type value, volatile void __iomem *addr)		\
++{										\
++	if (wasm_is_mmio(addr))							\
++		wasm_mmio_write((unsigned long)addr, size, value);		\
++	else									\
++		*(volatile type __force *)addr = value;				\
++}
++
++#define __raw_readb __raw_readb
++__wasm_raw_read(__raw_readb, u8, 1)
++#define __raw_readw __raw_readw
++__wasm_raw_read(__raw_readw, u16, 2)
++#define __raw_readl __raw_readl
++__wasm_raw_read(__raw_readl, u32, 4)
++#define __raw_readq __raw_readq
++__wasm_raw_read(__raw_readq, u64, 8)
++#define __raw_writeb __raw_writeb
++__wasm_raw_write(__raw_writeb, u8, 1)
++#define __raw_writew __raw_writew
++__wasm_raw_write(__raw_writew, u16, 2)
++#define __raw_writel __raw_writel
++__wasm_raw_write(__raw_writel, u32, 4)
++#define __raw_writeq __raw_writeq
++__wasm_raw_write(__raw_writeq, u64, 8)
++
+ static inline void __iomem *ioremap(phys_addr_t addr, size_t size)
+ {
+ 	return (void __iomem *)(unsigned long)addr;
+diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
+--- a/arch/wasm/include/asm/irq.h
++++ b/arch/wasm/include/asm/irq.h
+@@ -8,7 +8,7 @@
+ /* The host's interrupts keep the numbers that they had among those of the
+  * drivers and services that are gone. */
+ #define WASM_IRQ_TIMER			0	/* kernel-internal clockevent */
+-#define WASM_IRQ_VIRTIO			10	/* host: kwvirtio used buffers or a config change */
++#define WASM_IRQ_VIRTIO			10	/* host: its virtio-mmio devices (virtio.c) */
+ 
+ /*
+  * SMP: inter-processor interrupts are bits of the target CPU's pending word
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -15,8 +15,9 @@
+  *    The wrappers below are in arch/wasm/kernel/wasi.c.
+  *  - Everything else is imported from module "roomette" (__roomette_import),
+  *    which only the Roomette host provides (run.go and kernel.go):
+- *    task switching, the virtio transport (kwvirtio.c), the guest CPU and a
+- *    host stack trace. The console is a virtio device (virtio-console).
++ *    task switching, the registers of its virtio-mmio devices (asm/io.h,
++ *    virtio.c), the guest CPU and a host stack trace. The console is one of
++ *    those devices (virtio-console).
+  *  - When kwemu is built with its JIT tier (unkernel's default), the kwemu
+  *    library itself also imports kw_host_jit_caps, kw_host_jit_compile and
+  *    kw_host_jit_free from module "roomette" (contract in asm/kw_emu.h).
+diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
+--- a/arch/wasm/kernel/Makefile
++++ b/arch/wasm/kernel/Makefile
+@@ -12,6 +12,7 @@ obj-y += ptrace.o
+ obj-y += random.o
+ obj-y += reboot.o
+ obj-y += setup.o
++obj-$(CONFIG_VIRTIO_MMIO) += virtio.o
+ obj-$(CONFIG_SMP) += smp.o wait.o
+ obj-y += signal.o
+ obj-y += sys.o
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -71,6 +71,7 @@ static void wasm_irq_noop(struct irq_data *data)
+ 
+ static struct irq_chip wasm_irq_chip = {
+ 	.name		= "wasm",
++	.irq_ack	= wasm_irq_noop,	/* handle_edge_irq() calls it */
+ 	.irq_mask	= wasm_irq_noop,
+ 	.irq_unmask	= wasm_irq_noop,
+ 	.flags		= IRQCHIP_SKIP_SET_WAKE,
+@@ -87,6 +88,14 @@ void __init init_IRQ(void)
+ 	irq_set_percpu_devid(WASM_IRQ_TIMER);
+ 	irq_set_chip_and_handler(WASM_IRQ_TIMER, &wasm_irq_chip,
+ 				 handle_percpu_devid_irq);
++	/*
++	 * The host sets the bit of its virtio devices in the word of whichever
++	 * CPU it wants, and in two at a time. A CPU that finds another one in
++	 * the handler leaves the interrupt pending for it, where
++	 * handle_simple_irq() would drop it.
++	 */
++	irq_set_chip_and_handler(WASM_IRQ_VIRTIO, &wasm_irq_chip,
++				 handle_edge_irq);
+ #endif
+ }
+ 
+diff --git a/arch/wasm/kernel/virtio.c b/arch/wasm/kernel/virtio.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/virtio.c
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The host's devices: virtio-mmio devices (virtio 1.2, 4.2), which the
++ * stock virtio-mmio driver serves. The host has them one after the other
++ * from WASM_MMIO_BASE on, each in a window of 512 bytes, for as long as one
++ * answers with virtio-mmio's magic value; their registers are calls of the
++ * host (asm/io.h). They share WASM_IRQ_VIRTIO, which the host raises on the
++ * CPU that it wants to take it: where it answered a notification, so that
++ * a request ends on the CPU that made it.
++ */
++
++#include <linux/dma-mapping.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/ioport.h>
++#include <linux/platform_device.h>
++#include <asm/irq.h>
++
++#define WASM_VIRTIO_MAX		32
++#define WASM_VIRTIO_SIZE	0x200
++#define WASM_VIRTIO_MAGIC	0x74726976	/* "virt" */
++
++static int __init wasm_virtio_devices(void)
++{
++	int i;
++
++	for (i = 0; i < WASM_VIRTIO_MAX; i++) {
++		unsigned long base = WASM_MMIO_BASE + i * WASM_VIRTIO_SIZE;
++		struct resource res[] = {
++			DEFINE_RES_MEM(base, WASM_VIRTIO_SIZE),
++			DEFINE_RES_IRQ(WASM_IRQ_VIRTIO),
++		};
++		/* A guest has up to 128 GiB, which the devices reach. */
++		struct platform_device_info info = {
++			.name		= "virtio-mmio",
++			.id		= i,
++			.res		= res,
++			.num_res	= ARRAY_SIZE(res),
++			.dma_mask	= DMA_BIT_MASK(64),
++		};
++		struct platform_device *pdev;
++
++		if (readl((void __iomem *)base) != WASM_VIRTIO_MAGIC)
++			break;
++		pdev = platform_device_register_full(&info);
++		if (IS_ERR(pdev))
++			pr_warn("virtio-mmio %d: %pe\n", i, pdev);
++	}
++	return 0;
++}
++arch_initcall(wasm_virtio_devices);
