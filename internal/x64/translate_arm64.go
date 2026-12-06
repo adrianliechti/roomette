@@ -99,6 +99,10 @@ type translator struct {
 	stray bool
 	late  []late
 	exits []int
+	// The opmask register that the instruction before wrote and a general
+	// register has (translate_evex_arm64.go), and the one that the
+	// instruction being translated writes so.
+	kIn, kOut kHold
 }
 
 // jumpAbs emits a branch to a host address.
@@ -320,10 +324,17 @@ func (t *translator) lookup(va uint32, size int, write, align bool) {
 	if g := t.grouped; g != noReg {
 		t.grouped = noReg
 		gr := &t.groups[t.in[t.n]]
-		if g == va && !align && (!write || gr.write) && size <= int(t.sizes[t.n]) {
+		if g == va && (!align || alignedMove(&t.ti.inst)) && (!write || gr.write) && size <= int(t.sizes[t.n]) {
 			// The leader has found the page: its host address less the
 			// guest's is in hG or the state, and the guest's address is
-			// the offset to that.
+			// the offset to that. A move that has to be aligned may
+			// fault still, and keeps the flags for that (liveness).
+			if align {
+				t.looked = true
+				t.logic(opANDi, opAND, true, hC, va, uint64(max(size, 16)-1), hB)
+				t.late = append(t.late, late{kind: lateMiss, at: t.cbnz(true, hC), k: t.n, off: t.ti.off, resume: t.resume,
+					va: va, size: uint8(size), write: write, align: align, carry: t.carry})
+			}
 			t.sp = false
 			t.page = hG
 			if gr.slot != 0 {
@@ -2260,8 +2271,15 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 	t.looked, t.again, t.sp, t.locked = false, false, false, false
 	t.need, t.parity = ti.need, ti.need&(fP|fA) != 0
 	t.grouped, t.page = noReg, hB
+	t.kIn, t.kOut = t.kOut, kHold{}
+	if t.kIn.at != t.n {
+		t.kIn = kHold{}
+	}
 	i := &ti.inst
 	next := int64(ti.off + i.Len)
+	if IsEVEX(i) {
+		return t.evex(i), false
+	}
 	if IsVEX(i) || i.Op >= OpANDN {
 		return t.vex(i), false
 	}
@@ -2601,6 +2619,9 @@ func liveness(insts []tinst, safe func(int) bool) {
 // instruction: it is what ends a block before the instruction, and what
 // counts the instructions that the interpreter runs in a row.
 func translatable(i *x.Inst) bool {
+	if IsEVEX(i) {
+		return evexArm64(i)
+	}
 	if IsVEX(i) || i.Op >= OpANDN {
 		return vexArm64(i)
 	}
@@ -2658,18 +2679,22 @@ func groupAccess(i *x.Inst) access {
 func (t *translator) body(insts []tinst, from int, mem []byte, joined bool) (end int, ok bool) {
 	e := t.e
 	t.n = from
+	t.kOut = kHold{}
 	ended := false
 	for i := from; i < len(insts) && !ended; {
 		if t.plain {
 			// A leader's code in the copy is where the path that has
 			// the group's goes on, which may not have the guest's
-			// control of floating point in place.
+			// control of floating point in place, nor an opmask
+			// register in a general register.
 			t.at[i], t.carryAt[i] = t.pos(), t.carry
 			if g := t.in[i]; g >= 0 && t.groups[g].first == i {
 				t.fpOn = false
+				t.kOut = kHold{}
 			}
 		} else if g := t.in[i]; g >= 0 && t.groups[g].first == i {
 			t.lead(&t.groups[g], i)
+			t.kOut = kHold{}
 		}
 		ok, end := t.one(&insts[i])
 		if !ok {
@@ -2749,7 +2774,8 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups bo
 	}
 	liveness(insts, func(i int) bool {
 		g := t.in[i]
-		return g >= 0 && t.groups[g].first != i && insts[i].inst.Op != x.DIV && insts[i].inst.Op != x.IDIV
+		in := &insts[i].inst
+		return g >= 0 && t.groups[g].first != i && in.Op != x.DIV && in.Op != x.IDIV && !alignedMove(in)
 	})
 	mark := e.exits.n
 	links := len(pg.links)

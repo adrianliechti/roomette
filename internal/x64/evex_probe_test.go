@@ -907,6 +907,7 @@ func TestEVEXGolden(t *testing.T) {
 	}
 	withV4(t)
 	cases := evexCases(seed, count)
+	interpreted := make([][]byte, count)
 	for _, native := range []bool{false, true} {
 		c, m, r := newEVEXCPU()
 		who := "interpreter"
@@ -921,9 +922,25 @@ func TestEVEXGolden(t *testing.T) {
 		problems := evexProblems{}
 		for k := range cases {
 			got := evexRun(c, m, r, &cases[k])
-			if fpHash(got) != le.Uint32(hashes[4*k:]) {
-				problems.add(&cases[k], make([]byte, evexResultSize), got, who)
+			if fpHash(got) == le.Uint32(hashes[4*k:]) {
+				if !native {
+					interpreted[k] = got
+				}
+				continue
 			}
+			want := interpreted[k]
+			if native && want != nil && fpFlagsDiffer() {
+				// The same but for the exceptions raised (fpFlagsDiffer).
+				g := append([]byte(nil), got...)
+				le.PutUint32(g[16:], le.Uint32(g[16:])&^0x3f|le.Uint32(want[16:])&0x3f)
+				if bytes.Equal(g, want) {
+					continue
+				}
+			}
+			if want == nil {
+				want = make([]byte, evexResultSize)
+			}
+			problems.add(&cases[k], want, got, who)
 		}
 		problems.report(t)
 		t.Logf("%s: %d cases, %d instructions translated", who, count, c.NativeInstructions)
