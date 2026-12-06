@@ -38,3 +38,17 @@ TEXT ·dotProbe(SB),NOSPLIT,$0-16
 	DPPD	$0x33, X1, X0
 	MOVOU	X0, (AX)
 	RET
+
+// func rcp14Probe(in *[16]uint32, out *[32]uint32)
+//
+// VRCP14PS of in into out[0:16] and VRSQRT14PS of it into out[16:32].
+TEXT ·rcp14Probe(SB),NOSPLIT,$0-16
+	MOVQ	in+0(FP), AX
+	MOVQ	out+8(FP), BX
+	VMOVDQU32	(AX), Z0
+	VRCP14PS	Z0, Z1
+	VRSQRT14PS	Z0, Z2
+	VMOVDQU32	Z1, (BX)
+	VMOVDQU32	Z2, 64(BX)
+	VZEROUPPER
+	RET
