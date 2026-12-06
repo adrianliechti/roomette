@@ -176,6 +176,20 @@ func (e *Engine) syncIn(regs []byte) {
 		e.st.pre[slotMem0-i] = binary.LittleEndian.Uint64(regs[8*int(g):])
 	}
 	e.st.pre[slotTPIDR] = binary.LittleEndian.Uint64(regs[RegTPIDR:])
+	// An access that wraps from the last page to page 0 looks for the tag
+	// of page 0 in the last entry of the table of pages, and finds it in
+	// the zero of an entry that nothing was put in yet: that one is empty
+	// with noPage, as the first is.
+	if t := &e.st.tlb[tlbSize-1]; t.rtag == 0 && t.wtag == 0 {
+		*t = tlbEntry{rtag: noPage, wtag: noPage}
+	}
+	// SVE's predicates and FFR, which follows them, past the part of
+	// struct kw_regs that regs has.
+	regs = regs[:regsFrame]
+	for k := range 4 {
+		e.st.pre[slotPred+k] = binary.LittleEndian.Uint64(regs[RegP+8*k:])
+	}
+	e.st.pre[slotPred+4] = uint64(binary.LittleEndian.Uint16(regs[RegFFR:]))
 }
 
 func (e *Engine) syncOut(regs []byte) {
@@ -183,6 +197,11 @@ func (e *Engine) syncOut(regs []byte) {
 		binary.LittleEndian.PutUint64(regs[8*int(g):], e.st.pre[slotMem0-i])
 	}
 	binary.LittleEndian.PutUint64(regs[RegTPIDR:], e.st.pre[slotTPIDR])
+	regs = regs[:regsFrame]
+	for k := range 4 {
+		binary.LittleEndian.PutUint64(regs[RegP+8*k:], e.st.pre[slotPred+k])
+	}
+	binary.LittleEndian.PutUint16(regs[RegFFR:], uint16(e.st.pre[slotPred+4]))
 }
 
 // patch makes the branch at site go to target.

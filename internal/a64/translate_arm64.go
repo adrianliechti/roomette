@@ -10,13 +10,15 @@ type late struct {
 	k      int    // the block's instructions retired before the stub runs
 	pc     uint64 // lateTaken, lateChain: the target; else the instruction
 	inst   uint32
-	resume int  // lateMiss: where the instruction's code starts
-	after  int  // lateMiss: where it ends, if the access may span two pages
-	linked bool // lateChain: the branch already goes to the target's block
+	resume int    // lateMiss: where the instruction's code starts
+	after  int    // lateMiss: where it ends, if the access may span two pages
+	linked bool   // lateChain: the branch already goes to the target's block
+	code   func() // lateCode: emits the stub
 }
 
 const (
 	lateStep = iota + 100 // the instruction is the reference's after all
+	lateCode              // code of the instruction that it does not need on the way through
 )
 
 const (
@@ -39,11 +41,13 @@ type translator struct {
 	n     int    // instructions translated
 	late  []late
 	exits []int // the block's entries in e.exits
+	sv    sveBlock
 }
 
 // exit emits the way out to the dispatcher through exit d, and returns the
 // exit's number.
 func (t *translator) exit(d exitDesc) int {
+	t.sveRestore()
 	d.pc -= t.start &^ 0xfff
 	id := t.e.exits.add(d)
 	t.exits = append(t.exits, id)
@@ -80,6 +84,7 @@ func (t *translator) arrive() {
 // A set of the cache has two entries, so that two targets which share a set
 // do not replace each other at every turn.
 func (t *translator) probe() {
+	t.sveRestore()
 	t.emit(0x91400000 | tlbSize*32>>12<<10 | rSt<<5 | rT2)     // add x26, x27, #(the size of the table)
 	t.emit(0xd3400000 | 2<<16 | (jcBits+1)<<10 | rT0<<5 | rT1) // ubfx x17, x16, #2, #jcBits: jcIndex
 	t.emit(0x8b001400 | rT1<<16 | rT2<<5 | rT1)                // add x17, x26, x17, lsl #5
@@ -97,6 +102,12 @@ func (t *translator) probe() {
 
 // jump continues at a guest pc that is known now.
 func (t *translator) jump(target uint64) {
+	if target == t.start && t.sv.on && !t.page.loose {
+		// Round again: the scratch registers stay as they are.
+		t.b(t.sv.body)
+		return
+	}
+	t.sveRestore()
 	if target>>12 != t.start>>12 {
 		// Another page may be mapped differently by the time this
 		// runs, so the cache of the current mappings decides.
@@ -337,6 +348,18 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 // one translates the instruction at t.pc. ok is false if it has to run on
 // the reference; end says that the block ends with it.
 func (t *translator) one(inst uint32) (ok, end bool) {
+	if inst>>25&0xf == 2 && t.e.isa&IsaSVE != 0 {
+		return t.sve(inst), false
+	}
+	// What the reference makes of it, or a miss, puts back what the guest
+	// has in SVE's scratch registers.
+	t.drop(32)
+	if t.sv.on {
+		defer func() {
+			between, sets := between(inst)
+			t.flagsAfter(ok && between, sets)
+		}()
+	}
 	if ok, end, done := t.v86(inst); done {
 		return ok, end
 	}
@@ -370,6 +393,12 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 			}
 			if inst>>24 != 0x54 {
 				w = w&^31 | t.getReg(uint8(inst&31), rT0)
+			}
+			if t.sv.on && inst&0x7e000000 == 0x36000000 {
+				// tbz and tbnz the other way, over a branch that
+				// reaches the stub.
+				t.emit(w ^ 1<<24 | 2<<5)
+				w = 0x14000000
 			}
 			t.late = append(t.late, late{kind: lateTaken, branch: t.pos(), k: t.n + 1, pc: target})
 			t.emit(w)
@@ -439,6 +468,58 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 	return true, false
 }
 
+// pass translates the block's instructions from where t is, the first
+// limit of them at most, while its code has fewer than words words if it
+// has SVE. It says whether it stopped at a branch that ends the block, and
+// whether the code was full.
+func (t *translator) pass(code []byte, limit, words int, count bool) (ended, full bool) {
+	for t.n < limit && t.n < maxBlock && t.pc>>12 == t.start>>12 {
+		if t.sv.on && t.pos() > words {
+			return false, true
+		}
+		inst := binary.LittleEndian.Uint32(code[t.pc-t.start:])
+		ok, end := t.one(inst)
+		if !ok {
+			break
+		}
+		if count {
+			t.e.countRegisters(inst)
+		}
+		if end {
+			return true, false
+		}
+		t.n++
+		t.pc += 4
+	}
+	return false, false
+}
+
+// finish ends a pass that did not end with a branch: the next instruction
+// is the reference's, or another block's if the block is full. It returns
+// 1 if it is the reference's.
+func (t *translator) finish(ended, full bool) (ahead int) {
+	switch {
+	case ended:
+		return 0
+	case t.pc>>12 == t.start>>12 && t.n < maxBlock && !full:
+		t.exit(exitDesc{kind: xStep, pc: t.pc, k: t.n})
+		return 1
+	}
+	t.jump(t.pc)
+	return 0
+}
+
+// tbnz63Far is tbnz63 that reaches as far as cbnz, in a block with SVE,
+// whose code with its stubs may be longer than tbnz reaches.
+func (t *translator) tbnz63Far(rt uint32) int {
+	if !t.sv.on {
+		return t.tbnz63(rt)
+	}
+	t.emit(0xb6f80040 | rt) // tbz xt, #63, over the next
+	t.emit(0x14000000)      // b
+	return t.pos() - 1
+}
+
 // translate makes the block that starts at pc, whose code is at phys.
 func (e *Engine) translate(pc uint64, pg *page) *block {
 	ppn := pg.ppn
@@ -452,6 +533,7 @@ func (e *Engine) translate(pc uint64, pg *page) *block {
 	// the block is compared with later, and not from what it has now:
 	// another CPU of the guest may be storing into it.
 	code := pg.was[pc&0xfff:]
+	t.sveScan(code)
 
 	t.loadSlot(rT0, slotIRQ)
 	t.ldrW(rT0, rT0, 0)
@@ -459,40 +541,53 @@ func (e *Engine) translate(pc uint64, pg *page) *block {
 	// The block is charged in full before it runs.
 	charge := t.pos()
 	t.emit(0xd1000000 | rBudget<<5 | rBudget) // sub x29, x29, #n
-	t.late = append(t.late, late{kind: lateBudget, branch: t.tbnz63(rBudget), pc: pc})
+	t.late = append(t.late, late{kind: lateBudget, branch: t.tbnz63Far(rBudget), pc: pc})
 
-	ended := false
-	for t.n < maxBlock && t.pc>>12 == pc>>12 {
-		inst := binary.LittleEndian.Uint32(code[t.pc-pc:])
-		ok, end := t.one(inst)
-		if !ok {
-			break
-		}
-		if e.Stats.StepWords != nil {
-			e.countRegisters(inst)
-		}
-		if end {
-			ended = true
-			break
-		}
-		t.n++
-		t.pc += 4
+	// A block with SVE is made for the predicates that it reads before it
+	// writes them all true, if it reads any, and again for any predicates:
+	// a guard between the two picks one.
+	guard := -1
+	if t.sv.on {
+		guard = t.pos()
+		t.emit(0x14000000) // b to the guard
+		t.sv.spec = true
 	}
+	ended, full := t.pass(code, maxBlock, sveWords, e.Stats.StepWords != nil)
+	t.sv.spec = false
 	if t.n == 0 {
 		e.Stats.Untranslated++
 		e.extent(b, 0, 1)
 		return b
 	}
-	ahead := 0
-	if !ended {
-		if t.pc>>12 == pc>>12 && t.n < maxBlock {
-			// The next instruction is the reference's.
-			t.exit(exitDesc{kind: xStep, pc: t.pc, k: t.n})
-			ahead = 1
-		} else {
-			t.jump(t.pc)
+	n, ahead := t.n, t.finish(ended, full)
+	switch {
+	case guard >= 0 && len(t.sv.assume) == 0:
+		t.w[guard] = 0xd503201f // nop
+	case guard >= 0:
+		t.bind(guard)
+		general := t.sveGuard()
+		t.b(guard + 1)
+		for _, at := range general {
+			t.bind(at)
+		}
+		t.pc, t.n, t.sv.know, t.sv.written = pc, 0, [17]pknow{}, 0
+		t.drop(32)
+		t.sv.flags, t.sv.pst, t.sv.dead = [2]int{}, [17]pstore{}, [2]int{}
+		limit := n
+		if ended {
+			limit++
+		}
+		ended2, full2 := t.pass(code, limit, 3*sveWords, false)
+		if !ended2 && !full2 && t.n == limit {
+			full2 = full
+		}
+		n2 := t.n
+		ahead2 := t.finish(ended2, full2)
+		if n2 > n || n2 == n && ahead2 > ahead {
+			n, ahead = n2, ahead2
 		}
 	}
+	t.n = n
 	e.extent(b, t.n, ahead)
 	t.w[charge] |= uint32(t.n) << 10
 
@@ -521,6 +616,8 @@ func (e *Engine) translate(pc uint64, pg *page) *block {
 			t.exit(d)
 		case lateStep:
 			t.exit(exitDesc{kind: xStep, pc: l.pc, k: l.k})
+		case lateCode:
+			l.code()
 		case lateIRQ:
 			t.exit(exitDesc{kind: xEvent, pc: l.pc, inst: evInterrupt})
 		case lateBudget:
@@ -536,12 +633,14 @@ func (e *Engine) translate(pc uint64, pg *page) *block {
 			t.jump(l.pc)
 		}
 	}
+	t.svePool()
 	for _, id := range t.exits {
 		d := e.exits.at(uint64(id))
 		d.refund = uint64(t.n - d.k)
 	}
 	b.n = t.n
-	b.entry = e.install(t.w)
+	skip := t.svePrologue()
+	b.entry = e.install(t.w) + 4*uintptr(skip)
 	e.words = t.w[:0]
 	e.Stats.Blocks++
 	e.Stats.Insts += uint64(t.n)
