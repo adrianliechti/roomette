@@ -803,18 +803,29 @@ func (s *Interpreter) fixedVector(i uint32, scalar bool, eb, fbits uint32) bool 
 // fcmla is one pair of FCMLA: the addend d0, d1, Vn's pair n0, n1 and Vm's
 // pair m0, m1, rotated by rot times 90 degrees.
 func (e *fpEnv) fcmla(f fpFormat, rot uint32, d0, d1, n0, n1, m0, m1 uint64) (uint64, uint64) {
-	var e1, e2, e3, e4 uint64
-	switch rot {
-	case 0:
-		e1, e2, e3, e4 = m0, n0, m1, n0
-	case 1:
-		e1, e2, e3, e4 = e.neg(f, m1), n1, m0, n1
-	case 2:
-		e1, e2, e3, e4 = e.neg(f, m0), n0, e.neg(f, m1), n0
-	default:
-		e1, e2, e3, e4 = m1, n1, e.neg(f, m0), n1
+	return e.fcmlaPart(f, rot, 0, d0, n0, n1, m0, m1), e.fcmlaPart(f, rot, 1, d1, n0, n1, m0, m1)
+}
+
+// fcmlaPart is the real (k 0) or the imaginary (k 1) part of fcmla, of the
+// addend d: the rotations of 0 and 180 degrees multiply by n0, the others
+// by n1.
+func (e *fpEnv) fcmlaPart(f fpFormat, rot, k uint32, d, n0, n1, m0, m1 uint64) uint64 {
+	n := n0
+	if rot&1 != 0 {
+		n = n1
 	}
-	return e.fma(f, d0, e2, e1), e.fma(f, d1, e4, e3)
+	var m uint64
+	switch rot<<1 | k {
+	case 0, 3:
+		m = m0
+	case 1, 6:
+		m = m1
+	case 2, 5:
+		m = e.neg(f, m1)
+	default:
+		m = e.neg(f, m0)
+	}
+	return e.fma(f, d, n, m)
 }
 
 // byElementFP runs the floating-point instructions of a vector or scalar

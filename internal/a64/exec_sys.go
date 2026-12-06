@@ -194,6 +194,7 @@ var (
 	regMPIDR    = sysreg(3, 0, 0, 0, 5)
 	RegREVIDR   = sysreg(3, 0, 0, 0, 6)
 	regPFR0     = sysreg(3, 0, 0, 4, 0)
+	regZFR0     = sysreg(3, 0, 0, 4, 4)
 	regDFR0     = sysreg(3, 0, 0, 5, 0)
 	regISAR0    = sysreg(3, 0, 0, 6, 0)
 	regISAR1    = sysreg(3, 0, 0, 6, 1)
@@ -250,7 +251,7 @@ func (s *Interpreter) readSysreg(reg uint32) (uint64, bool) {
 		return 6, true
 	case regMMFR0: // 4 KiB and 16 KiB granules, 40-bit physical addresses
 		return 0x111ff000000, true
-	case regPFR0, regISAR0, regISAR1, regMMFR1, regMMFR2:
+	case regPFR0, regZFR0, regISAR0, regISAR1, regMMFR1, regMMFR2:
 		return s.idRegister(reg), true
 	}
 	if reg >= idSpaceLow && reg < idSpaceHigh {
@@ -281,16 +282,20 @@ func (s *Interpreter) writeSysreg(reg uint32, v uint64) bool {
 }
 
 // idRegister is what Linux shows user code of ID_AA64PFR0_EL1,
-// ID_AA64ISAR0_EL1, ID_AA64ISAR1_EL1, ID_AA64MMFR1_EL1 and ID_AA64MMFR2_EL1:
-// the fields of the enabled features. With all of them enabled each is
-// what an Apple M4 shows under Linux, but for the algorithm of pointer
-// authentication, which is IMPLEMENTATION DEFINED here.
+// ID_AA64ZFR0_EL1, ID_AA64ISAR0_EL1, ID_AA64ISAR1_EL1, ID_AA64MMFR1_EL1 and
+// ID_AA64MMFR2_EL1: the fields of the enabled features. With all of them
+// enabled each is what an Apple M4 shows under Linux, but for SVE, which it
+// does not have, and the algorithm of pointer authentication, which is
+// IMPLEMENTATION DEFINED here.
 func (s *Interpreter) idRegister(reg uint32) uint64 {
 	has := func(f uint64) uint64 { return bit(s.has(f)) }
 	field := func(v uint64, at uint) uint64 { return v << at }
 	switch reg {
-	case regPFR0: // EL0 and EL1 in AArch64 alone; FP and AdvSIMD, with half precision; DIT
-		return field(1, 0) | field(1, 4) | field(has(IsaFP16), 16) | field(has(IsaFP16), 20) | field(has(isaDIT), 48)
+	case regPFR0: // EL0 and EL1 in AArch64 alone; FP and AdvSIMD, with half precision; SVE; DIT
+		return field(1, 0) | field(1, 4) | field(has(IsaFP16), 16) | field(has(IsaFP16), 20) | field(has(IsaSVE), 32) |
+			field(has(isaDIT), 48)
+	case regZFR0: // SVE's instructions of BF16
+		return field(has(IsaSVE|IsaBF16), 20)
 	case regISAR0:
 		aes := has(IsaAES) + has(IsaAES|IsaPMULL)
 		sha2 := has(IsaSHA2) + has(IsaSHA2|IsaSHA512)

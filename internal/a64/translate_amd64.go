@@ -1488,7 +1488,8 @@ func (t *translator) run(code []byte) int {
 	pc, mark, lates, flags, checked, n := t.pc, len(t.b), len(t.late), t.flags, t.fpChecked, 0
 	for ; n < 16 && t.pc>>12 == pc>>12; n++ {
 		inst := binary.LittleEndian.Uint32(code[t.pc-t.start:])
-		if group := inst >> 25 & 0xf; group&7 != 5 && group&7 != 7 && group&0xe != 8 {
+		// SVE's data processing is group 2 with bit 31 clear.
+		if group := inst >> 25 & 0xf; group&7 != 5 && group&7 != 7 && group&0xe != 8 && (group != 2 || inst>>31 != 0) {
 			if n == 0 {
 				n = 1
 			}

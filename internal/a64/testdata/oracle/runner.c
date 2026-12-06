@@ -14,15 +14,23 @@
 // back. A word that is not allocated, or that faults, raises its signal
 // before BRK does, and the handler records which.
 //
+// On a processor with SVE the runner asks for vectors of 128 bits, whose Z
+// registers are the V registers, and sets and reports P0 to P15 and FFR
+// through the SVE record of the frame. Without SVE they keep their input.
+//
 // Input on stdin: a header of two u32 (magic, case count), then the cases
 // (struct in_rec). Output on stdout: one struct out_rec per case, each
 // followed by the data window when the case asks for it.
 //
-// Build: aarch64-linux-gnu-gcc -O2 -static -nostdlib -ffreestanding
-//        -fno-stack-protector -mgeneral-regs-only -s -Wl,--build-id=none
-//        -Wl,-z,max-page-size=4096 -o runner runner.c
+// Build: clang --target=aarch64-linux-gnu -fuse-ld=lld -O2 -static
+//        -nostdlib -ffreestanding -fno-stack-protector -mgeneral-regs-only
+//        -s -Wl,--build-id=none -Wl,-z,max-page-size=4096
+//        -Wl,--image-base=0x10000000000 -o runner runner.c
+// The image is far from the addresses that the cases reach, where the
+// interpreter has nothing.
 
 typedef unsigned char u8;
+typedef unsigned short u16;
 typedef unsigned int u32;
 typedef unsigned long u64;
 typedef long i64;
@@ -39,6 +47,7 @@ struct in_rec {
 	u64 sp;
 	u32 nzcv, fpcr, fpsr, pad;
 	u8 v[32][16];
+	u16 p[16], ffr, pad2[7];
 };
 
 struct out_rec {
@@ -49,11 +58,12 @@ struct out_rec {
 	u64 sp;
 	u32 nzcv, fpcr, fpsr, pad;
 	u8 v[32][16];
-	u64 pad2;
+	u16 p[16], ffr, pad2[7];
+	u64 pad3;
 };
 
-_Static_assert(sizeof(struct in_rec) == 800, "in_rec");
-_Static_assert(sizeof(struct out_rec) == 816, "out_rec");
+_Static_assert(sizeof(struct in_rec) == 848, "in_rec");
+_Static_assert(sizeof(struct out_rec) == 864, "out_rec");
 
 #define FLAG_MEMORY 1
 
@@ -75,7 +85,11 @@ static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f)
 #define SYS_exit_group 94
 #define SYS_sigaltstack 132
 #define SYS_rt_sigaction 134
+#define SYS_prctl 167
 #define SYS_mmap 222
+#define SYS_mprotect 226
+
+#define PR_SVE_SET_VL 50
 
 static void die(int code) { sys6(SYS_exit_group, code, 0, 0, 0, 0, 0); for (;;) ; }
 
@@ -139,6 +153,7 @@ static struct in_rec *cases;
 static u8 *out;
 static u64 count, outsize;
 static i64 cur = -1;
+static int sve; // the processor has SVE, with vectors of 128 bits
 
 static u64 out_size(const struct in_rec *c)
 {
@@ -152,6 +167,29 @@ static u64 out_size(const struct in_rec *c)
 #define UC_PSTATE 448
 #define UC_RESERVED 464
 #define FPSIMD_MAGIC 0x46508001u
+#define SVE_MAGIC 0x53564501u
+// In the SVE record of 128-bit vectors: Z0 to Z31, P0 to P15, then FFR.
+#define SVE_Z 16
+#define SVE_P (SVE_Z + 32 * 16)
+#define SVE_FFR (SVE_P + 16 * 2)
+#define SVE_SIZE (SVE_FFR + 2)
+
+// sve_record finds the SVE record with its registers in the records of the
+// frame, or dies.
+static u8 *sve_record(u8 *rec)
+{
+	for (;;) {
+		u32 magic = *(u32 *)rec, size = *(u32 *)(rec + 4);
+		if (magic == 0)
+			die(18);
+		if (magic == SVE_MAGIC) {
+			if (size < SVE_SIZE || *(u16 *)(rec + 8) != 16)
+				die(19);
+			return rec;
+		}
+		rec += size;
+	}
+}
 
 static void handler(int sig, void *info, void *ucv)
 {
@@ -159,6 +197,7 @@ static void handler(int sig, void *info, void *ucv)
 	u8 *fp = uc + UC_RESERVED;
 	if (*(u32 *)fp != FPSIMD_MAGIC)
 		die(13);
+	u8 *z = sve ? sve_record(fp) : 0;
 	if (cur >= 0) {
 		struct out_rec *o = (struct out_rec *)out;
 		u64 pc = *(u64 *)(uc + UC_PC);
@@ -174,6 +213,13 @@ static void handler(int sig, void *info, void *ucv)
 		o->fpsr = *(u32 *)(fp + 8);
 		o->fpcr = *(u32 *)(fp + 12);
 		copy(o->v, fp + 16, 512);
+		if (z) {
+			copy(o->p, z + SVE_P, 32);
+			copy(&o->ffr, z + SVE_FFR, 2);
+		} else {
+			copy(o->p, cases[cur].p, 32);
+			o->ffr = cases[cur].ffr;
+		}
 		u64 n = sizeof(*o);
 		if (cases[cur].flags & FLAG_MEMORY) {
 			copy(out + n, (void *)DATA, DATA_SIZE);
@@ -195,6 +241,11 @@ static void handler(int sig, void *info, void *ucv)
 	*(u32 *)(fp + 8) = c->fpsr;
 	*(u32 *)(fp + 12) = c->fpcr;
 	copy(fp + 16, c->v, 512);
+	if (z) {
+		copy(z + SVE_Z, c->v, 512);
+		copy(z + SVE_P, c->p, 32);
+		copy(z + SVE_FFR, &c->ffr, 2);
+	}
 	*(u64 *)(uc + UC_PC) = CODE + 16 * (u64)cur;
 }
 
@@ -221,6 +272,7 @@ static void sync_code(u64 start, u64 end)
 void _start(void)
 {
 	u32 head[2];
+	sve = sys6(SYS_prctl, PR_SVE_SET_VL, 16, 0, 0, 0, 0) == 16;
 	read_all(head, sizeof(head));
 	if (head[0] != MAGIC)
 		die(14);
@@ -245,6 +297,8 @@ void _start(void)
 		code[4 * i + 3] = 0xd4200020;
 	}
 	sync_code(CODE, CODE + 16 * count);
+	if (sys6(SYS_mprotect, CODE, codesize, 5, 0, 0, 0) != 0) // as the interpreter has it
+		die(20);
 	map(DATA, DATA_SIZE, 3);
 
 	u64 altsize = 1 << 16;

@@ -160,13 +160,14 @@ func TestLSE2Linux(t *testing.T) {
 }
 
 // What MRS of the ID registers gives on an Apple M4 under Linux, but for
-// the algorithm of pointer authentication (API 5 there), with every feature
-// enabled; and with none of the optional ones.
+// the algorithm of pointer authentication (API 5 there) and for SVE, which
+// it does not have, with every feature enabled; and with none of the
+// optional ones.
 func TestIDRegisters(t *testing.T) {
 	m := newMachine(t)
 	m.e.SetPGD(testPGD)
 	ref := NewInterpreter(m.ram, nil)
-	regs := []uint32{0xd5380600, 0xd5380620, 0xd5380640, 0xd5380400, 0xd5380420, 0xd5380700, 0xd5380720, 0xd5380740}
+	regs := []uint32{0xd5380600, 0xd5380620, 0xd5380640, 0xd5380400, 0xd5380420, 0xd5380700, 0xd5380720, 0xd5380740, 0xd5380480}
 	var code []uint32
 	for i, r := range regs {
 		code = append(code, r|uint32(i))
@@ -177,9 +178,9 @@ func TestIDRegisters(t *testing.T) {
 		isa  uint64
 		want []uint64
 	}{
-		{all, []uint64{0x0021100110212120, 0x0000101110211102, 0, 0x0001000000110011, 0, 0x00000111ff000000, 0x0000100000000000, 0x0000000100000000}},
-		{0, []uint64{0, 0, 0, 0x11, 0, 0x00000111ff000000, 0, 0}},
-		{0xff, []uint64{0x0000000100212120, 0, 0, 0x11, 0, 0x00000111ff000000, 0, 0}},
+		{all, []uint64{0x0021100110212120, 0x0000101110211102, 0, 0x0001000100110011, 0, 0x00000111ff000000, 0x0000100000000000, 0x0000000100000000, 0x100000}},
+		{0, []uint64{0, 0, 0, 0x11, 0, 0x00000111ff000000, 0, 0, 0}},
+		{0xff, []uint64{0x0000000100212120, 0, 0, 0x11, 0, 0x00000111ff000000, 0, 0, 0}},
 	} {
 		ref.isa = c.isa
 		le.PutUint64(m.ram[testRegs+RegPC:], codeVA)
