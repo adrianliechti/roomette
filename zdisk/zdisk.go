@@ -9,8 +9,9 @@
 // The compressed form is a Zstandard stream in the seekable format: the
 // image in frames, of 256 KiB unless Compress is told otherwise, each of
 // which decompresses on its own, and after them a table of the frames'
-// sizes in a frame that decompressors skip. Compress writes it, and any zstd decompresses the whole of it
-// (zstd -d). The Zstandard is Roomette's own, a small one.
+// sizes in a frame that decompressors skip. Compress writes it, as may any
+// other writer of the format, and any zstd decompresses the whole of it
+// (zstd -d).
 //
 // https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md
 package zdisk
@@ -208,13 +209,8 @@ func Open(r io.ReaderAt, size int64) (*Image, error) {
 // readAt fills p from r at off. A read that ends where r ends may come with
 // io.EOF, as io.ReaderAt allows, and is a whole read nonetheless.
 func readAt(r io.ReaderAt, p []byte, off int64) error {
-	if n, err := r.ReadAt(p, off); n < len(p) {
-		if err == nil {
-			err = io.ErrUnexpectedEOF
-		}
-		return err
-	}
-	return nil
+	_, err := io.ReadFull(io.NewSectionReader(r, off, int64(len(p))), p)
+	return err
 }
 
 // Size is the image's size in bytes.

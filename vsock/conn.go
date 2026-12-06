@@ -167,10 +167,7 @@ func (c *Conn) fill(in [][]byte, room int) int {
 		c.cond.Broadcast()
 	} else {
 		// The other streams have their turn before the rest goes.
-		c.d.qmu.Lock()
-		c.queued = true
-		c.d.ready = append(c.d.ready, c)
-		c.d.qmu.Unlock()
+		c.d.enqueue(c)
 	}
 	return n
 }
@@ -205,12 +202,7 @@ func (c *Conn) packet(h *header, bufs [][]byte) (gone bool) {
 	c.peerAlloc, c.peerFwd = h.bufAlloc, h.fwdCnt
 	if c.wbuf != nil {
 		// A writer that waited for room has its turn again.
-		c.d.qmu.Lock()
-		if !c.queued {
-			c.queued = true
-			c.d.ready = append(c.d.ready, c)
-		}
-		c.d.qmu.Unlock()
+		c.d.enqueue(c)
 	}
 	reset := func() bool {
 		c.d.queue(control{h: header{op: opReset}, c: c})

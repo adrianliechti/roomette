@@ -109,7 +109,6 @@ type device struct {
 	listeners map[uint32]*Listener
 	next      uint32        // the port that the host takes next
 	up        chan struct{} // closed while the guest's driver has the device
-	live      bool
 	closed    bool
 	// wake has a CPU of the guest call Serve, while the driver has the
 	// device.
@@ -140,13 +139,7 @@ func (d *device) ID() uint32       { return virtio.IDSocket }
 func (d *device) Features() uint64 { return 0 }
 
 // Config is the guest's context ID, 64 bits wide.
-func (d *device) Config(offset uint32, p []byte) {
-	var config [8]byte
-	binary.LittleEndian.PutUint64(config[:], Guest)
-	if offset < uint32(len(config)) {
-		copy(p, config[offset:])
-	}
-}
+func (d *device) Config() []byte { return binary.LittleEndian.AppendUint64(nil, Guest) }
 
 // Queues: the guest's driver keeps a buffer of 4 KiB in each entry of the
 // first, and sends packets of up to 64 KiB through the second.
@@ -160,7 +153,6 @@ func (d *device) Start(_ uint64, queues []*virtio.Queue, wake func()) {
 	d.tx = queues[queueTx]
 	d.txmu.Unlock()
 	d.mu.Lock()
-	d.live = true
 	d.wake.Store(&wake)
 	close(d.up)
 	d.mu.Unlock()
@@ -178,9 +170,7 @@ func (d *device) Stop() {
 	d.mu.Lock()
 	conns := d.conns
 	d.conns = map[key]*Conn{}
-	if d.live {
-		d.live = false
-		d.wake.Store(nil)
+	if d.wake.Swap(nil) != nil {
 		d.up = make(chan struct{})
 	}
 	// The streams that no Accept has returned yet stay with their
@@ -285,7 +275,7 @@ func (d *device) dial(ctx context.Context, port uint32) (*Conn, error) {
 			d.mu.Unlock()
 			return fail(ErrDeviceClosed)
 		}
-		if !d.live {
+		if d.wake.Load() == nil {
 			up := d.up
 			d.mu.Unlock()
 			select {
@@ -343,15 +333,21 @@ func (d *device) send(p control) {
 	d.kick()
 }
 
-// write queues a stream whose writer waits. The caller holds the stream's
-// lock.
-func (d *device) write(c *Conn) {
+// enqueue has a stream with data for the guest wait for its turn, once.
+// The caller holds the stream's lock.
+func (d *device) enqueue(c *Conn) {
 	d.qmu.Lock()
 	if !c.queued {
 		c.queued = true
 		d.ready = append(d.ready, c)
 	}
 	d.qmu.Unlock()
+}
+
+// write queues a stream whose writer waits. The caller holds the stream's
+// lock.
+func (d *device) write(c *Conn) {
+	d.enqueue(c)
 	d.kick()
 }
 
@@ -414,7 +410,8 @@ func (d *device) packet(bufs [][]byte) {
 	if virtio.Size(bufs) < headerSize {
 		return
 	}
-	bufs = take(raw[:], bufs)
+	virtio.Read(raw[:], bufs)
+	bufs = virtio.Skip(bufs, len(raw))
 	var h header
 	h.decode(raw[:])
 	if uint64(h.length) > uint64(virtio.Size(bufs)) {
@@ -516,29 +513,8 @@ func (d *device) pump() {
 	}
 }
 
-// take copies the first len(p) bytes of bufs, which have as many, to p and
-// returns the rest, in the same slices.
-func take(p []byte, bufs [][]byte) [][]byte {
-	for len(p) > 0 {
-		n := copy(p, bufs[0])
-		p = p[n:]
-		if bufs[0] = bufs[0][n:]; len(bufs[0]) == 0 {
-			bufs = bufs[1:]
-		}
-	}
-	return bufs
-}
-
 // put writes a header and data to the buffers of a chain, which have room
 // for both.
 func put(bufs [][]byte, head, data []byte) {
-	for _, src := range [2][]byte{head, data} {
-		for len(src) > 0 {
-			n := copy(bufs[0], src)
-			src = src[n:]
-			if bufs[0] = bufs[0][n:]; len(bufs[0]) == 0 {
-				bufs = bufs[1:]
-			}
-		}
-	}
+	virtio.Write(virtio.Skip(bufs, virtio.Write(bufs, head)), data)
 }

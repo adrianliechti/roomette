@@ -614,7 +614,7 @@ func Run(parent context.Context, c Config) error {
 			if !knownDevice(name) {
 				return nil
 			}
-			if m.vio != nil && strings.HasPrefix(name, "wasm_driver_virtio_") {
+			if strings.HasPrefix(name, "wasm_driver_virtio_") {
 				// A CPU after the first has its instance, and with it
 				// its word of interrupts, only once it runs.
 				var word uint64
@@ -709,16 +709,19 @@ func Run(parent context.Context, c Config) error {
 
 	// The virtio devices are there before the kernel's imports resolve.
 	// What wakes the first CPU for them needs its instance, which follows.
-	var first0 *kernel.Instance
-	m.startVirtio(devices, cpus > 1, func(cpu int) {
-		// The CPU that the device last heard from, or the first.
-		word := irqWords[cpu].Load()
-		if word == 0 {
-			word = m.irq
+	var interrupt func(cpu int)
+	if cpus > 1 {
+		interrupt = func(cpu int) {
+			// The CPU that the device last heard from, or the first.
+			word := irqWords[cpu].Load()
+			if word == 0 {
+				word = m.irq
+			}
+			m.raiseAt(word, irqVirtio)
+			first.inst.Notify(word, ^uint32(0))
 		}
-		m.raiseAt(word, irqVirtio)
-		first0.Notify(word, ^uint32(0))
-	})
+	}
+	m.startVirtio(devices, interrupt)
 
 	// The kernel computes CRC32C a byte at a time; the host's processor
 	// has instructions for it (crc.go). A kernel whose crc32c is not the
@@ -747,7 +750,7 @@ func Run(parent context.Context, c Config) error {
 		return fmt.Errorf("compile guest kernel: %w", err)
 	}
 	defer inst.Close()
-	first.inst, first0 = inst, inst
+	first.inst = inst
 	start, ok1 := inst.Func("_start")
 	fork, ok2 := inst.Func("ret_from_fork")
 	irq, ok3 := inst.Global("wasm_host_irqs")

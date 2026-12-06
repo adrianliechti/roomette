@@ -99,13 +99,6 @@ func (r ram) records(offset, count, stride uint64) ([]byte, bool) {
 	return r.Read(offset, count*stride)
 }
 
-func (r ram) ReadUint32Le(offset uint64) (uint32, bool) {
-	if !r.in(offset, 4) {
-		return 0, false
-	}
-	return binary.LittleEndian.Uint32(r[offset:]), true
-}
-
 func (r ram) Write(offset uint64, v []byte) bool {
 	if !r.in(offset, uint64(len(v))) {
 		return false
@@ -179,10 +172,6 @@ func (m *machine) device(name string, s []uint64) {
 		m.mem.WriteUint8(s[0], 0)
 	case "wasm_driver_console_size":
 		s[0] = 80 | 24<<16
-	case "wasm_driver_virtio_init":
-		// A machine without virtio devices: the kernel makes no other
-		// call for them.
-		s[0] = ^uint64(18) // -ENODEV
 	default:
 		// Remaining imports query inactive devices.
 		if len(s) > 0 {

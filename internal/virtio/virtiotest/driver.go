@@ -40,15 +40,9 @@ type Request struct {
 	In   [][]byte
 }
 
-// Used is a chain that the device returned, and how much it wrote.
-type Used struct {
-	Head uint16
-	Len  uint32
-}
-
 // New sets dev up with a memory of size bytes and the features that it
-// offers, less those of without.
-func New(t testing.TB, dev virtio.Device, size int, without uint64) *Driver {
+// offers.
+func New(t testing.TB, dev virtio.Device, size int) *Driver {
 	t.Helper()
 	d := &Driver{Mem: make([]byte, size), Woken: make(chan struct{}, 1), t: t, next: 4096}
 	d.bus = virtio.NewBus(d.Mem, []virtio.Device{dev}, func(int) {
@@ -61,7 +55,7 @@ func New(t testing.TB, dev virtio.Device, size int, without uint64) *Driver {
 	if id := d.bus.Init(0); id < 0 || uint32(id)&^virtio.AnyCPU != dev.ID() {
 		t.Fatalf("the bus has device %d", id)
 	}
-	d.Features = d.bus.Features(0) &^ without
+	d.Features = d.bus.Features(0)
 	if e := d.bus.SetFeatures(0, d.Features); e != 0 {
 		t.Fatalf("the device refused its own features: %d", e)
 	}
@@ -163,12 +157,12 @@ func (d *Driver) Poll() bool { return d.bus.Poll() }
 
 // Used is the chains that the device returned on queue q since the last
 // call, whose descriptors are free again.
-func (d *Driver) Used(q int) []Used {
+func (d *Driver) Used(q int) []virtio.Used {
 	vq := d.queues[q]
-	var used []Used
+	var used []virtio.Used
 	for idx := binary.LittleEndian.Uint16(d.Mem[vq.used+2:]); vq.seen != idx; vq.seen++ {
 		at := vq.used + 4 + 8*uint64(vq.seen%vq.n)
-		u := Used{Head: uint16(binary.LittleEndian.Uint32(d.Mem[at:])), Len: binary.LittleEndian.Uint32(d.Mem[at+4:])}
+		u := virtio.Used{Head: uint16(binary.LittleEndian.Uint32(d.Mem[at:])), Len: binary.LittleEndian.Uint32(d.Mem[at+4:])}
 		used = append(used, u)
 		for i := u.Head; ; {
 			vq.free = append(vq.free, i)

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/adrianliechti/roomette/internal/virtio"
 	"github.com/adrianliechti/roomette/internal/virtio/virtiotest"
 )
 
@@ -31,7 +32,7 @@ func newBlkTest(t *testing.T, d Disk) *blkTest {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &blkTest{t: t, disk: disks[0], Driver: virtiotest.New(t, disks[0], 1<<20, 0)}
+	return &blkTest{t: t, disk: disks[0], Driver: virtiotest.New(t, disks[0], 1<<20)}
 }
 
 // send makes a request of the disk: its header, what it writes, and room
@@ -379,7 +380,7 @@ func TestWASIConsoleWrites(t *testing.T) {
 }
 
 func TestPollClockAtAddressZero(t *testing.T) {
-	m := machine{mem: make(ram, 136)}
+	m := machine{mem: make(ram, 136), vio: virtio.NewBus(nil, nil, nil)}
 	m.mem.WriteUint64Le(0, 1234)
 	m.mem.WriteUint64Le(24, math.MaxUint64)
 	m.mem.WriteUint64Le(48, 5678)

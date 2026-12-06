@@ -70,9 +70,8 @@ type Device interface {
 	ID() uint32
 	// Features is what the device offers of its own feature bits.
 	Features() uint64
-	// Config copies the configuration space from offset on into p. What
-	// lies past its end stays zero.
-	Config(offset uint32, p []byte)
+	// Config is the device's configuration space, which the driver reads.
+	Config() []byte
 	// Queues is the size of each of the device's queues.
 	Queues() []uint16
 	// Start has the device work: the driver set it up, with the features
@@ -96,8 +95,6 @@ type Bus struct {
 	// kick has a CPU of the guest call Poll or Interrupt soon, from any
 	// goroutine: the CPU of that number, if the host can choose.
 	kick func(cpu int)
-	// work says that a device called wake and was not served since.
-	work atomic.Bool
 	// closing keeps the wakes that are under way apart from Close, after
 	// which nothing of the guest is there to wake: its memory may be gone.
 	closing sync.RWMutex
@@ -111,7 +108,6 @@ type slot struct {
 	// from the device's work on it, which several CPUs do at once.
 	mu       sync.RWMutex
 	features uint64
-	status   uint8
 	live     bool
 	sizes    []uint16
 	queues   []*Queue
@@ -139,7 +135,7 @@ func NewBus(mem []byte, devices []Device, kick func(cpu int)) *Bus {
 }
 
 func (b *Bus) slot(i uint64) *slot {
-	if b == nil || i >= uint64(len(b.slots)) {
+	if i >= uint64(len(b.slots)) {
 		return nil
 	}
 	return b.slots[i]
@@ -178,16 +174,18 @@ func (b *Bus) SetFeatures(i, features uint64) int32 {
 }
 
 // Config is wasm_driver_virtio_config: n bytes of the configuration space
-// at offset, copied to the kernel's buffer at p. Neither device has
-// configuration that the driver writes.
+// at offset, copied to the kernel's buffer at p. What lies past the space's
+// end reads as zeros. No device has configuration that the driver writes.
 func (b *Bus) Config(i, offset, p, n, write uint64) {
 	s := b.slot(i)
-	if s == nil || write != 0 || n > uint64(len(b.mem)) || p > uint64(len(b.mem))-n || offset > 1<<16 {
+	if s == nil || write != 0 || n > uint64(len(b.mem)) || p > uint64(len(b.mem))-n {
 		return
 	}
 	buf := b.mem[p : p+n]
 	clear(buf)
-	s.dev.Config(uint32(offset), buf)
+	if config := s.dev.Config(); offset < uint64(len(config)) {
+		copy(buf, config[offset:])
+	}
 }
 
 // Status is wasm_driver_virtio_status: the driver's status byte, with which
@@ -203,7 +201,6 @@ func (b *Bus) Status(i, status uint64) {
 		s.reset()
 		return
 	}
-	s.status = uint8(status)
 	if status&statusDriverOK != 0 && !s.live {
 		for len(s.queues) < len(s.sizes) {
 			s.queues = append(s.queues, &Queue{slot: s})
@@ -222,7 +219,7 @@ func (s *slot) reset() {
 	for _, q := range s.queues {
 		q.set(nil, 0, 0, 0, 0)
 	}
-	s.queues, s.features, s.status = nil, 0, 0
+	s.queues, s.features = nil, 0
 	s.pending.Store(0)
 	s.irq.Store(false)
 	s.work.Store(false)
@@ -238,7 +235,6 @@ func (s *slot) wake() {
 		return
 	}
 	s.work.Store(true)
-	b.work.Store(true)
 	b.kick(int(s.last.Load()))
 }
 
@@ -332,15 +328,19 @@ func (s *slot) serve() bool {
 }
 
 // Waiting says whether a device called wake and was not served since.
-func (b *Bus) Waiting() bool { return b != nil && b.work.Load() }
+func (b *Bus) Waiting() bool {
+	for _, s := range b.slots {
+		if s.work.Load() {
+			return true
+		}
+	}
+	return false
+}
 
 // Poll serves the devices that called wake, and says whether to interrupt
 // the CPU that called it: a device returned buffers. It is for a CPU of the
 // guest where it calls the host anyway, such as where it idles.
 func (b *Bus) Poll() bool {
-	if b == nil || !b.work.Swap(false) {
-		return false
-	}
 	irq := false
 	for _, s := range b.slots {
 		if s.serve() && s.irq.Swap(false) {
@@ -353,9 +353,6 @@ func (b *Bus) Poll() bool {
 // Close stops the devices: the guest ended. No wake is under way when it
 // returns, and none comes after.
 func (b *Bus) Close() {
-	if b == nil {
-		return
-	}
 	b.closing.Lock()
 	b.closed = true
 	b.closing.Unlock()

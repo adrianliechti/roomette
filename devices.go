@@ -51,27 +51,23 @@ func virtioDevices(c Config, disks []*disk) ([]virtio.Device, error) {
 	return devices, nil
 }
 
-// startVirtio gives the machine its virtio devices. With direct, a
-// goroutine that is none of the kernel's may interrupt a CPU, which wake
-// does for the CPU of a number; otherwise the first CPU finds out where it
-// calls the host.
-func (m *machine) startVirtio(devices []virtio.Device, direct bool, wake func(cpu int)) {
-	if len(devices) == 0 {
-		return
-	}
+// startVirtio gives the machine its virtio devices, of which it always has
+// the balloon. interrupt is how a goroutine that is none of the kernel's
+// interrupts the CPU of a number for them; without it the first CPU finds
+// out where it calls the host.
+func (m *machine) startVirtio(devices []virtio.Device, interrupt func(cpu int)) {
 	m.vioWake = make(chan struct{}, 1)
-	m.vio = virtio.NewBus(m.mem, devices, func(cpu int) {
-		if direct {
-			// The kernel's handler asks each device for its interrupt
-			// status, which is where a device does what it woke a CPU for.
-			wake(cpu)
-			return
+	if interrupt == nil {
+		interrupt = func(int) {
+			select {
+			case m.vioWake <- struct{}{}:
+			default:
+			}
 		}
-		select {
-		case m.vioWake <- struct{}{}:
-		default:
-		}
-	})
+	}
+	// The kernel's handler asks each device for its interrupt status,
+	// which is where a device does what it woke a CPU for.
+	m.vio = virtio.NewBus(m.mem, devices, interrupt)
 }
 
 // pollVirtio is for the first CPU where it calls the host: the devices that

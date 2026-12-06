@@ -7,7 +7,7 @@ type idle struct{ wake func() }
 
 func (d *idle) ID() uint32                           { return IDBalloon }
 func (d *idle) Features() uint64                     { return 0 }
-func (d *idle) Config(uint32, []byte)                {}
+func (d *idle) Config() []byte                       { return nil }
 func (d *idle) Queues() []uint16                     { return nil }
 func (d *idle) Start(_ uint64, _ []*Queue, w func()) { d.wake = w }
 func (d *idle) Kick(int)                             {}

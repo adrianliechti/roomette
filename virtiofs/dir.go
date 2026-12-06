@@ -178,15 +178,12 @@ func (d *Dir) SetOwner(name string, owner Owner) {
 	d.setMark(name, func(m *mark) { m.owned, m.owner = true, owner })
 }
 
-// made is for a file that a program of the guest made: it is that user's,
-// and has the mode that the guest gave it, which its kernel has masked
-// already: the host made the file with less, by this process's own mask and
-// without the bits above the permissions. typ and rdev are those of a FIFO,
-// socket or device. A symbolic link has no mode.
-func (d *Dir) made(name string, mode uint32, as Owner, typ, rdev uint32) {
-	if mode&0o7777 != 0 {
-		d.root.Chmod(name, fileMode(mode))
-	}
+// made is for a file that a program of the guest made: it is that user's.
+// typ and rdev are those of a FIFO, socket or device. The file's mode is
+// the guest's, which its kernel has masked already: whoever makes the file
+// sets it once more, because the host made the file with less, by this
+// process's own mask and without the bits above the permissions.
+func (d *Dir) made(name string, as Owner, typ, rdev uint32) {
 	d.setMark(name, func(m *mark) { *m = mark{owned: true, owner: as, typ: typ, rdev: rdev} })
 }
 
@@ -330,8 +327,8 @@ func (d *Dir) opened(name string, f *os.File, flags OpenFlags) *dirFile {
 	return file
 }
 
-// change says whether the guest may make or change the file of a name.
-func (d *Dir) change(names ...string) error {
+// goodNames refuses a name that no file of the host can have.
+func goodNames(names ...string) error {
 	for _, name := range names {
 		if badName(name) {
 			return EINVAL
@@ -341,58 +338,61 @@ func (d *Dir) change(names ...string) error {
 }
 
 func (d *Dir) Create(name string, flags OpenFlags, mode uint32, as Owner) (File, error) {
-	if err := d.change(name); err != nil {
+	if err := goodNames(name); err != nil {
 		return nil, err
 	}
 	f, err := d.root.OpenFile(name, hostFlags(flags)|os.O_CREATE|os.O_EXCL, fileMode(mode).Perm())
 	if err != nil {
 		return nil, err
 	}
-	d.made(name, mode, as, 0, 0)
+	f.Chmod(fileMode(mode))
+	d.made(name, as, 0, 0)
 	return d.opened(name, f, flags), nil
 }
 
 func (d *Dir) Mkdir(name string, mode uint32, as Owner) error {
-	if err := d.change(name); err != nil {
+	if err := goodNames(name); err != nil {
 		return err
 	}
 	if err := d.root.Mkdir(name, fileMode(mode).Perm()); err != nil {
 		return err
 	}
-	d.made(name, mode, as, 0, 0)
+	d.root.Chmod(name, fileMode(mode))
+	d.made(name, as, 0, 0)
 	return nil
 }
 
 func (d *Dir) Mknod(name string, mode, rdev uint32, as Owner) error {
-	if err := d.change(name); err != nil {
+	if err := goodNames(name); err != nil {
 		return err
 	}
 	f, err := d.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode(mode).Perm())
 	if err != nil {
 		return err
 	}
+	f.Chmod(fileMode(mode))
 	f.Close()
 	typ := mode & ModeType
 	if typ == ModeRegular {
 		typ, rdev = 0, 0
 	}
-	d.made(name, mode, as, typ, rdev)
+	d.made(name, as, typ, rdev)
 	return nil
 }
 
 func (d *Dir) Symlink(target, name string, as Owner) error {
-	if err := d.change(name); err != nil {
+	if err := goodNames(name); err != nil {
 		return err
 	}
 	if err := d.root.Symlink(filepath.FromSlash(target), name); err != nil {
 		return err
 	}
-	d.made(name, 0, as, 0, 0)
+	d.made(name, as, 0, 0)
 	return nil
 }
 
 func (d *Dir) Link(name, to string) error {
-	if err := d.change(name, to); err != nil {
+	if err := goodNames(name, to); err != nil {
 		return err
 	}
 	if err := d.root.Link(name, to); err != nil {
@@ -404,7 +404,7 @@ func (d *Dir) Link(name, to string) error {
 }
 
 func (d *Dir) Unlink(name string) error {
-	if err := d.change(name); err != nil {
+	if err := goodNames(name); err != nil {
 		return err
 	}
 	if err := d.root.Remove(name); err != nil {
@@ -417,7 +417,7 @@ func (d *Dir) Unlink(name string) error {
 func (d *Dir) Rmdir(name string) error { return d.Unlink(name) }
 
 func (d *Dir) Rename(name, to string, flags uint32) error {
-	if err := d.change(name, to); err != nil {
+	if err := goodNames(name, to); err != nil {
 		return err
 	}
 	if flags&^RenameNoReplace != 0 {
@@ -441,13 +441,11 @@ func (d *Dir) Rename(name, to string, flags uint32) error {
 }
 
 func (d *Dir) SetAttr(name string, file File, set SetAttr) error {
-	f, _ := file.(*dirFile)
 	if set.Size != nil {
 		var err error
-		switch {
-		case f != nil:
+		if f, ok := file.(interface{ Truncate(int64) error }); ok {
 			err = f.Truncate(int64(*set.Size))
-		case name != "":
+		} else if name != "" {
 			err = d.truncate(name, int64(*set.Size))
 		}
 		if err != nil {
@@ -456,8 +454,8 @@ func (d *Dir) SetAttr(name string, file File, set SetAttr) error {
 	}
 	if name == "" {
 		// A file without a name has what its open file has.
-		if set.Mode != nil && f != nil {
-			return f.f.Chmod(fileMode(*set.Mode))
+		if f, ok := file.(interface{ Chmod(fs.FileMode) error }); ok && set.Mode != nil {
+			return f.Chmod(fileMode(*set.Mode))
 		}
 		return nil
 	}
@@ -571,3 +569,5 @@ func (f *dirFile) Stat() (Attr, error) {
 }
 
 func (f *dirFile) Truncate(size int64) error { return f.f.Truncate(size) }
+
+func (f *dirFile) Chmod(mode fs.FileMode) error { return f.f.Chmod(mode) }

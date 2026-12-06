@@ -19,11 +19,12 @@ import (
 // is read as asked. Any other, as a compressed file of an archive, is read
 // whole into memory when the guest first reads it, until the guest closes
 // it.
-func FromFS(fsys fs.FS) FS { return readOnly{fsys} }
+func FromFS(fsys fs.FS) FS { return readOnlyFS{fromFS{fsys}} }
 
-type readOnly struct{ fsys fs.FS }
+// fromFS is the reading half of an FS, of an fs.FS.
+type fromFS struct{ fsys fs.FS }
 
-func (readOnly) attr(fi fs.FileInfo) Attr {
+func (fromFS) attr(fi fs.FileInfo) Attr {
 	a := Attr{Mode: Mode(fi.Mode()), Mtime: fi.ModTime(), Atime: fi.ModTime(), Ctime: fi.ModTime()}
 	switch a.Mode & ModeType {
 	case ModeDir:
@@ -42,7 +43,7 @@ func (readOnly) attr(fi fs.FileInfo) Attr {
 	return a
 }
 
-func (r readOnly) Stat(name string) (Attr, error) {
+func (r fromFS) Stat(name string) (Attr, error) {
 	fi, err := fs.Lstat(r.fsys, name)
 	if err != nil {
 		return Attr{}, err
@@ -50,7 +51,7 @@ func (r readOnly) Stat(name string) (Attr, error) {
 	return r.attr(fi), nil
 }
 
-func (r readOnly) ReadDir(name string) ([]Entry, error) {
+func (r fromFS) ReadDir(name string) ([]Entry, error) {
 	list, err := fs.ReadDir(r.fsys, name)
 	if err != nil && len(list) == 0 {
 		return nil, err
@@ -62,12 +63,9 @@ func (r readOnly) ReadDir(name string) ([]Entry, error) {
 	return entries, nil
 }
 
-func (r readOnly) Readlink(name string) (string, error) { return fs.ReadLink(r.fsys, name) }
+func (r fromFS) Readlink(name string) (string, error) { return fs.ReadLink(r.fsys, name) }
 
-func (r readOnly) Open(name string, flags OpenFlags) (File, error) {
-	if flags.Access() != ReadOnly || flags&Truncate != 0 {
-		return nil, EROFS
-	}
+func (r fromFS) Open(name string, _ OpenFlags) (File, error) {
 	f, err := r.fsys.Open(name)
 	if err != nil {
 		return nil, err
@@ -77,22 +75,12 @@ func (r readOnly) Open(name string, flags OpenFlags) (File, error) {
 	return file, nil
 }
 
-func (readOnly) Create(string, OpenFlags, uint32, Owner) (File, error) { return nil, EROFS }
-func (readOnly) Mkdir(string, uint32, Owner) error                     { return EROFS }
-func (readOnly) Mknod(string, uint32, uint32, Owner) error             { return EROFS }
-func (readOnly) Symlink(string, string, Owner) error                   { return EROFS }
-func (readOnly) Link(string, string) error                             { return EROFS }
-func (readOnly) Unlink(string) error                                   { return EROFS }
-func (readOnly) Rmdir(string) error                                    { return EROFS }
-func (readOnly) Rename(string, string, uint32) error                   { return EROFS }
-func (readOnly) SetAttr(string, File, SetAttr) error                   { return EROFS }
-
-func (readOnly) StatFS() (StatFS, error) { return StatFS{BlockSize: 4096, NameLength: 255}, nil }
+func (fromFS) StatFS() (StatFS, error) { return StatFS{BlockSize: 4096, NameLength: 255}, nil }
 
 // An fsFile is an open file of an fs.FS.
 type fsFile struct {
 	f  fs.File
-	fs readOnly
+	fs fromFS
 	// at is the file itself if it reads at any offset.
 	at io.ReaderAt
 	// For a file that does not: one read at a time, and the file's data
@@ -152,13 +140,23 @@ func (f *fsFile) Stat() (Attr, error) {
 // or another guest whose share is the FS itself.
 func ReadOnlyFS(files FS) FS { return readOnlyFS{files} }
 
-type readOnlyFS struct{ FS }
+// reads is the half of an FS that changes nothing.
+type reads interface {
+	Stat(name string) (Attr, error)
+	ReadDir(name string) ([]Entry, error)
+	Readlink(name string) (string, error)
+	Open(name string, flags OpenFlags) (File, error)
+	StatFS() (StatFS, error)
+}
+
+// readOnlyFS has the reading half of an FS and refuses the rest.
+type readOnlyFS struct{ reads }
 
 func (r readOnlyFS) Open(name string, flags OpenFlags) (File, error) {
 	if flags.Access() != ReadOnly || flags&Truncate != 0 {
 		return nil, EROFS
 	}
-	return r.FS.Open(name, flags)
+	return r.reads.Open(name, flags)
 }
 
 func (readOnlyFS) Create(string, OpenFlags, uint32, Owner) (File, error) { return nil, EROFS }

@@ -37,6 +37,7 @@ import (
 	"io"
 	"io/fs"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/adrianliechti/roomette/internal/virtio"
@@ -339,10 +340,8 @@ func New(tag string, fs FS, o Options) (*Device, error) {
 	if tag == "" || len(tag) > 36 {
 		return nil, fmt.Errorf("virtiofs: the tag %q: it has 1 to 36 bytes", tag)
 	}
-	for i := 0; i < len(tag); i++ {
-		if tag[i] == 0 {
-			return nil, fmt.Errorf("virtiofs: the tag %q has a zero byte", tag)
-		}
+	if strings.IndexByte(tag, 0) >= 0 {
+		return nil, fmt.Errorf("virtiofs: the tag %q has a zero byte", tag)
 	}
 	if fs == nil {
 		return nil, fmt.Errorf("virtiofs: the share %q has no file system", tag)

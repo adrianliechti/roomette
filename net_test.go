@@ -34,7 +34,7 @@ func TestNetworkLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer n.Close()
-	d := virtiotest.New(t, n.link, 1<<20, 0)
+	d := virtiotest.New(t, n.link, 1<<20)
 	for _, feature := range []uint64{netCsum, netGuestCsum, netGuestTSO4, netHostTSO4, netMergeRx} {
 		if d.Features&feature == 0 {
 			t.Fatalf("the device does not offer feature %#x", feature)

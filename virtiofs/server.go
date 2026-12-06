@@ -9,13 +9,6 @@ import (
 	"github.com/adrianliechti/roomette/internal/virtio"
 )
 
-// The device's queues: one that the kernel's driver sends through what must
-// not wait behind the rest, which is what it forgets, and one for requests.
-const (
-	queueForget = iota
-	queueRequests
-)
-
 // device is the virtio-fs device, and the FUSE server that the guest's
 // kernel reaches through it.
 //
@@ -29,7 +22,7 @@ type device struct {
 	timeout time.Duration
 
 	queues []*virtio.Queue
-	chains sync.Pool
+	work   sync.Pool
 
 	// tree keeps a rename, which changes what many files are called, apart
 	// from everything else that calls a file by its path.
@@ -45,7 +38,7 @@ type device struct {
 
 func (d *device) init(tag string, fs FS, o Options) {
 	d.tag, d.fs, d.timeout = tag, fs, o.Timeout
-	d.chains.New = func() any { return new(virtio.Chain) }
+	d.work.New = func() any { return new(work) }
 	d.reset()
 }
 
@@ -53,13 +46,11 @@ func (d *device) ID() uint32       { return virtio.IDFS }
 func (d *device) Features() uint64 { return 0 }
 
 // Config is the tag, and after it how many queues there are for requests.
-func (d *device) Config(offset uint32, p []byte) {
-	var config [40]byte
+func (d *device) Config() []byte {
+	config := make([]byte, 40)
 	copy(config[:36], d.tag)
 	le.PutUint32(config[36:], 1)
-	if offset < uint32(len(config)) {
-		copy(p, config[offset:])
-	}
+	return config
 }
 
 // Queues: a request has a buffer for each of its pages, and the driver
@@ -92,12 +83,20 @@ func (d *device) Kick(i int) {
 		return
 	}
 	q := d.queues[i]
-	c := d.chains.Get().(*virtio.Chain)
-	for q.Pop(c) {
-		q.Push(c.Head, d.serve(c))
+	w := d.work.Get().(*work)
+	for q.Pop(&w.chain) {
+		q.Push(w.chain.Head, d.serve(&w.chain, w.scratch[:]))
 		q.Interrupt()
 	}
-	d.chains.Put(c)
+	d.work.Put(w)
+}
+
+// work is what it takes to answer the requests of a queue, one after
+// another: a chain, and room for the header and the arguments of a request
+// that has them in more than one buffer.
+type work struct {
+	chain   virtio.Chain
+	scratch [512]byte
 }
 
 // A request is one of the kernel's, while the server answers it.
@@ -119,26 +118,25 @@ type request struct {
 const maxArgs = 3 << 12
 
 // serve answers one request and returns the answer's length.
-func (d *device) serve(c *virtio.Chain) uint32 {
-	var scratch [512]byte
+func (d *device) serve(c *virtio.Chain, scratch []byte) uint32 {
 	r := request{d: d, in: c.In}
-	head := flat(c.Out, inHeaderSize, scratch[:])
+	head := flat(c.Out, inHeaderSize, scratch)
 	if head == nil {
 		return 0
 	}
 	r.decode(head)
-	rest := after(c.Out, inHeaderSize)
+	rest := virtio.Skip(c.Out, inHeaderSize)
 	size := min(virtio.Size(rest), max(int(r.length)-inHeaderSize, 0))
 	switch {
 	case r.opcode == opWrite:
-		if r.args = flat(rest, writeInSize, scratch[:]); r.args == nil {
+		if r.args = flat(rest, writeInSize, scratch); r.args == nil {
 			return r.fail(EINVAL)
 		}
-		r.data = after(rest, writeInSize)
+		r.data = virtio.Skip(rest, writeInSize)
 	case size > maxArgs:
 		return r.fail(EINVAL)
 	default:
-		r.args = flat(rest, size, scratch[:])
+		r.args = flat(rest, size, scratch)
 	}
 
 	switch r.opcode {
@@ -234,18 +232,6 @@ func flat(bufs [][]byte, n int, scratch []byte) []byte {
 	return b
 }
 
-// after is bufs without their first n bytes.
-func after(bufs [][]byte, n int) [][]byte {
-	for len(bufs) > 0 && n >= len(bufs[0]) {
-		n -= len(bufs[0])
-		bufs = bufs[1:]
-	}
-	if n > 0 && len(bufs) > 0 {
-		bufs[0] = bufs[0][n:]
-	}
-	return bufs
-}
-
 // span calls f with each piece of bufs between two offsets, in order, until
 // f returns false.
 func span(bufs [][]byte, from, to int, f func(p []byte) bool) {
@@ -299,10 +285,8 @@ func (r *request) reply(p []byte) uint32 {
 // text is the string at the start of b that a zero ends, and what follows
 // the zero.
 func text(b []byte) (string, []byte) {
-	if i := bytes.IndexByte(b, 0); i >= 0 {
-		return string(b[:i]), b[i+1:]
-	}
-	return string(b), nil
+	name, rest, _ := bytes.Cut(b, []byte{0})
+	return string(name), rest
 }
 
 // owner is whom the request is made for.
@@ -315,9 +299,14 @@ func (r *request) entry(parent *node, name, path string) uint32 {
 	if err != nil {
 		return r.fail(errno(err))
 	}
-	n := r.d.child(parent, name, &a)
+	return r.found(parent, name, &a)
+}
+
+// found answers with the file under a name in a directory, which is like a.
+func (r *request) found(parent *node, name string, a *Attr) uint32 {
+	n := r.d.child(parent, name, a)
 	b := r.out[:entryOutSize]
-	putEntry(b, n.id, &a, r.d.timeout)
+	putEntry(b, n.id, a, r.d.timeout)
 	if !put(r.in, outHeaderSize, b) {
 		r.d.forget(n.id, 1)
 		return r.fail(EIO)
@@ -352,10 +341,7 @@ func (r *request) lookup() uint32 {
 		le.PutUint32(b[32:], n)
 		return r.reply(b)
 	}
-	n := d.child(parent, name, &a)
-	b := r.out[:entryOutSize]
-	putEntry(b, n.id, &a, d.timeout)
-	return r.reply(b)
+	return r.found(parent, name, &a)
 }
 
 func (r *request) batchForget() {
@@ -760,12 +746,11 @@ func (r *request) write() uint32 {
 	total := 0
 	var err error
 	if end, ok := h.file.(interface{ Append([]byte) (int, error) }); ok && h.flags&Append != 0 && le.Uint32(r.args[20:])&writeCache == 0 {
-		p := make([]byte, 0, size)
-		span(r.data, 0, size, func(b []byte) bool {
-			p = append(p, b...)
-			return true
-		})
-		total, err = end.Append(p)
+		if p := flat(r.data, size, nil); p != nil || size == 0 {
+			total, err = end.Append(p)
+		} else {
+			err = EIO
+		}
 	} else {
 		span(r.data, 0, size, func(p []byte) bool {
 			n, e := h.file.WriteAt(p, offset+int64(total))

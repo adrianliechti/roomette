@@ -4,7 +4,6 @@ package roomette
 
 import (
 	"sync"
-	"sync/atomic"
 
 	"github.com/adrianliechti/roomette/internal/host"
 	"github.com/adrianliechti/roomette/internal/virtio"
@@ -31,15 +30,13 @@ type balloon struct {
 	mu     sync.Mutex
 	queues []*virtio.Queue
 	chain  virtio.Chain
-	// discarded is how many bytes the guest reported free, all in all.
-	discarded atomic.Uint64
 }
 
 func (b *balloon) ID() uint32       { return virtio.IDBalloon }
 func (b *balloon) Features() uint64 { return balloonReporting }
 
 // Config is struct virtio_balloon_config: no pages asked of the guest.
-func (b *balloon) Config(uint32, []byte) {}
+func (b *balloon) Config() []byte { return nil }
 
 func (b *balloon) Queues() []uint16 {
 	return []uint16{balloonQueueSize, balloonQueueSize, balloonQueueSize}
@@ -72,7 +69,6 @@ func (b *balloon) Kick(i int) {
 		if i == balloonReports {
 			for _, free := range b.chain.In {
 				host.Discard(free)
-				b.discarded.Add(uint64(len(free)))
 			}
 		}
 		q.Push(b.chain.Head, 0)

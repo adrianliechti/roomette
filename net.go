@@ -289,14 +289,12 @@ func (l *link) Features() uint64 {
 
 // Config is struct virtio_net_config: the address, that the link is up,
 // one pair of queues, and the MTU.
-func (l *link) Config(offset uint32, p []byte) {
-	var c [12]byte
-	copy(c[:], l.guest[:])
+func (l *link) Config() []byte {
+	c := make([]byte, 12)
+	copy(c, l.guest[:])
 	c[6], c[8] = 1, 1
 	binary.LittleEndian.PutUint16(c[10:], netMTU)
-	if offset < uint32(len(c)) {
-		copy(p, c[offset:])
-	}
+	return c
 }
 
 func (l *link) Queues() []uint16 { return []uint16{netQueueSize, netQueueSize} }
@@ -410,15 +408,8 @@ func (l *link) packet(out [][]byte) *stack.PacketBuffer {
 		return nil
 	}
 	view := buffer.NewViewSize(size)
-	frame, skip, n := view.AsSlice(), netHeaderSize, 0
-	for _, b := range out {
-		if skip >= len(b) {
-			skip -= len(b)
-			continue
-		}
-		n += copy(frame[n:], b[skip:])
-		skip = 0
-	}
+	frame := view.AsSlice()
+	virtio.Read(frame, virtio.Skip(out, netHeaderSize))
 	if to := header.Ethernet(frame).DestinationAddress(); to != l.mac && !header.IsMulticastEthernetAddress(to) {
 		view.Release()
 		return nil
@@ -498,16 +489,7 @@ func (l *link) receive(q *virtio.Queue, pkt *stack.PacketBuffer, features uint64
 	binary.LittleEndian.PutUint16(h[10:], uint16(len(l.used)))
 
 	room := l.room
-	write := func(p []byte) {
-		for len(p) > 0 && len(room) > 0 {
-			n := copy(room[0], p)
-			if p = p[n:]; n == len(room[0]) {
-				room = room[1:]
-			} else {
-				room[0] = room[0][n:]
-			}
-		}
-	}
+	write := func(p []byte) { room = virtio.Skip(room, virtio.Write(room, p)) }
 	write(h[:])
 	for _, b := range pkt.AsSlices() {
 		write(b)

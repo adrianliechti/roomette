@@ -77,7 +77,7 @@ func (q *Queue) Pop(c *Chain) bool {
 		if q.walk(head, c) {
 			return true
 		}
-		q.push(head, 0)
+		q.push(Used{Head: head})
 	}
 	return false
 }
@@ -146,18 +146,21 @@ func join(mem []byte, list [][]byte, end *uint64, addr, n uint64) [][]byte {
 func (q *Queue) Push(head uint16, n uint32) {
 	q.mu.Lock()
 	if q.num != 0 {
-		q.push(head, n)
+		q.push(Used{Head: head, Len: n})
 	}
 	q.mu.Unlock()
 }
 
-func (q *Queue) push(head uint16, n uint32) {
-	at := q.used + 4 + 8*uint64(uint32(q.idx)%q.num)
-	binary.LittleEndian.PutUint32(q.mem[at:], uint32(head))
-	binary.LittleEndian.PutUint32(q.mem[at+4:], n)
-	q.idx++
-	// The ring's flags, which the device leaves at zero, and its index are
-	// one word, stored at once and after the entry.
+// push returns chains to the driver, which finds them all at once: the
+// ring's flags, which the device leaves at zero, and its index are one word,
+// stored after the entries.
+func (q *Queue) push(used ...Used) {
+	for i, u := range used {
+		at := q.used + 4 + 8*uint64(uint32(q.idx+uint16(i))%q.num)
+		binary.LittleEndian.PutUint32(q.mem[at:], uint32(u.Head))
+		binary.LittleEndian.PutUint32(q.mem[at+4:], u.Len)
+	}
+	q.idx += uint16(len(used))
 	atomic.StoreUint32(word(q.mem, q.used), uint32(q.idx)<<16)
 }
 
@@ -173,13 +176,7 @@ type Used struct {
 func (q *Queue) PushAll(used []Used) {
 	q.mu.Lock()
 	if q.num != 0 && len(used) != 0 {
-		for i, u := range used {
-			at := q.used + 4 + 8*uint64(uint32(q.idx+uint16(i))%q.num)
-			binary.LittleEndian.PutUint32(q.mem[at:], uint32(u.Head))
-			binary.LittleEndian.PutUint32(q.mem[at+4:], u.Len)
-		}
-		q.idx += uint16(len(used))
-		atomic.StoreUint32(word(q.mem, q.used), uint32(q.idx)<<16)
+		q.push(used...)
 	}
 	q.mu.Unlock()
 }
@@ -206,6 +203,43 @@ func Size(bufs [][]byte) int {
 		n += len(b)
 	}
 	return n
+}
+
+// Read copies the start of a chain's buffers to p, as much as there is of
+// either, and returns how many bytes.
+func Read(p []byte, bufs [][]byte) int {
+	n := 0
+	for _, b := range bufs {
+		if n += copy(p[n:], b); n == len(p) {
+			break
+		}
+	}
+	return n
+}
+
+// Write copies p to the start of a chain's buffers, as much as there is of
+// either, and returns how many bytes.
+func Write(bufs [][]byte, p []byte) int {
+	n := 0
+	for _, b := range bufs {
+		if n += copy(b, p[n:]); n == len(p) {
+			break
+		}
+	}
+	return n
+}
+
+// Skip is a chain's buffers after their first n bytes. It changes bufs: the
+// buffer that the n bytes end in starts after them.
+func Skip(bufs [][]byte, n int) [][]byte {
+	for len(bufs) > 0 && n >= len(bufs[0]) {
+		n -= len(bufs[0])
+		bufs = bufs[1:]
+	}
+	if n > 0 && len(bufs) > 0 {
+		bufs[0] = bufs[0][n:]
+	}
+	return bufs
 }
 
 // Undo puts the chain that Pop took last back, to be the next that it
