@@ -79,7 +79,7 @@ func classifyAVX(i *x.Inst, p *parsed, info opInfo, mem bool) opInfo {
 			return opInfo{}
 		}
 	case vexAVX512F, vexAVX512DQ, vexAVX512BW:
-		if !hostZMM() {
+		if !hostZMM() && !lowZMM() {
 			return opInfo{}
 		}
 	}
@@ -161,7 +161,7 @@ func (t *translator) avx(ti *tinst) bool {
 // AVX-512, but for gathers and scatters, and for VRCP14 and VRSQRT14
 // where the host's give other approximations than the interpreter's.
 func classifyEVEX(i *x.Inst, p *parsed) opInfo {
-	if !IsEVEX(i) || !hostZMM() || !p.modrm {
+	if !IsEVEX(i) || !hostZMM() && !lowZMM() || !p.modrm {
 		return opInfo{}
 	}
 	f := evexOf(i)
@@ -171,7 +171,7 @@ func classifyEVEX(i *x.Inst, p *parsed) opInfo {
 		x.VPSCATTERDD, x.VPSCATTERDQ, x.VPSCATTERQD, x.VPSCATTERQQ, x.VSCATTERDPS, x.VSCATTERDPD, x.VSCATTERQPS, x.VSCATTERQPD:
 		return opInfo{}
 	case x.VRCP14PS, x.VRCP14PD, x.VRCP14SS, x.VRCP14SD, x.VRSQRT14PS, x.VRSQRT14PD, x.VRSQRT14SS, x.VRSQRT14SD:
-		if !hostRcp14AsInterpreter {
+		if !hostRcp14AsInterpreter || !hostZMM() {
 			return opInfo{}
 		}
 	case x.VUCOMISS, x.VUCOMISD, x.VCOMISS, x.VCOMISD:
@@ -191,6 +191,14 @@ func classifyEVEX(i *x.Inst, p *parsed) opInfo {
 		info.size = uint8(i.MemBytes)
 		_, info.store = i.Args[0].(x.Mem)
 		info.align = f.flags&efAligned != 0
+	}
+	if !hostZMM() {
+		// What the host's AVX2 has no way to compute is the
+		// interpreter's.
+		t := translator{planning: true}
+		if !t.lowerEVEX(&tinst{inst: *i, p: *p, info: info}) {
+			return opInfo{}
+		}
 	}
 	return info
 }
