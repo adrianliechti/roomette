@@ -1,7 +1,7 @@
-From f5ae40ad76c7a871dc53bbfc524a74410a7a11f6 Mon Sep 17 00:00:00 2001
+From ed338888cf895fce038696aeea9e0dfc120e76d9 Mon Sep 17 00:00:00 2001
 From: Pooya Parsa <pooya@pi0.io>
 Date: Thu, 12 Nov 2026 16:57:40 +0000
-Subject: [PATCH] wasm-ld: default to --no-stack-first with a linker script
+Subject: [PATCH 2/3] wasm-ld: default to --no-stack-first with a linker script
 
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
@@ -9,7 +9,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  1 file changed, 4 insertions(+), 1 deletion(-)
 
 diff --git a/lld/wasm/Driver.cpp b/lld/wasm/Driver.cpp
-index ae05efaaf..4296f764b 100644
+index edeb468c..4a97d54a 100644
 --- a/lld/wasm/Driver.cpp
 +++ b/lld/wasm/Driver.cpp
 @@ -611,7 +611,10 @@ static void readConfigs(opt::InputArgList &args) {
@@ -25,5 +25,5 @@ index ae05efaaf..4296f764b 100644
    ctx.arg.thinLTOCacheDir = args.getLastArgValue(OPT_thinlto_cache_dir);
    ctx.arg.thinLTOCachePolicy = CHECK(
 -- 
-2.56.0
+2.43.0
 

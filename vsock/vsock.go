@@ -23,8 +23,8 @@
 // them for the programs that do not: see the README.
 //
 // The device is the standard one, virtio-vsock, which Linux has a driver
-// for: the guest's kernel has nothing of Roomette's in the path of a stream
-// but the transport of its virtio devices.
+// for: in the guest's kernel a stream goes through stock drivers alone,
+// virtio-vsock's on virtio-mmio's.
 package vsock
 
 import (

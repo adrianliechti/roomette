@@ -1,7 +1,7 @@
 // Package virtiotest is a driver's side of a virtio device, for the tests
-// of the host's devices: it sets a device up as the kernel's driver does,
-// with queues in a memory of its own, sends it requests and takes what the
-// device returns.
+// of the host's devices: it sets a device up as the kernel's virtio-mmio
+// driver does, through its registers, with queues in a memory of its own,
+// sends it requests and takes what the device returns.
 package virtiotest
 
 import (
@@ -40,6 +40,41 @@ type Request struct {
 	In   [][]byte
 }
 
+// The registers that the driver uses, as in the kernel's virtio_mmio.h.
+const (
+	regMagic           = 0x000
+	regVersion         = 0x004
+	regDeviceID        = 0x008
+	regDeviceFeatures  = 0x010
+	regDeviceFeatSel   = 0x014
+	regDriverFeatures  = 0x020
+	regDriverFeatSel   = 0x024
+	regQueueSel        = 0x030
+	regQueueNumMax     = 0x034
+	regQueueNum        = 0x038
+	regQueueReady      = 0x044
+	regQueueNotify     = 0x050
+	regStatus          = 0x070
+	regQueueDescLow    = 0x080
+	regQueueDescHigh   = 0x084
+	regQueueDriverLow  = 0x090
+	regQueueDriverHigh = 0x094
+	regQueueDeviceLow  = 0x0a0
+	regQueueDeviceHigh = 0x0a4
+	regConfig          = 0x100
+
+	statusAcknowledge = 1
+	statusDriver      = 2
+	statusDriverOK    = 4
+	statusFeaturesOK  = 8
+)
+
+func (d *Driver) read(off uint64) uint32 { return uint32(d.bus.Read(0, virtio.Base+off, 4)) }
+
+func (d *Driver) write(off uint64, v uint32) bool {
+	return d.bus.Write(0, virtio.Base+off, 4, uint64(v))
+}
+
 // New sets dev up with a memory of size bytes and the features that it
 // offers.
 func New(t testing.TB, dev virtio.Device, size int) *Driver {
@@ -52,15 +87,25 @@ func New(t testing.TB, dev virtio.Device, size int) *Driver {
 		}
 	})
 	t.Cleanup(d.bus.Close)
-	if id := d.bus.Init(0); id < 0 || uint32(id)&^virtio.AnyCPU != dev.ID() {
-		t.Fatalf("the bus has device %d", id)
+	if d.read(regMagic) != 0x74726976 || d.read(regVersion) != 2 || d.read(regDeviceID) != dev.ID() {
+		t.Fatalf("the bus has no virtio-mmio device %d", dev.ID())
 	}
-	d.Features = d.bus.Features(0)
-	if e := d.bus.SetFeatures(0, d.Features); e != 0 {
-		t.Fatalf("the device refused its own features: %d", e)
+	d.write(regStatus, statusAcknowledge|statusDriver)
+	for sel := uint32(0); sel < 2; sel++ {
+		d.write(regDeviceFeatSel, sel)
+		d.Features |= uint64(d.read(regDeviceFeatures)) << (32 * sel)
 	}
-	for i := uint64(0); ; i++ {
-		n := d.bus.QueueMax(0, i)
+	for sel := uint32(0); sel < 2; sel++ {
+		d.write(regDriverFeatSel, sel)
+		d.write(regDriverFeatures, uint32(d.Features>>(32*sel)))
+	}
+	d.write(regStatus, statusAcknowledge|statusDriver|statusFeaturesOK)
+	if d.read(regStatus)&statusFeaturesOK == 0 {
+		t.Fatal("the device refused its own features")
+	}
+	for i := uint32(0); ; i++ {
+		d.write(regQueueSel, i)
+		n := d.read(regQueueNumMax)
 		if n == 0 {
 			break
 		}
@@ -71,12 +116,21 @@ func New(t testing.TB, dev virtio.Device, size int) *Driver {
 		for j := uint16(0); j < q.n; j++ {
 			q.free = append(q.free, j)
 		}
-		if e := d.bus.QueueSet(0, i, uint64(n), q.desc, q.avail, q.used); e != 0 {
-			t.Fatalf("queue %d: %d", i, e)
+		d.write(regQueueNum, n)
+		for _, r := range []struct {
+			low  uint64
+			addr uint64
+		}{{regQueueDescLow, q.desc}, {regQueueDriverLow, q.avail}, {regQueueDeviceLow, q.used}} {
+			d.write(r.low, uint32(r.addr))
+			d.write(r.low+4, uint32(r.addr>>32))
+		}
+		d.write(regQueueReady, 1)
+		if d.read(regQueueReady) != 1 {
+			t.Fatalf("queue %d is not ready", i)
 		}
 		d.queues = append(d.queues, q)
 	}
-	d.bus.Status(0, 1|2|4|8) // acknowledged, with a driver that is set up
+	d.write(regStatus, statusAcknowledge|statusDriver|statusFeaturesOK|statusDriverOK)
 	return d
 }
 
@@ -91,10 +145,13 @@ func (d *Driver) Alloc(n int) (uint64, []byte) {
 	return at, d.Mem[at : at+uint64(n) : at+uint64(n)]
 }
 
-// Config reads n bytes of the device's configuration at offset.
+// Config reads n bytes of the device's configuration at offset, a byte at
+// a time.
 func (d *Driver) Config(offset, n int) []byte {
-	at, buf := d.Alloc(n)
-	d.bus.Config(0, uint64(offset), at, uint64(n), 0)
+	buf := make([]byte, n)
+	for i := range buf {
+		buf[i] = byte(d.bus.Read(0, virtio.Base+regConfig+uint64(offset+i), 1))
+	}
 	return buf
 }
 
@@ -149,7 +206,7 @@ func (d *Driver) Add(q int, out [][]byte, in ...int) *Request {
 
 // Kick tells the device of queue q's chains, and says whether the device
 // interrupts for what it returned.
-func (d *Driver) Kick(q int) bool { return d.bus.Notify(0, 0, uint64(q)) }
+func (d *Driver) Kick(q int) bool { return d.write(regQueueNotify, uint32(q)) }
 
 // Poll has the device do what it asked a CPU for, and says whether it
 // interrupts.

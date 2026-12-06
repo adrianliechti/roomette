@@ -2,7 +2,7 @@
 
 Linux 7.3.7 with the 22 patches of [`series`](series), which the build applies in that order with `git am`. This page says what each one does, why Roomette needs it and what could take its place, and then what the port itself consists of. The scripts and the helper that run in the guest, and the build's own files, are in [the build's README](../../README.md).
 
-Ten patches are the port and Roomette's changes to it; twelve touch the rest of the kernel. Outside `arch/wasm` the series adds two files, the virtio transport `kwvirtio.c` and `mm/vmalloc-flat.c`, and 527 lines to 22 files that Linux has.
+Ten patches are the port and Roomette's changes to it; twelve touch the rest of the kernel. Outside `arch/wasm` the series adds one file, `mm/vmalloc-flat.c`, and 515 lines to 20 files that Linux has.
 
 ## Patches
 
@@ -11,7 +11,7 @@ Ten patches are the port and Roomette's changes to it; twelve touch the rest of 
 | Patch | Lines | What it does | Why Roomette needs it | What could take its place |
 | --- | --- | --- | --- | --- |
 | `NOMERGE: kbuild: Provide Wasm support in mk_elfconfig` | +20 | Lets `modpost` take Wasm objects. | Kbuild runs `modpost` in every build and expects ELF. | Nothing, until Kbuild knows Wasm. |
-| `wasm: allow building with stock LLVM` | +15 | Leaves out section flags that LLVM's Wasm assembler refuses (`export.h`, the initramfs). | The build would need a patched assembler. | A patch to LLVM, beside the three linker patches that the build has already. |
+| `wasm: allow building with stock LLVM` | +15 | Leaves out section flags that LLVM's Wasm assembler refuses (`export.h`, the initramfs). | The build would need a patched assembler: LLVM 23.1.6's still refuses the `"a"` flag and `.previous`. | A patch to LLVM, beside the three linker patches that the build has already. |
 | `wasm: emit built-in module information as a custom section` | +12 | Puts the `.modinfo` records in a custom section of the Wasm module. | Linux extracts `.modinfo` with `objcopy`, which finds no such section in Wasm. | Nothing. |
 
 ### Memory
@@ -47,19 +47,20 @@ Ten patches are the port and Roomette's changes to it; twelve touch the rest of 
 | `wasm: version the x86-64 vDSO symbols` | +24 | Exports the vDSO's functions at `LINUX_2.6`. | glibc and Go look them up by version. | No vDSO for x86-64: reading the clock is a system call then. |
 | `wasm: no flush for a PTE that only gains access` | +27, −55 | Leaves out a call to the host for each page fault. | Speed: the host has nothing to drop for such a page. | Without it, a host call more for every fault. |
 | `wasm: let the host keep the translations of recent address spaces` | +198 | The host keeps what it knows of seven address spaces besides the one that runs. | Speed: a switch between processes drops nothing. | Without it, a flush for every switch. |
-| `wasm: kwvirtio, a virtio transport to the JavaScript host` | +465 | A virtio device's registers as calls of the host, and its queues in the guest's memory. Upstream's. | virtio-mmio and virtio-pci need memory that traps when it is read, which Wasm has not. | Nothing. |
-| `wasm: kwvirtio: let every CPU call a host that answers on all of them` | +50 | A CPU notifies the host itself and takes the interrupt for what it asked. | The Go host answers on every CPU; upstream's transport goes through CPU 0. | It belongs in the patch above, upstream. |
 | `wasm: no snapshots, profiler or host-requested sync` | −1921 | Takes `park.c`, `prof.c` and `sync.c` out of the port, with the interrupts of drivers that are gone. | Neither of Roomette's hosts uses them, and the snapshots needed three patches outside the port. | Leaving them in, with those three patches (park points for every kernel thread, `drop_caches()` for the kernel, a reseed of the random numbers). |
 | `wasm: tell the host of a panic from a panic notifier` | +20, −19 | The port registers a panic notifier, the last of the chain, which flushes the console and ends the machine with the message. | The host learns of a panic and why. | The hook in `panic()` that the port had, a patch to `kernel/panic.c`. |
 | `wasm: the console is virtio-console` | +49, −341 | Takes the port's console driver (`hvc_wasm`), standard input with its polling in the idle loop, the console's interrupt and its window size out of the port. What stays is a boot console on WASI's standard output, until `hvc0` registers. | The stock virtio-console driver is the console: `hvc0`, with input and a window size. | `hvc_wasm`, a driver of the port's own in `drivers/tty/hvc`, as before. |
+| `wasm: the host's devices are virtio-mmio devices` | +117, −4 | The accessors of I/O memory (`readl()` and the rest) call the host for an address from `WASM_MMIO_BASE` (1 TiB) on, above any guest's memory, and a platform device "virtio-mmio" for each of the host's devices there. Their interrupt takes the edge flow, on whichever CPU the host raises it. | The stock virtio-mmio driver is the transport of every device. | `kwvirtio`, a transport of the port's own in `drivers/virtio` with nine imports, 515 lines with the patch that let every CPU call it. |
+| `wasm: build with LLVM 23` | +6, −1 | Defines the port's hook for the return to user mode (`arch_exit_to_user_mode_schedule()`) as a static inline function, as the other architectures do. | Clang 23 refuses the macro that named a function of the port's: a static declaration of a function with an external one. | LLVM 22. |
 
 ## What the series no longer has
 
-The series had 33 patches when Roomette took over the port, and 25 before the round that made it 21; the virtio console made it 22, with less of the port. [The build's README](../../README.md#port-history) has the history; in short:
+The series had 33 patches when Roomette took over the port, and 25 before the round that made it 21; the virtio console made it 22, with less of the port, and virtio-mmio kept it at 22, with LLVM 23's fix. [The build's README](../../README.md#port-history) has the history; in short:
 
 | Gone | In its place |
 | --- | --- |
-| The drivers `kwblk`, `kwnet`, `kwvsock`, `kwshm`, `kwinput`, `kwsnd`, and 9p with its `metatimeout` | The kernel's own virtio drivers on `kwvirtio`: virtio-blk, virtio-net, virtio-vsock, virtio-fs, virtio-balloon. |
+| The drivers `kwblk`, `kwnet`, `kwvsock`, `kwshm`, `kwinput`, `kwsnd`, and 9p with its `metatimeout` | The kernel's own virtio drivers: virtio-blk, virtio-net, virtio-vsock, virtio-fs, virtio-balloon. |
+| The virtio transport `kwvirtio`, and the patch that let every CPU call it | The stock virtio-mmio driver, with the registers of the host's devices as two calls of the host. |
 | The console driver `hvc_wasm`, with standard input, the console's interrupt and its window size | virtio-console, and a boot console on WASI's standard output until it is there. |
 | `DUMMY_NUMDUMMIES`, `NF_CONNTRACK_HASHSIZE`, `NET_DEVMEM` | Boot parameters in the command line that the bundle carries. |
 | `kernel: Allow arch-specific panic handling` | A panic notifier in the port. |
@@ -73,7 +74,7 @@ Everything here is in `arch/wasm` unless it says otherwise, after the patches ab
 
 | Part | What it does | What for | What could take its place |
 | --- | --- | --- | --- |
-| `kwvirtio` (`drivers/virtio/kwvirtio.c`) | The virtio transport: nine calls of the host. | Every device: the console, disks, the network, the balloon, sockets, shares. | Nothing. |
+| The devices' registers (`asm/io.h`, `virtio.c`) | I/O memory from `WASM_MMIO_BASE` on as two calls of the host, and a platform device for each of the host's virtio-mmio devices. | Every device: the console, disks, the network, the balloon, sockets, shares. | Nothing: a WebAssembly memory has no addresses that trap. Device tree or ACPI would find the devices without `virtio.c`, and take more code than it. |
 | The boot console (`setup.c`) | The kernel's messages through WASI's standard output from the first line on, until `hvc0` registers. | Seeing why a boot failed before the virtio console was there; a host without virtio-console. | Nothing: the messages wait in the kernel's log until a console prints them, and a panic's message reaches the host anyway. |
 | WASI (`wasi.c`, `time.c`, `random.c`, `reboot.c`) | The clock, idling, the command line, the initramfs, the first random numbers, the end of the machine. | Starting at all. | Nothing: it is the interface that Wasm hosts have. |
 | The guest CPU (`asm/kw_emu.h`, `x86_*.c`, `mm/tlb.c`, `mm/fault.c`, and [`cpu.c`](../../cpu.c) of the build) | Hands a program's code to the host's translators, and tells them what to forget. | Running any program. | Nothing: it is the design. |

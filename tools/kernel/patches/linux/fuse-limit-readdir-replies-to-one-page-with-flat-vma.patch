@@ -11,9 +11,6 @@ Use one page for the reply with VMALLOC_FLAT. Subsequent getdents calls
 continue from the last accepted directory offset. A server that allows
 names longer than about 4000 bytes (name_max above a page) cannot fit
 such an entry in one page; that is left for a contiguous allocation.
----
- fs/fuse/readdir.c | 9 +++++++--
- 1 file changed, 7 insertions(+), 2 deletions(-)
 
 diff --git a/fs/fuse/readdir.c b/fs/fuse/readdir.c
 --- a/fs/fuse/readdir.c

@@ -13,7 +13,7 @@ done < patches/linux/series
 install -m 644 include/kw_emu.h "$src/arch/wasm/include/asm/kw_emu.h"
 mkdir -p "$wrap" "$real"
 for tool in clang llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-ranlib llvm-readelf llvm-strip; do
-    ln -s "/usr/lib/llvm-22/bin/$tool" "$real/$tool"
+    ln -s "/usr/lib/llvm-23/bin/$tool" "$real/$tool"
     ln -s /build/llvm-wrapper.py "$wrap/$tool"
 done
 ln -s /lld/bin/lld "$real/wasm-ld"
