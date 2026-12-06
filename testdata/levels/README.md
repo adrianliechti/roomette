@@ -1,6 +1,6 @@
 # CPU level programs
 
-`TestCPULevels` boots guests that run static programs and compares what they print with what real hardware printed. Each line is a hash over one feature area, so a difference names the area. The program for SVE, which the test offers the guest with `ROOMETTE_A64_SVE=1`, has no hardware's record: it checks itself and prints "ok" for each area, or its first difference.
+`TestCPULevels` boots guests that run static programs and compares what they print with what real hardware printed. Each line is a hash over one feature area, so a difference names the area. The program for SVE has no hardware's record: it checks itself and prints "ok" for each area, or its first difference.
 
 | Program | Built for | Reference (`*.out`) recorded on |
 | --- | --- | --- |

@@ -1,7 +1,7 @@
 // The page: a plain terminal for the console of the guest that the worker
 // runs (worker.js). ?mem=MiB sets its memory and ?cmdline= its kernel
-// command line; ?sve=1 offers AArch64 guests SVE, as ROOMETTE_A64_SVE=1
-// does the Go host's, and ?initrd= names an archive of files, in cpio's
+// command line; ?sve=0 takes SVE from AArch64 guests, as ROOMETTE_A64_SVE=0
+// does on the Go host, and ?initrd= names an archive of files, in cpio's
 // newc format, to add to the kernel's initramfs.
 const screen = document.getElementById("screen");
 const status = document.getElementById("status");
@@ -62,7 +62,7 @@ worker.postMessage({
   jit: params.get("jit") === "0" ? false : params.get("jit") || true,
   hot: Number(params.get("hot") || 0),
   spec: Number(params.get("spec") ?? -1),
-  sve: params.get("sve") === "1",
+  sve: params.get("sve") !== "0",
   initrd: params.get("initrd") || undefined,
   // Switches of the translators, for measuring: ?loops=0, ?follow=0, ?chain=0.
   options: Object.fromEntries(["loops", "follow", "chain"].filter((k) => params.has(k)).map((k) => [k, params.get(k) !== "0"])),

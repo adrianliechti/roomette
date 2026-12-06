@@ -138,7 +138,7 @@ onmessage = async (e) => {
   }
 };
 
-async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, sve = false, initrd: extra, options = {} }) {
+async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, sve = true, initrd: extra, options = {} }) {
   if (!Number.isInteger(memoryMiB) || memoryMiB < LEAST_MIB || memoryMiB > MOST_MIB) {
     throw new Error(`memory of ${memoryMiB} MiB: it must be from ${LEAST_MIB} to ${MOST_MIB}`);
   }
@@ -146,7 +146,7 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
   // reads from its environment, as the Go host does, whether AArch64
   // guests are offered SVE.
   const go = new Go();
-  if (sve) go.env = { ...go.env, ROOMETTE_A64_SVE: "1" };
+  if (!sve) go.env = { ...go.env, ROOMETTE_A64_SVE: "0" };
   const cpuInst = await WebAssembly.instantiateStreaming(fetch("cpu.wasm"), go.importObject);
   go.run(cpuInst.instance);
   const cpu = globalThis.roometteCPU;

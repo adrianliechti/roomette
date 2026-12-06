@@ -102,9 +102,8 @@ The bundled kernel runs little-endian Linux ELF64 programs. Linux reads the mach
 
 | Guest executable | ARM64 host | x86-64 host |
 | --- | --- | --- |
-| AArch64 Linux (`linux/arm64`), ARMv8.0 up to what Docker's Linux VM offers on Apple silicon | Translated | Translated |
+| AArch64 Linux (`linux/arm64`), ARMv8.0 up to what Docker's Linux VM offers on Apple silicon, and SVE | Translated | Translated |
 | x86-64 Linux (`linux/amd64`), baseline, v2 or v3 | Translated | Translated |
-| AArch64 with SVE, with `ROOMETTE_A64_SVE=1` | Interpreted | Interpreted |
 | x86-64-v4 (AVX-512), with `ROOMETTE_X64_LEVEL=v4` | Translated, AVX-512 interpreted | Translated on processors with AVX-512, else as on ARM64 |
 | AArch64 with SVE2, SME or MTE | Unsupported | Unsupported |
 | 32-bit Arm, i386, RISC-V and other Linux targets | Unsupported | Unsupported |
@@ -114,7 +113,7 @@ Run `file ./app` on the host to see a program's format and target. A static ELF 
 
 **AArch64 guests** see the features that Docker's Linux VM reports on Apple silicon, in `/proc/cpuinfo` and `AT_HWCAP` alike: AES, PMULL, SHA1, SHA2, SHA3, SHA512, CRC32, LSE and LSE2, RDM, DotProd, FP16 and FHM, BF16, FCMA, JSCVT, FRINT32/64, LRCPC and LRCPC2, FlagM and FlagM2, DPB and DPB2, DIT, SB, pointer authentication and AFP. Pointer authentication uses an implementation-defined algorithm whose PAC is zero: a signed pointer looks unsigned, and a failed authentication leaves a pointer that faults where Apple's processors trap.
 
-With `ROOMETTE_A64_SVE=1` they see SVE too, with vectors of 128 bits (`sve`, and `svebf16` with BF16): signal frames with an SVE record, `PR_SVE_SET_VL` and `PR_SVE_GET_VL`, and `NT_ARM_SVE` for `ptrace`, as on arm64. Only the interpreter runs SVE, so code that uses it runs far slower than the same code with AdvSIMD, and libraries that find SVE prefer it: glibc's `memcpy` and `memmove` copy up to 32 bytes with SVE, which makes 10 million such copies take 21 s instead of 0.18 s.
+They see SVE too, with vectors of 128 bits (`sve`, and `svebf16` with BF16): signal frames with an SVE record, `PR_SVE_SET_VL` and `PR_SVE_GET_VL`, and `NT_ARM_SVE` for `ptrace`, as on arm64. Every translator runs SVE with the host's 128-bit vectors (AdvSIMD on ARM64 hosts, which Apple's processors need, SSE or AVX on x86-64 hosts, SIMD128 in a browser) and predicates as masks of bytes, so a program built for SVE runs about as fast as its AdvSIMD build. glibc picks its SVE `memcpy`, `memmove` and `memset` then, which are as fast as the others. Gathers and scatters, the loads and stores of 2 to 4 vectors, half precision and a few rarer instructions run on the interpreter. `ROOMETTE_A64_SVE=0` takes SVE away.
 
 **x86-64 guests** see x86-64-v3 by default: v2 (CX16, LAHF/SAHF, POPCNT, SSE3, SSSE3, SSE4.1, SSE4.2) plus AVX, AVX2, FMA, F16C, BMI1, BMI2, LZCNT, MOVBE and XSAVE with 256-bit state. `ROOMETTE_X64_LEVEL=v2` offers v2 and only the scalar v3 extensions. `ROOMETTE_X64_LEVEL=v4` offers x86-64-v4 as well: AVX-512 F, DQ, CD, BW and VL, with ZMM0-31 and the opmask registers in XSAVE, signal frames and `ptrace`, and `avx512f`, `avx512dq`, `avx512cd`, `avx512bw` and `avx512vl` in `/proc/cpuinfo`. Guests see the same features on either host.
 
@@ -336,7 +335,7 @@ Both CPUs are checked against real hardware:
 | `ROOMETTE_NATIVE=0` | Run all guest user code in the Go interpreters. |
 | `ROOMETTE_X64_NATIVE=0` | Interpret x86-64 code while still translating AArch64 code. |
 | `ROOMETTE_X64_LEVEL=v2`, `v4` | Offer x86-64 guests v2 and the scalar v3 extensions only, or x86-64-v4 (AVX-512) as well. The default is v3. |
-| `ROOMETTE_A64_SVE=1` | Offer AArch64 guests SVE, which only the interpreter runs. |
+| `ROOMETTE_A64_SVE=0` | Do not offer AArch64 guests SVE. |
 | `ROOMETTE_NATIVE_CODE=<MiB>` | Code cache size. The defaults are 96 MiB for AArch64 guests, and for x86-64 guests 120 MiB on ARM64 hosts and 256 MiB on x86-64 hosts. The x86-64 cache is mapped when the first x86-64 program runs. |
 | `ROOMETTE_NATIVE_STATS=1` | Print what was translated and handed back, by instruction kind (`2`: by instruction), and time the run: translated code, translation, the kernel and each host call, with per-disk I/O. On macOS trust these over a CPU profile, which overcounts code that enters the kernel often. |
 | `ROOMETTE_A64_TESTS=<dir>` | Directory of the upstream static AArch64 instruction-test programs, for `TestNativeInstructions`. |
@@ -356,7 +355,7 @@ The kernel command line takes `kw.isa=` and `kw.x86isa=` to offer guests fewer f
 - A share serves a request on the guest CPU that makes it, and that CPU waits for the host's file system: a directory on a slow drive holds it for as long.
 - A system call crosses from compiled kernel code into Go and from there into translated code, and back, so code that makes many system calls runs slower.
 - An x86-64 host has fewer registers to spare than an AArch64 guest uses, so most AArch64 guest registers live in memory there.
-- SVE2, SME and MTE are not implemented. SVE runs on the AArch64 interpreter alone: a loop of integer sums that GCC vectorized with SVE ran 70 times as long as with AdvSIMD on an x86-64 host. AVX-512 runs translated only on x86-64 hosts that have it, and only with `ROOMETTE_X64_LEVEL=v4`.
+- SVE2, SME and MTE are not implemented. AVX-512 runs translated only on x86-64 hosts that have it, and only with `ROOMETTE_X64_LEVEL=v4`.
 
 ## Development
 

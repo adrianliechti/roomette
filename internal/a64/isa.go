@@ -66,11 +66,10 @@ func isaConsistent(mask uint64) uint64 {
 	return mask
 }
 
-// Offered is what of mask a host offers the kernel (cpu_set_isa): SVE only
-// with ROOMETTE_A64_SVE=1. Only the interpreter runs SVE, and libraries
-// that find it prefer it to AdvSIMD, glibc's memcpy and memmove among them.
+// Offered is what of mask a host offers the kernel (cpu_set_isa): all of
+// it, but SVE with ROOMETTE_A64_SVE=0.
 func Offered(mask uint64) uint64 {
-	if os.Getenv("ROOMETTE_A64_SVE") != "1" {
+	if os.Getenv("ROOMETTE_A64_SVE") == "0" {
 		mask &^= IsaSVE
 	}
 	return mask
@@ -78,8 +77,7 @@ func Offered(mask uint64) uint64 {
 
 // Translates says whether translated code may run for a guest with the
 // features in mask: it has to have all those that the translators take for
-// granted, and asks about the others itself. SVE is the interpreter's
-// alone.
+// granted, and asks about the others itself, SVE among them.
 func Translates(mask uint64) bool {
 	need := SupportedISA &^ isaV86 &^ IsaSVE
 	return mask&need == need

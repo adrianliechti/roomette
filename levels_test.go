@@ -17,8 +17,8 @@ import (
 // x86-64-v4 and an AArch64 one with what Docker's Linux VM has on Apple
 // silicon, print a hash of each feature area. Their outputs (*.out) are what
 // real hardware printed: an AMD EPYC for v3, an Intel Xeon for v4, an Apple
-// M4 for AArch64. One more, for AArch64 with SVE (ROOMETTE_A64_SVE=1), checks
-// itself and prints "ok" for each area. testdata/levels/README.md says how
+// M4 for AArch64. One more, for AArch64 with SVE, checks itself and prints
+// "ok" for each area. testdata/levels/README.md says how
 // they were built and recorded.
 var (
 	//go:embed testdata/levels/v3.elf.gz
@@ -63,7 +63,6 @@ func TestCPULevels(t *testing.T) {
 		"arm": {levelsARM, levelsARMOut},
 		"sve": {levelsSVE, levelsSVEOut},
 	}
-	t.Setenv("ROOMETTE_A64_SVE", "1")
 	// A guest offered x86-64-v4 runs the v3 program too, which looks at
 	// no more than v3 of what it is offered.
 	for _, level := range [][]string{{"v3", "arm", "sve"}, {"v4", "v3", "arm"}} {

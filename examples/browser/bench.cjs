@@ -1,7 +1,7 @@
 // Times commands in the browser example's guest, in headless Chromium, on
 // two pages at once: one that offers AArch64 guests SVE (?sve=1) and one
-// that does not. The pages take turns, one command at a time, so that what
-// slows the host down slows both:
+// that does not (?sve=0). The pages take turns, one command at a time, so
+// that what slows the host down slows both:
 //
 //	go run ./examples/browser -addr 127.0.0.1:8080 &
 //	node examples/browser/bench.cjs http://127.0.0.1:8080/ DIR COMMAND...
