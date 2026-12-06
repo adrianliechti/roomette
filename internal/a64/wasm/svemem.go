@@ -74,59 +74,6 @@ func (t *wtr) zcrosses(span int) {
 	c.Op(w.I32GtU)
 }
 
-// zpages copies the span bytes at va, which cross into the next page, to
-// or from those at from in the kernel's memory, as two copies, one in each
-// page: or leaves the block for the interpreter if the table and the page
-// tables do not give both pages.
-func (t *wtr) zpages(span int, access int, from func()) {
-	c := &t.C
-	h1, h2, k := t.TmpI32(), t.TmpI32(), t.TmpI32()
-	w.Lookup(c, t.va, t.E, 1, access, t.fill, func() { t.exitAt(t.i, wbHost) })
-	c.LocalSet(h1)
-	next := t.TmpI64()
-	c.LocalGet(t.va)
-	c.I64Const(-4096)
-	c.Op(w.I64And)
-	c.I64Const(4096)
-	c.Op(w.I64Add)
-	c.LocalSet(next)
-	w.Lookup(c, next, t.E, 1, access, t.fill, func() { t.exitAt(t.i, wbHost) })
-	c.LocalSet(h2)
-	// k bytes in the first page.
-	c.I32Const(4096)
-	c.LocalGet(t.va)
-	c.Op(w.I32WrapI64)
-	c.I32Const(0xfff)
-	c.Op(w.I32And, w.I32Sub)
-	c.LocalSet(k)
-	part := func(page uint32, second bool) {
-		at := func() {
-			from()
-			if second {
-				c.LocalGet(k)
-				c.Op(w.I32Add)
-			}
-		}
-		if access == w.Peek {
-			at()
-			c.LocalGet(page)
-		} else {
-			c.LocalGet(page)
-			at()
-		}
-		if second {
-			c.I32Const(int32(span))
-			c.LocalGet(k)
-			c.Op(w.I32Sub)
-		} else {
-			c.LocalGet(k)
-		}
-		c.MemoryCopy(0, 0)
-	}
-	part(h1, false)
-	part(h2, true)
-}
-
 // zslot pushes the address of Zn in the kernel's memory.
 func (t *wtr) zslot(n uint32) {
 	t.C.LocalGet(lRegs)
@@ -194,7 +141,7 @@ func (t *wtr) zloadContig(tr, g, mb, eb uint32, signed bool) {
 	// to be loaded from there.
 	t.zcrosses(span)
 	c.If(w.I32)
-	t.zpages(span, w.Peek, func() { t.zslot(tr) })
+	t.pages(span, w.Peek, 0, func() { t.zslot(tr) })
 	t.zslot(tr)
 	c.Else()
 	t.zlookup(span, w.Peek)
@@ -306,7 +253,7 @@ func (t *wtr) zstoreContig(tr, g, mb, eb uint32) {
 			t.exitAt(t.i, wbHost)
 			c.End()
 		}
-		t.zpages(span, w.Modify, func() { t.zslot(tr) })
+		t.pages(span, w.Modify, 0, func() { t.zslot(tr) })
 	}
 	c.Else()
 	t.zstoreInPage(tr, pl, all, span, mb, eb)

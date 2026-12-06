@@ -1374,6 +1374,15 @@ const (
 // (ResultHost), which the runtime turns into a page fault where fill found
 // one. e is an i32 local that it uses.
 func Lookup(c *Code, va, e uint32, size int, access int, fill uint32, fail func()) {
+	LookupSplit(c, va, e, size, access, fill, fail, nil)
+}
+
+// LookupSplit is Lookup for an access that may cross into the next page,
+// which the table always misses: on such a miss, split, if not nil, emits
+// the access of two pages in place of fill, and has to branch out past
+// what makes the access with the address that Lookup leaves. An access in
+// one page runs the same code as Lookup's.
+func LookupSplit(c *Code, va, e uint32, size int, access int, fill uint32, fail, split func()) {
 	c.LocalGet(va)
 	c.I64Const(12)
 	c.Op(I64ShrU, I32WrapI64)
@@ -1395,6 +1404,17 @@ func Lookup(c *Code, va, e uint32, size int, access int, fill uint32, fail func(
 	c.I64Const(-4096)
 	c.Op(I64And, I64Ne)
 	c.If(Void)
+	if split != nil {
+		c.LocalGet(va)
+		c.Op(I32WrapI64)
+		c.I32Const(0xfff)
+		c.Op(I32And)
+		c.I32Const(int32(4096 - size))
+		c.Op(I32GtU)
+		c.If(Void)
+		split()
+		c.Else()
+	}
 	c.LocalGet(va)
 	c.I32Const(int32(size))
 	c.I32Const(int32(access))
@@ -1403,6 +1423,9 @@ func Lookup(c *Code, va, e uint32, size int, access int, fill uint32, fail func(
 	c.If(Void)
 	fail()
 	c.End()
+	if split != nil {
+		c.End()
+	}
 	c.End()
 	c.LocalGet(va)
 	c.Op(I32WrapI64)
