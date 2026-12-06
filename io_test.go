@@ -14,7 +14,87 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/adrianliechti/roomette/internal/virtio"
+	"github.com/adrianliechti/roomette/internal/virtio/virtiotest"
 )
+
+// A blkTest is a disk with a driver for it.
+type blkTest struct {
+	t    *testing.T
+	disk *disk
+	*virtiotest.Driver
+}
+
+func newBlkTest(t *testing.T, d Disk) *blkTest {
+	t.Helper()
+	disks, err := prepareDisks([]Disk{d}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &blkTest{t: t, disk: disks[0], Driver: virtiotest.New(t, disks[0], 1<<20)}
+}
+
+// send makes a request of the disk: its header, what it writes, and room
+// for what it reads and for its status. It says whether the request ended
+// at once.
+func (b *blkTest) send(op uint32, sector uint64, out []byte, in ...int) (*virtiotest.Request, bool) {
+	b.t.Helper()
+	header := make([]byte, blkHeaderSize)
+	binary.LittleEndian.PutUint32(header, op)
+	binary.LittleEndian.PutUint64(header[8:], sector)
+	bufs := [][]byte{header}
+	if out != nil {
+		bufs = append(bufs, out)
+	}
+	r := b.Add(0, bufs, append(in, 1)...)
+	b.Kick(0)
+	for _, u := range b.Used(0) {
+		if u.Head == r.Head {
+			return r, true
+		}
+		b.t.Fatalf("the disk returned request %d", u.Head)
+	}
+	return r, false
+}
+
+// do is send for a request that ends at once, with its status.
+func (b *blkTest) do(op uint32, sector uint64, out []byte, in ...int) (*virtiotest.Request, uint8) {
+	b.t.Helper()
+	r, ended := b.send(op, sector, out, in...)
+	if !ended {
+		b.t.Fatalf("operation %d did not end where it was sent", op)
+	}
+	return r, r.In[len(r.In)-1][0]
+}
+
+// await is the requests that the disk's worker finished: n of them.
+func (b *blkTest) await(n int) []uint16 {
+	b.t.Helper()
+	var heads []uint16
+	for len(heads) < n {
+		select {
+		case <-b.Woken:
+		case <-time.After(10 * time.Second):
+			b.t.Fatalf("the worker finished %d of %d requests", len(heads), n)
+		}
+		if !b.Poll() {
+			continue
+		}
+		for _, u := range b.Used(0) {
+			heads = append(heads, u.Head)
+		}
+	}
+	return heads
+}
+
+// ranges is what a discard or a write-zeroes sends: one range of sectors.
+func ranges(off, n uint64) []byte {
+	b := make([]byte, blkRangeSize)
+	binary.LittleEndian.PutUint64(b, off/512)
+	binary.LittleEndian.PutUint32(b[8:], uint32(n/512))
+	return b
+}
 
 func TestDiskFinalSector(t *testing.T) {
 	data := bytes.Repeat([]byte{0xaa}, 513)
@@ -23,103 +103,92 @@ func TestDiskFinalSector(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	configured := []Disk{{Image: bytes.NewReader(data), Size: 513}, {File: file, Size: 513, Sync: SyncNone}}
-	disks, err := prepareDisks(configured)
-	if err != nil || configured[0].Size != 513 {
-		t.Fatalf("prepareDisks changed the configuration or returned %v", err)
-	}
-	m := machine{mem: make(ram, 1024), disks: disks}
-	writable := uint32(blkVolatile | blkWritesZeroes | blkAnyCPU)
+	image := newBlkTest(t, Disk{Image: bytes.NewReader(data), Size: 513})
+	writable := newBlkTest(t, Disk{File: file, Size: 513, Sync: SyncNone})
+	features := uint64(blkSegMax | blkMultiQueue | blkFlushes | blkWritesZeroes)
 	if canPunch {
-		writable |= blkDiscards
+		features |= blkDiscards
 	}
-	for dev, flags := range []uint32{blkReadOnly | blkAnyCPU, writable} {
-		s := []uint64{uint64(dev), 64}
-		m.blockInfo(s)
-		info := m.mem[64:80]
-		if s[0] != 0 || binary.LittleEndian.Uint64(info) != 1024 || binary.LittleEndian.Uint32(info[8:]) != flags || binary.LittleEndian.Uint32(info[12:]) != 512 {
-			t.Fatalf("disk %d info %x, status %d", dev, info, int64(s[0]))
+	for i, b := range []*blkTest{image, writable} {
+		want := []uint64{blkSegMax | blkMultiQueue | blkReadOnly, features}[i]
+		if got := b.disk.Features(); got != want {
+			t.Errorf("disk %d offers %#x, want %#x", i, got, want)
+		}
+		config := b.Config(0, blkConfigSize)
+		if sectors := binary.LittleEndian.Uint64(config); sectors != 2 {
+			t.Errorf("disk %d has %d sectors", i, sectors)
+		}
+		if n := binary.LittleEndian.Uint16(config[blkConfigQueues:]); n != 1 {
+			t.Errorf("disk %d has %d queues", i, n)
 		}
 	}
-	// One 512-byte segment, beginning at the last sector of disk 0.
-	m.mem.WriteUint64Le(8, 1)
-	m.mem.WriteUint64Le(16, 512)
-	m.mem.WriteUint32Le(24, 1)
-	m.mem.WriteUint64Le(32, 512)
-	m.mem.WriteUint64Le(40, 512)
-	sector := m.mem[512:]
-	copy(sector, data)
-	submit := func(dev, op uint32) int64 {
-		m.mem.WriteUint32Le(0, dev)
-		m.mem.WriteUint32Le(4, op)
-		s := []uint64{0}
-		m.submit(s)
-		return int64(s[0])
-	}
-	if status := submit(0, 0); status != 0 || sector[0] != 0xaa || !bytes.Equal(sector[1:], make([]byte, 511)) {
+	// The last sector, of which the image has one byte.
+	r, status := image.do(blkIn, 1, nil, 512)
+	if sector := r.In[0]; status != blkOK || sector[0] != 0xaa || !bytes.Equal(sector[1:], make([]byte, 511)) {
 		t.Fatalf("last sector read returned %d, data starts %x", status, sector[:8])
 	}
-	if status := submit(0, 1); status != -30 {
+	sector := append([]byte{0xaa}, make([]byte, 511)...)
+	if _, status := image.do(blkOut, 1, sector); status != blkIOError {
 		t.Fatalf("read-only write returned %d", status)
 	}
-	if status := submit(1, 1); status != 0 || !m.disks[1].unsynced.Load() {
+	if _, status := writable.do(blkOut, 1, sector); status != blkOK || !writable.disk.unsynced.Load() {
 		t.Fatalf("write returned %d", status)
 	}
-	if status := submit(1, 2); status != 0 || m.disks[1].unsynced.Load() {
+	if _, status := writable.do(blkFlush, 0, nil); status != blkOK || writable.disk.unsynced.Load() {
 		t.Fatalf("flush returned %d", status)
 	}
 	stored := make([]byte, 512)
 	if _, err := file.ReadAt(stored, 512); err != nil || !bytes.Equal(stored, sector) {
 		t.Fatalf("last sector on disk: %v", err)
 	}
-	m.mem.WriteUint64Le(8, 2)
-	if status := submit(1, 1); status != -5 || m.disks[1].unsynced.Load() {
+	if _, status := writable.do(blkOut, 2, sector); status != blkIOError || writable.disk.unsynced.Load() {
 		t.Fatalf("out-of-range write returned %d", status)
+	}
+	r, status = writable.do(blkGetID, 0, nil, blkIDSize)
+	if id := string(bytes.TrimRight(r.In[0], "\x00")); status != blkOK || id != "roomette-0" {
+		t.Fatalf("the disk's serial number is %q (%d)", id, status)
 	}
 }
 
 func TestDiskRequestBounds(t *testing.T) {
 	for _, size := range []int64{-1, math.MaxInt64} {
-		if _, err := prepareDisks([]Disk{{Size: size}}); err == nil {
+		if _, err := prepareDisks([]Disk{{Size: size}}, 1); err == nil {
 			t.Fatalf("accepted disk size %d", size)
 		}
 	}
-	m := machine{mem: make(ram, 48), disks: []*disk{{Disk: Disk{Size: 512}}}}
-	s := []uint64{0, 36}
-	m.blockInfo(s)
-	if int64(s[0]) != -14 || !bytes.Equal(m.mem, make([]byte, 48)) {
-		t.Fatal("partial block info write")
-	}
-	for _, p := range []uint64{48, math.MaxUint32} {
-		s[0] = p
-		m.submit(s)
-		if int64(s[0]) != -5 {
-			t.Fatalf("invalid request at %#x returned %d", p, int64(s[0]))
+	b := newBlkTest(t, Disk{Image: bytes.NewReader(make([]byte, 4096)), Size: 4096})
+	// A chain that is no request comes back with nothing written.
+	for _, out := range [][]byte{make([]byte, blkHeaderSize-1), make([]byte, blkHeaderSize)} {
+		in := []int{1}
+		if len(out) == blkHeaderSize {
+			in = nil // no room for the status
+		}
+		r := b.Add(0, [][]byte{out}, in...)
+		b.Kick(0)
+		if used := b.Used(0); len(used) != 1 || used[0].Head != r.Head || used[0].Len != 0 {
+			t.Fatalf("a chain with %d bytes and %d buffers to write came back as %v", len(out), len(in), used)
 		}
 	}
-	m.mem.WriteUint32Le(24, 2) // the second segment descriptor is outside RAM
-	s[0] = 0
-	m.submit(s)
-	if int64(s[0]) != -5 {
-		t.Fatalf("truncated segment list returned %d", int64(s[0]))
+	if _, status := b.do(blkIn, 0, nil, 100); status != blkIOError {
+		t.Fatalf("a read of part of a sector returned %d", status)
 	}
-}
-
-// putRequest writes a request of the kernel's (struct kwblk_req) at p: with
-// one segment of n bytes at buf for a read or a write.
-func putRequest(mem ram, p uint64, dev, op uint32, sector, n, buf uint64) {
-	segs := uint32(0)
-	if op == blkRead || op == blkWrite {
-		segs = 1
-		mem.WriteUint64Le(p+32, buf)
-		mem.WriteUint64Le(p+40, n)
+	if _, status := b.do(blkIn, 8, nil, 512); status != blkIOError {
+		t.Fatalf("a read past the end returned %d", status)
 	}
-	mem.WriteUint32Le(p, dev)
-	mem.WriteUint32Le(p+4, op)
-	mem.WriteUint64Le(p+8, sector)
-	mem.WriteUint64Le(p+16, n)
-	mem.WriteUint32Le(p+24, segs)
-	mem.WriteUint32Le(p+28, 0x7fffffff) // the status, which the host writes
+	if _, status := b.do(blkIn, math.MaxUint64/256, nil, 512); status != blkIOError {
+		t.Fatalf("a read at a sector that overflows returned %d", status)
+	}
+	if _, status := b.do(9, 0, nil); status != blkUnsupported {
+		t.Fatalf("an unknown operation returned %d", status)
+	}
+	// A header that shares its buffer with nothing reads the same as one
+	// that comes in two.
+	header := make([]byte, blkHeaderSize)
+	r := b.Add(0, [][]byte{header[:5], header[5:]}, 512, 1)
+	b.Kick(0)
+	if used := b.Used(0); len(used) != 1 || used[0].Len != 513 || r.In[1][0] != blkOK {
+		t.Fatalf("a read with a header in two buffers: %v, status %d", used, r.In[1][0])
+	}
 }
 
 func tempDisk(t *testing.T, data []byte) *os.File {
@@ -146,137 +215,83 @@ func (g gate) ReadAt(b []byte, off int64) (int, error) {
 	return g.ReaderAt.ReadAt(b, off)
 }
 
-// reapAll reaps n requests as the kernel's first CPU does: it raises the
-// block interrupt when a worker finished one, and reaps to the end.
-func reapAll(t *testing.T, m *machine, irq uint64, n int) []uint64 {
-	t.Helper()
-	var reaped []uint64
-	for len(reaped) < n {
-		select {
-		case <-m.blk.wake:
-		case <-time.After(10 * time.Second):
-			t.Fatalf("reaped %v of %d requests", reaped, n)
-		}
-		if m.raiseBlockIRQ() {
-			if word, _ := m.mem.ReadUint32Le(irq); word != blockIRQ {
-				t.Fatalf("interrupt word %#x", word)
-			}
-			m.mem.WriteUint32Le(irq, 0)
-		}
-		for at := m.reap(); at != 0; at = m.reap() {
-			if status, _ := m.mem.ReadUint32Le(at + 28); status != 0 {
-				t.Fatalf("request at %d ended with %d", at, int32(status))
-			}
-			reaped = append(reaped, at)
-		}
-		// Reaped to the end: the next request that finishes raises the
-		// interrupt again, and nothing else does.
-		if m.raiseBlockIRQ() || m.blk.told.Load() {
-			t.Fatal("raised the interrupt with nothing to reap")
-		}
-	}
-	return reaped
-}
-
-// A disk's workers serve the requests that move more than inlineMax while
-// the kernel goes on; the kernel's first CPU raises the block interrupt for
-// them and reaps them. A smaller request ends where it is submitted.
+// A disk's worker serves the requests that move more than inlineMax while
+// the guest goes on; a CPU of the guest returns them when the disk asks for
+// one. A smaller request ends where it is sent.
 func TestDiskWorker(t *testing.T) {
 	const size, n = 1 << 20, 2 * inlineMax
-	disks, err := prepareDisks([]Disk{{File: tempDisk(t, make([]byte, size)), Size: size, Sync: SyncNone}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	const irq, write, read, flush, small = 8, 64, 192, 320, 448
-	m := &machine{mem: make(ram, 4096+2*n), disks: disks, irq: irq}
-	m.startDisks(1, nil)
-	defer m.stopDisks()
-	data := m.mem[4096 : 4096+n]
+	b := newBlkTest(t, Disk{File: tempDisk(t, make([]byte, size)), Size: size, Sync: SyncNone})
+	data := make([]byte, n)
 	for i := range data {
 		data[i] = byte(i * 7)
 	}
-	putRequest(m.mem, write, 0, blkWrite, 8, n, 4096)
-	putRequest(m.mem, read, 0, blkRead, 8, n, 4096+n)
-	for _, p := range []uint64{write, read} {
-		s := []uint64{p}
-		if m.submit(s); s[0] != 1 {
-			t.Fatalf("request at %d ended at once with %d", p, int64(s[0]))
-		}
-		if reaped := reapAll(t, m, irq, 1); reaped[0] != p {
-			t.Fatalf("reaped %v", reaped)
-		}
+	write, ended := b.send(blkOut, 8, data)
+	if ended {
+		t.Fatal("a large write ended where it was sent")
 	}
-	if !bytes.Equal(m.mem[4096+n:], data) {
+	if heads := b.await(1); heads[0] != write.Head || write.In[0][0] != blkOK {
+		t.Fatalf("returned %v, status %d", heads, write.In[0][0])
+	}
+	// Read back in two buffers.
+	read, ended := b.send(blkIn, 8, nil, n/2, n/2)
+	if ended {
+		t.Fatal("a large read ended where it was sent")
+	}
+	if heads := b.await(1); heads[0] != read.Head || read.In[2][0] != blkOK {
+		t.Fatalf("returned %v, status %d", heads, read.In[2][0])
+	}
+	if !bytes.Equal(append(bytes.Clone(read.In[0]), read.In[1]...), data) {
 		t.Fatal("the read did not return the write")
 	}
-	putRequest(m.mem, flush, 0, blkFlush, 0, 0, 0)
-	putRequest(m.mem, small, 0, blkRead, 8, 4096, 4096+n)
-	for _, p := range []uint64{flush, small} {
-		s := []uint64{p}
-		if m.submit(s); s[0] != 0 {
-			t.Fatalf("request at %d returned %d", p, int64(s[0]))
-		}
+	if b.disk.inflight.Load() != 0 {
+		t.Fatal("the worker still counts a request")
 	}
-	if m.disks[0].unsynced.Load() {
-		t.Fatal("the flush did not take")
+	if _, status := b.do(blkFlush, 0, nil); status != blkOK || b.disk.unsynced.Load() {
+		t.Fatalf("the flush did not take: %d", status)
+	}
+	if r, status := b.do(blkIn, 8, nil, 4096); status != blkOK || !bytes.Equal(r.In[0], data[:4096]) {
+		t.Fatalf("a small read returned %d", status)
 	}
 }
 
 // A small request does not wait for one that a worker has.
 func TestDiskInlineBesideWorker(t *testing.T) {
 	g := gate{make(chan struct{}), bytes.NewReader(bytes.Repeat([]byte{1}, 1<<20))}
-	disks, err := prepareDisks([]Disk{{Image: g, Size: 1 << 20}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	const irq, big, small = 8, 64, 192
-	m := &machine{mem: make(ram, 4096+2*inlineMax+512), disks: disks, irq: irq}
-	m.startDisks(1, nil)
-	defer m.stopDisks()
-	putRequest(m.mem, big, 0, blkRead, 0, 2*inlineMax, 4096)
-	s := []uint64{big}
-	if m.submit(s); s[0] != 1 {
-		t.Fatalf("a large read ended at once with %d", int64(s[0]))
+	b := newBlkTest(t, Disk{Image: g, Size: 1 << 20})
+	big, ended := b.send(blkIn, 0, nil, 2*inlineMax)
+	if ended {
+		t.Fatal("a large read ended where it was sent")
 	}
 	// The gate holds the large read; the small one is served here, past it.
 	go func() {
 		time.Sleep(50 * time.Millisecond)
 		close(g.open)
 	}()
-	putRequest(m.mem, small, 0, blkRead, 0, 512, 4096+2*inlineMax)
-	s[0] = small
-	if m.submit(s); s[0] != 0 {
-		t.Fatalf("a small read returned %d", int64(s[0]))
+	if _, status := b.do(blkIn, 0, nil, 512); status != blkOK {
+		t.Fatalf("a small read returned %d", status)
 	}
-	if reaped := reapAll(t, m, irq, 1); reaped[0] != big {
-		t.Fatalf("reaped %v", reaped)
+	if heads := b.await(1); heads[0] != big.Head {
+		t.Fatalf("returned %v", heads)
 	}
 }
 
 // A read from a file that ends inside the disk reads zeros past its end,
-// across segments.
+// across buffers.
 func TestDiskReadPastFileEnd(t *testing.T) {
-	disks, err := prepareDisks([]Disk{{File: tempDisk(t, bytes.Repeat([]byte{9}, 1000)), Size: 8192}})
-	if err != nil {
-		t.Fatal(err)
+	b := newBlkTest(t, Disk{File: tempDisk(t, bytes.Repeat([]byte{9}, 1000)), Size: 8192})
+	header := make([]byte, blkHeaderSize)
+	r := b.Add(0, [][]byte{header}, 4096, 2048, 1)
+	for _, buf := range r.In[:2] {
+		for i := range buf {
+			buf[i] = 0xee
+		}
 	}
-	m := machine{mem: make(ram, 3*4096), disks: disks}
-	for i := range m.mem[4096:] {
-		m.mem[4096+i] = 0xee
-	}
-	// Two segments, 4096 and 2048 bytes, not next to each other.
-	putRequest(m.mem, 0, 0, blkRead, 0, 6144, 0)
-	m.mem.WriteUint32Le(24, 2)
-	m.mem.WriteUint64Le(32, 4096)
-	m.mem.WriteUint64Le(40, 4096)
-	m.mem.WriteUint64Le(48, 10240)
-	m.mem.WriteUint64Le(56, 2048)
-	s := []uint64{0}
-	if m.submit(s); s[0] != 0 {
-		t.Fatalf("read returned %d", int64(s[0]))
+	b.Kick(0)
+	if used := b.Used(0); len(used) != 1 || used[0].Len != 6145 || r.In[2][0] != blkOK {
+		t.Fatalf("read returned %v, status %d", used, r.In[2][0])
 	}
 	want := append(bytes.Repeat([]byte{9}, 1000), make([]byte, 3096)...)
-	if !bytes.Equal(m.mem[4096:8192], want) || !bytes.Equal(m.mem[10240:], make([]byte, 2048)) || m.mem[8192] != 0xee {
+	if !bytes.Equal(r.In[0], want) || !bytes.Equal(r.In[1], make([]byte, 2048)) {
 		t.Fatal("wrong data past the end of the file")
 	}
 }
@@ -286,36 +301,36 @@ func TestDiskReadPastFileEnd(t *testing.T) {
 func TestDiskDiscardAndWriteZeroes(t *testing.T) {
 	const size = 4 << 20
 	file := tempDisk(t, bytes.Repeat([]byte{0x5a}, size))
-	disks, err := prepareDisks([]Disk{{File: file, Size: size, Sync: SyncNone}, {Image: bytes.NewReader(nil), Size: size}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := machine{mem: make(ram, 64), disks: disks}
-	submit := func(dev, op uint32, off, n uint64) int64 {
-		putRequest(m.mem, 0, dev, op, off/512, n, 0)
-		s := []uint64{0}
-		m.submit(s)
-		return int64(s[0])
+	b := newBlkTest(t, Disk{File: file, Size: size, Sync: SyncNone})
+	readonly := newBlkTest(t, Disk{Image: bytes.NewReader(nil), Size: size})
+	// The worker serves these.
+	run := func(b *blkTest, op uint32, off, n uint64) uint8 {
+		t.Helper()
+		r, ended := b.send(op, 0, ranges(off, n))
+		if !ended {
+			b.await(1)
+		}
+		return r.In[0][0]
 	}
 	stored := func(off, n int64) []byte {
-		b := make([]byte, n)
-		if _, err := file.ReadAt(b, off); err != nil {
+		buf := make([]byte, n)
+		if _, err := file.ReadAt(buf, off); err != nil {
 			t.Fatal(err)
 		}
-		return b
+		return buf
 	}
-	if status := submit(0, blkDiscard, 1<<20, 1<<20); status != 0 {
+	if status := run(b, blkDiscard, 1<<20, 1<<20); status != blkOK {
 		t.Fatalf("discard returned %d", status)
 	}
-	if punched := !m.disks[0].noPunch.Load(); m.disks[0].unsynced.Load() != punched {
-		t.Fatalf("a discard that freed space (%t) left the disk to flush (%t)", punched, m.disks[0].unsynced.Load())
+	if punched := !b.disk.noPunch.Load(); b.disk.unsynced.Load() != punched {
+		t.Fatalf("a discard that freed space (%t) left the disk to flush (%t)", punched, b.disk.unsynced.Load())
 	}
-	if got := stored(1<<20, 1<<20); canPunch && !m.disks[0].noPunch.Load() && !bytes.Equal(got, make([]byte, 1<<20)) {
+	if got := stored(1<<20, 1<<20); canPunch && !b.disk.noPunch.Load() && !bytes.Equal(got, make([]byte, 1<<20)) {
 		t.Fatal("a discard that the file system took left data")
 	}
 	// Sectors that do not fill the host's blocks, on either side.
 	const at, n = 3<<20 + 512, 3*4096 + 1024
-	if status := submit(0, blkWriteZeroes, at, n); status != 0 {
+	if status := run(b, blkWriteZeroes, at, n); status != blkOK {
 		t.Fatalf("write-zeroes returned %d", status)
 	}
 	if !bytes.Equal(stored(at, n), make([]byte, n)) {
@@ -324,16 +339,19 @@ func TestDiskDiscardAndWriteZeroes(t *testing.T) {
 	if !bytes.Equal(stored(at-512, 512), bytes.Repeat([]byte{0x5a}, 512)) || !bytes.Equal(stored(at+n, 512), bytes.Repeat([]byte{0x5a}, 512)) {
 		t.Fatal("write-zeroes cleared data beside its range")
 	}
-	for _, op := range []uint32{blkDiscard, blkWriteZeroes, blkWrite} {
-		if status := submit(1, op, 0, 4096); status != eROFS {
+	for _, op := range []uint32{blkDiscard, blkWriteZeroes} {
+		if status := run(readonly, op, 0, 4096); status != blkIOError {
 			t.Fatalf("operation %d on a read-only disk returned %d", op, status)
 		}
 	}
-	if status := submit(0, blkDiscard, size-512, 1024); status != eIO {
+	if _, status := readonly.do(blkOut, 0, make([]byte, 4096)); status != blkIOError {
+		t.Fatalf("a write to a read-only disk returned %d", status)
+	}
+	if status := run(b, blkDiscard, size-512, 1024); status != blkIOError {
 		t.Fatalf("a discard past the end returned %d", status)
 	}
-	if status := submit(0, 9, 0, 0); status != eOpNotSupp {
-		t.Fatalf("an unknown operation returned %d", status)
+	if _, status := b.do(blkDiscard, 0, make([]byte, 2*blkRangeSize)); status != blkIOError {
+		t.Fatalf("a discard of two ranges returned %d", status)
 	}
 }
 
@@ -362,7 +380,7 @@ func TestWASIConsoleWrites(t *testing.T) {
 }
 
 func TestPollClockAtAddressZero(t *testing.T) {
-	m := machine{mem: make(ram, 136)}
+	m := machine{mem: make(ram, 136), vio: virtio.NewBus(nil, nil, nil)}
 	m.mem.WriteUint64Le(0, 1234)
 	m.mem.WriteUint64Le(24, math.MaxUint64)
 	m.mem.WriteUint64Le(48, 5678)
@@ -380,8 +398,9 @@ func TestPollClockAtAddressZero(t *testing.T) {
 	}
 }
 
-// With several CPUs each submits its own disk requests: small ones end on
-// the CPU, larger ones through the block interrupt on the first CPU. What
+// With several CPUs each sends its own disk requests, on a queue of its
+// own: small ones end on the CPU, larger ones where a CPU returns what the
+// disk's worker finished. What
 // programs write at once in both, they read back at once, and the host's
 // file holds it.
 func TestGuestDiskOnEveryCPU(t *testing.T) {
@@ -397,15 +416,17 @@ B=/bin/busybox
 $B mount -t devtmpfs dev /dev
 $B mount -t proc proc /proc
 $B mount -t tmpfs tmp /tmp
-$B dmesg | $B grep 'kwblk: wda'
+$B mount -t sysfs sys /sys
+$B dmesg | $B grep 'virtio_blk.*\[vda\]'
+echo "queues: $($B ls /sys/block/vda/mq | $B wc -l)"
 $B dd if=/dev/urandom of=/tmp/p bs=1M count=8 status=none
 # Two programs at once, on both CPUs: one in small requests, one in large.
-$B dd if=/tmp/p of=/dev/wda bs=4k oflag=direct status=none &
-$B dd if=/tmp/p of=/dev/wda bs=1M seek=8 oflag=direct status=none &
+$B dd if=/tmp/p of=/dev/vda bs=4k oflag=direct status=none &
+$B dd if=/tmp/p of=/dev/vda bs=1M seek=8 oflag=direct status=none &
 wait
 $B sync
-$B dd if=/dev/wda of=/tmp/q bs=1M count=8 iflag=direct status=none &
-$B dd if=/dev/wda of=/tmp/r bs=4k skip=2048 count=2048 iflag=direct status=none &
+$B dd if=/dev/vda of=/tmp/q bs=1M count=8 iflag=direct status=none &
+$B dd if=/dev/vda of=/tmp/r bs=4k skip=2048 count=2048 iflag=direct status=none &
 wait
 $B cmp /tmp/p /tmp/q && $B cmp /tmp/p /tmp/r && echo "the same, read back"
 echo "sha256 $($B sha256sum /tmp/p | $B cut -d' ' -f1)"
@@ -419,7 +440,7 @@ exec $B poweroff -f
 		t.Fatalf("%v\n%s", err, console.String())
 	}
 	out := console.String()
-	if !strings.Contains(out, "any CPU") || !strings.Contains(out, "the same, read back") {
+	if !strings.Contains(out, "queues: 2") || !strings.Contains(out, "the same, read back") {
 		t.Fatalf("guest output:\n%s", out)
 	}
 	stored := make([]byte, 16<<20)

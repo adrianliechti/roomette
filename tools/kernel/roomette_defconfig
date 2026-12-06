@@ -53,6 +53,9 @@ CONFIG_NET=y
 CONFIG_PACKET=y
 CONFIG_UNIX=y
 CONFIG_INET=y
+# No CONFIG_IP_PNP: the host puts eth0's address, route and name server on
+# the command line (ip=), and the guest's rc sets them in a few milliseconds.
+# The kernel's own configuration sleeps four ticks for a link that is up.
 CONFIG_IP_MULTICAST=y
 # IPv4 Docker bridge and Debian's iptables-nft rules
 CONFIG_BRIDGE=y
@@ -73,9 +76,6 @@ CONFIG_NETFILTER_XT_MATCH_CONNTRACK=y
 # CONFIG_NETFILTER_EGRESS is not set
 # CONFIG_NF_CT_PROTO_SCTP is not set
 # CONFIG_BRIDGE_IGMP_SNOOPING is not set
-# conntrack and NAT hash tables of 8 KiB each instead of 1/16384 of RAM
-# per table (512 KiB each above 1 GiB); nf_conntrack_max 8192
-CONFIG_NF_CONNTRACK_HASHSIZE=1024
 # policy routing (ip rule, more than one table): tailscale's table 52,
 # source-based routes
 CONFIG_IP_ADVANCED_ROUTER=y
@@ -84,11 +84,12 @@ CONFIG_IP_MULTIPLE_TABLES=y
 CONFIG_UNIX_DIAG=y
 CONFIG_PACKET_DIAG=y
 CONFIG_NETLINK_DIAG=y
-# AF_VSOCK to the host (kwvsock, when the host offers it); ss --vsock
+# AF_VSOCK to the host, which is CID 2: the stock virtio-vsock driver on
+# the device that the host offers (roomette/vsock); ss --vsock
 CONFIG_VSOCKETS=y
 CONFIG_VSOCKETS_DIAG=y
 # CONFIG_VSOCKETS_LOOPBACK is not set
-CONFIG_KWVSOCK=y
+CONFIG_VIRTIO_VSOCKETS=y
 # CONFIG_IPV6 is not set
 # CONFIG_WIRELESS is not set
 # CONFIG_ETHTOOL_NETLINK is not set
@@ -99,26 +100,21 @@ CONFIG_DEVTMPFS_MOUNT=y
 # loop devices on demand through /dev/loop-control (8 up front cost 760 KiB)
 CONFIG_BLK_DEV_LOOP=y
 CONFIG_BLK_DEV_LOOP_MIN_COUNT=0
-CONFIG_BLK_DEV_KWBLK=y
+# the host's disks: the stock virtio-blk driver (vda, vdb, ...)
+CONFIG_VIRTIO_BLK=y
 CONFIG_NETDEVICES=y
-# a throwaway interface (ip link add type dummy); none at boot
+# a throwaway interface (ip link add type dummy)
 CONFIG_DUMMY=y
-CONFIG_DUMMY_NUMDUMMIES=0
 # /dev/net/tun: openvpn, wireguard-go, tailscale
 CONFIG_TUN=y
 # a link into a network namespace (containers, ip netns)
 CONFIG_VETH=y
 # CONFIG_ETHERNET is not set
 # CONFIG_WLAN is not set
-CONFIG_KWNET=y
-# kwinput: keyboard and mouse as evdev devices when the host has a display
-CONFIG_INPUT=y
-# CONFIG_INPUT_MOUSEDEV is not set
-CONFIG_INPUT_EVDEV=y
-CONFIG_INPUT_KWINPUT=y
-# CONFIG_INPUT_KEYBOARD is not set
-# CONFIG_INPUT_MOUSE is not set
-# CONFIG_HID_SUPPORT is not set
+# the host's network: the stock virtio-net driver (eth0)
+CONFIG_VIRTIO_NET=y
+# no keyboard or mouse: the console is serial
+# CONFIG_INPUT is not set
 # CONFIG_SERIO is not set
 # CONFIG_VT is not set
 CONFIG_UNIX98_PTYS=y
@@ -127,24 +123,16 @@ CONFIG_HVC_WASM=y
 # CONFIG_HW_RANDOM is not set
 # CONFIG_HWMON is not set
 # CONFIG_FB is not set
-# kwshm: the host reads and writes shmem files in place, /dev/kwshm
-CONFIG_KWSHM=y
-# CONFIG_UDMABUF is not set
-# kwsnd: ALSA playback when the host has audio, plus OSS /dev/dsp for SDL 1.2
-CONFIG_SOUND=y
-CONFIG_SND=y
-CONFIG_SND_OSSEMUL=y
-# CONFIG_SND_MIXER_OSS is not set
-CONFIG_SND_PCM_OSS=y
-# CONFIG_SND_PCM_OSS_PLUGINS is not set
-# CONFIG_SND_PCM_TIMER is not set
-# CONFIG_SND_PROC_FS is not set
-# CONFIG_SND_CTL_FAST_LOOKUP is not set
-CONFIG_SND_KWSND=y
 # CONFIG_USB_SUPPORT is not set
-# CONFIG_VIRTIO_MENU is not set
+# kwvirtio: the host's virtio devices, for the stock virtio drivers. Of
+# those the kernel has the ones whose devices the host has: virtio-blk,
+# virtio-net and virtio-vsock (above), virtio-balloon and virtio-fs (below).
+CONFIG_KWVIRTIO=y
+# memory that the guest frees goes back to the host: the balloon's free
+# page reporting, in blocks of 4 MiB
+CONFIG_VIRTIO_BALLOON=y
+CONFIG_PAGE_REPORTING=y
 # CONFIG_DRM is not set
-# CONFIG_NET_DEVMEM is not set
 # CONFIG_VHOST_MENU is not set
 CONFIG_EXT4_FS=y
 CONFIG_EXT4_FS_POSIX_ACL=y
@@ -155,30 +143,24 @@ CONFIG_OVERLAY_FS=y
 # /dev/fuse for user space file systems (sshfs, rclone mount); built in,
 # since there are no modules
 CONFIG_FUSE_FS=y
+# the host's directories (roomette/virtiofs): mount -t virtiofs TAG DIR
+CONFIG_VIRTIO_FS=y
 CONFIG_PROC_FS=y
 CONFIG_SYSFS=y
 CONFIG_TMPFS=y
 CONFIG_TMPFS_POSIX_ACL=y
-# erofs: a distro's read-only root image on kwblk, compressed with zstd;
-# xattrs with ACLs and security.* (file capabilities). lz4, which
-# EROFS_FS_ZIP always brings, fails here: it maps scattered pages with
-# vmap/vm_map_ram, which VMALLOC_FLAT cannot (ENOMEM). microLZMA is off.
+# erofs: a distro's read-only root image on a disk; xattrs with ACLs and
+# security.* (file capabilities). The image is not compressed: a host that
+# keeps it compressed decompresses what the guest reads (package zdisk).
 CONFIG_MISC_FILESYSTEMS=y
 CONFIG_EROFS_FS=y
 CONFIG_EROFS_FS_XATTR=y
 CONFIG_EROFS_FS_POSIX_ACL=y
 CONFIG_EROFS_FS_SECURITY=y
 CONFIG_EROFS_FS_BACKED_BY_FILE=y
-CONFIG_EROFS_FS_ZIP=y
-# CONFIG_EROFS_FS_ZIP_LZMA is not set
-CONFIG_EROFS_FS_ZIP_ZSTD=y
-# 9p over a file descriptor (trans=fd), such as an AF_VSOCK socket to a file
-# server on the host; the network file systems menu holds 9P_FS, and nothing
-# else in it is on
-CONFIG_NETWORK_FILESYSTEMS=y
-CONFIG_NET_9P=y
-CONFIG_NET_9P_FD=y
-CONFIG_9P_FS=y
+# CONFIG_EROFS_FS_ZIP is not set
+# the host's directories are virtio-fs: no NFS, SMB or 9p
+# CONFIG_NETWORK_FILESYSTEMS is not set
 CONFIG_PRINTK_TIME=y
 # clang's wasm backend gives every variadic call its own 16-byte stack slot
 # for the argument buffer and never shares them, so a function with many

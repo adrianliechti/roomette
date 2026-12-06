@@ -22,10 +22,10 @@ const (
 )
 
 // With no distro disk attached, the kernel's own /init sets up /dev, /proc
-// and /sys and then starts busybox init. Replacing the inittab runs this
-// script at that point, where /usr/lib/kw/net can configure eth0 over DHCP.
-var script = fmt.Sprintf(`/usr/lib/kw/net
-echo "guest received: $(wget -qO- http://%s:%d/)"
+// and /sys and then starts busybox init. This inittab runs the base's own
+// start, which gives eth0 the address, route and name server that the host
+// put on the kernel's command line, and then this script.
+var script = fmt.Sprintf(`echo "guest received: $(wget -qO- http://%s:%d/)"
 echo "guest is serving on port %d"
 while true; do
 	printf 'HTTP/1.0 200 OK\r\n\r\nhello from the guest\n' | nc -l -p %d >/dev/null
@@ -65,7 +65,7 @@ func main() {
 		Network: network,
 		Memory:  *memory << 20,
 		InitFiles: map[string][]byte{
-			"etc/inittab": []byte("::sysinit:/bin/sh /serve\n"),
+			"etc/inittab": []byte("::sysinit:/kw/lib/sysinit\n::sysinit:/bin/sh /serve\n"),
 			"serve":       []byte(script),
 		},
 	})

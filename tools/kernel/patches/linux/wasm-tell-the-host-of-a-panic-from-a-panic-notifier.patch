@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sun, 6 Dec 2026 12:00:00 +0000
+Subject: [PATCH] wasm: tell the host of a panic from a panic notifier
+
+The port had the host told of a panic by a call from panic() itself,
+which took a patch to kernel/panic.c for an architecture to hook into.
+The kernel has a list of functions to call at a panic for that: register
+one, which runs last, once the console has what the kernel had to say,
+and ends the machine with the message as wasm_panic() did.
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -33,7 +33,6 @@ config WASM
+ 	select GENERIC_CLOCKEVENTS
+ 	select GENERIC_SCHED_CLOCK
+ 	select HAVE_SYSCALL_TRACEPOINTS
+-	select ARCH_HAVE_PANIC_NOTIFY
+ 	select ARCH_USE_BUILTIN_BSWAP
+ 	select ARCH_HAS_UBSAN
+ 	select ARCH_HAS_SYSCALL_WRAPPER
+@@ -98,9 +97,6 @@ config GENERIC_CSUM
+ config GENERIC_HWEIGHT
+ 	def_bool y
+ 
+-config ARCH_HAVE_PANIC_NOTIFY
+-	bool
+-
+ config KERNEL_START
+ 	hex "Kernel load address"
+ 	default "0x00010000"
+diff --git a/arch/wasm/include/asm/panic.h b/arch/wasm/include/asm/panic.h
+deleted file mode 100644
+--- a/arch/wasm/include/asm/panic.h
++++ /dev/null
+@@ -1,15 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-only */
+-
+-#ifndef _ASM_WASM_PANIC_H
+-#define _ASM_WASM_PANIC_H
+-
+-#include <asm/wasm.h>
+-
+-static inline void arch_panic_notify(const char *msg)
+-{
+-	wasm_panic(msg);
+-}
+-
+-#include <asm-generic/panic.h>
+-
+-#endif /* _ASM_WASM_PANIC_H */
+diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
+--- a/arch/wasm/kernel/setup.c
++++ b/arch/wasm/kernel/setup.c
+@@ -1,10 +1,13 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ 
++#include <linux/console.h>
+ #include <linux/init.h>
+ #include <linux/initrd.h>
+ #include <linux/memblock.h>
+ #include <linux/module.h>
+ #include <linux/mm.h>
++#include <linux/notifier.h>
++#include <linux/panic_notifier.h>
+ #include <linux/sched/task.h>
+ #include <asm/processor.h>
+ #include <asm/random.h>
+@@ -28,10 +31,27 @@ __visible unsigned long wasm_memory_grow(unsigned long delta_pages)
+ 	return __builtin_wasm_memory_grow(0, delta_pages);
+ }
+ 
++/*
++ * A panic ends the machine and tells the host why: the last of the panic
++ * notifiers, once the console has what the kernel had to say.
++ */
++static int wasm_panic_event(struct notifier_block *nb, unsigned long event,
++			    void *msg)
++{
++	console_flush_on_panic(CONSOLE_FLUSH_PENDING);
++	wasm_panic(msg);
++}
++
++static struct notifier_block wasm_panic_block = {
++	.notifier_call = wasm_panic_event,
++	.priority = INT_MIN,
++};
++
+ void __init setup_arch(char **cmdline_p)
+ {
+ 	unsigned long kernel_end = PAGE_ALIGN(__pa(_end));
+ 
++	atomic_notifier_chain_register(&panic_notifier_list, &wasm_panic_block);
+ 	setup_initial_init_mm(_stext, _etext, _edata, _end);
+ 
+ 	wasm_setup_cmdline();

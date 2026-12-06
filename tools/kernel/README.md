@@ -9,7 +9,7 @@
 | Guest CPU | [The ABI header](include/kw_emu.h) defines the kernel register and event frames. [The C adapter](cpu.c) calls the Go host. Linux Kbuild names the archive input `KWEMU`. Roomette links `libcpu.a` there. |
 | Boot filesystem and writable disk | [The initramfs recipe](guest/initramfs.sh) installs BusyBox, the ARM64 `kwbox` utility, and [the boot scripts](guest/base). [The disk recipe](datadisk.sh) creates a checked, reproducible ext4 template. [The bundle writer](bundle.mjs) appends both to the linked Wasm. |
 
-The Dockerfile and [download script](fetch-tools.sh) contain the source revisions and target package digests. The compilation, linking, filesystem creation and packaging stages run with `--network=none`. The graphics driver group is disabled because Roomette exposes a serial console, block devices and Ethernet. The ARM64 boot utility, `kwbox`, uses no C library: clang and ld.lld build it alone.
+The Dockerfile and [download script](fetch-tools.sh) contain the source revisions and target package digests. The compilation, linking, filesystem creation and packaging stages run with `--network=none`. The graphics driver group is disabled because Roomette exposes a serial console and virtio devices: disks, Ethernet, a balloon, sockets to the host and the host's directories. The ARM64 boot utility, `kwbox`, uses no C library: clang and ld.lld build it alone.
 
 ## Updating Linux
 
@@ -30,8 +30,69 @@ The original Roomette build used the unkernel Linux port at `df6d726178d9f37b141
 
 The mixed-architecture build adds four Linux patches and the x86 CPU frame from Jeremy Su and Pooya Parsa’s draft at revision `dba6d8134919ee087aff92a3eb046e3345720f21`. Roomette adds a fifth patch to export the x86-64 vDSO symbols at `LINUX_2.6` for glibc and Go. The CPU adapter links to Roomette’s Go imports for both architectures. [Pinned upstream revision](https://github.com/pithings/unkernel/tree/dba6d8134919ee087aff92a3eb046e3345720f21) · [Upstream PR](https://github.com/pithings/unkernel/pull/100)
 
-Two later unkernel patches follow. One limits FUSE directory reads to one page under `VMALLOC_FLAT`, which cannot map scattered pages ([`bba44ebc06bb803ec45043515c07b84eede027ea`](https://github.com/pithings/unkernel/commit/bba44ebc06bb803ec45043515c07b84eede027ea)). Roomette's uniprocessor kernel already reads one page at a time, because the bulk page allocator falls back to single pages without SMP. The patch keeps that true with SMP. The other adds `DUMMY_NUMDUMMIES`, which Roomette sets to 0 so that no `dummy0` appears at boot ([`a7daa0443d7e3a559ec2103a2da3e617addc53c5`](https://github.com/pithings/unkernel/commit/a7daa0443d7e3a559ec2103a2da3e617addc53c5)). A Roomette patch exports only the five symbols that the hosts read instead of every symbol, so that wasm-opt removes the functions that nothing calls. The kernel for several CPUs exports three more: `kw_secondary_entry`, where a CPU after the first begins, `__wasm_init_memory_flag`, which says that the shared memory has its data, and `kw_irq_word`, which each instance has for the address of its CPU's pending interrupts. [verify.mjs](verify.mjs) checks both lists.
-
-Upstream's block driver submits every request on CPU 0, because a JavaScript host answers there alone: another CPU hands its requests over through the block interrupt. Roomette's Go host answers on every CPU, so a Roomette patch adds `KWBLK_F_ANY_CPU`, which the host sets for each disk. With it each CPU submits its own requests, a request that the host serves at once ends on that CPU, and only the interrupt of the requests that the host ends later arrives on CPU 0. A host that leaves the flag clear gets upstream's behaviour.
+Two later unkernel patches followed and are gone again: one limited FUSE directory reads to one page under `VMALLOC_FLAT`, which cannot map scattered pages ([`bba44ebc06bb803ec45043515c07b84eede027ea`](https://github.com/pithings/unkernel/commit/bba44ebc06bb803ec45043515c07b84eede027ea)), and a Roomette patch that gives FUSE a buffer of pages that follow each other took its place. The other adds `DUMMY_NUMDUMMIES`, which Roomette sets to 0 so that no `dummy0` appears at boot ([`a7daa0443d7e3a559ec2103a2da3e617addc53c5`](https://github.com/pithings/unkernel/commit/a7daa0443d7e3a559ec2103a2da3e617addc53c5)). A Roomette patch exports only the five symbols that the hosts read instead of every symbol, so that wasm-opt removes the functions that nothing calls. The kernel for several CPUs exports three more: `kw_secondary_entry`, where a CPU after the first begins, `__wasm_init_memory_flag`, which says that the shared memory has its data, and `kw_irq_word`, which each instance has for the address of its CPU's pending interrupts. [verify.mjs](verify.mjs) checks both lists.
 
 Two Roomette patches make user memory cheaper for the host to keep track of. The port flushed the host's translations of a page after each page fault that mapped the page or widened its access. The host keeps a translation only of a walk that found what the access needs, so such a flush never found anything to drop, and the first patch leaves it out, which saves a call to the host for each page fault. The second lets the host keep the translations of the seven address spaces that a CPU ran before the one that runs, as a processor with address-space IDs does. Each flush of an mm advances the mm's generation, and on a switch the CPU has the host take an mm's translations back only if the mm's generation is still the one that the CPU left it at (`kw_switch_pgd()`). A host that keeps one address space's translations and drops them when the page table changes, as the browser's does, sees no difference.
+
+The devices beyond the console are virtio devices, which Linux has drivers for. Upstream's `kwvirtio` is their transport: host imports where a machine has registers, and split virtqueues that the host reads and fills in the guest's memory ([`drivers/virtio/kwvirtio.c`](patches/linux/wasm-kwvirtio-a-virtio-transport-to-the-JavaScript-h.patch), from unkernel at [`7bd38d8854f9e66c1c3c529c9afa37b138e3f038`](https://github.com/pithings/unkernel/tree/7bd38d8854f9e66c1c3c529c9afa37b138e3f038/kernel/patches/linux)). A transport of its own is what the port cannot do without: virtio-mmio and virtio-pci reach a device through memory that traps, which a WebAssembly memory does not have. The kernel has the stock drivers of the five devices that the Go host has:
+
+| Driver | Device of the host | What the guest has |
+| --- | --- | --- |
+| virtio-blk (`CONFIG_VIRTIO_BLK`) | [`blk.go`](../../blk.go) | `/dev/vda`, `/dev/vdb`, …, with a queue for each CPU, flush, discard and write-zeroes |
+| virtio-net (`CONFIG_VIRTIO_NET`) | [`net.go`](../../net.go) | `eth0`, with checksums and TCP segmentation left to the host in both directions |
+| virtio-balloon (`CONFIG_VIRTIO_BALLOON`, `CONFIG_PAGE_REPORTING`) | [`balloon.go`](../../balloon.go) | free page reporting: memory that the guest frees goes back to the host |
+| virtio-vsock (`CONFIG_VIRTIO_VSOCKETS`) | [`vsock`](../../vsock) | `AF_VSOCK` streams to the host |
+| virtio-fs (`CONFIG_VIRTIO_FS`) | [`virtiofs`](../../virtiofs) | `mount -t virtiofs` of the host's directories |
+
+Upstream's transport calls the host on CPU 0 alone, where a JavaScript host answers, and takes the interrupt there. A Roomette patch adds `KWVIRTIO_F_ANY_CPU`, which the Go host sets in the device IDs: every CPU then calls the host itself, and the host raises the interrupt on the CPU whose notification it answered, so that a request ends on the CPU that made it. For that the interrupt takes the edge flow (`handle_edge_irq()`), with which a CPU that finds another one in the handler leaves the interrupt pending for it instead of dropping it. The patch also lets the host say that an interrupt was for work of its own (`KWVIRTIO_INT_HOST`), makes room for 32 devices instead of 8, and widens the parent's DMA mask to 64 bits for guests above 4 GiB.
+
+The series has 21 patches. It lost thirteen to stock Linux in two steps, and seven more in a third, in which three of Roomette's own came.
+
+Seven went with the first virtio devices, and the configuration the options that they were for. The drivers `kwvsock` (sockets through imports of its own, which virtio-vsock replaces), `kwshm`, `kwinput` with its `sysrq` change, and `kwsnd` had no device in either host, which answered their probes with `-ENODEV`. 9p, with the `metatimeout` patch, was how a guest mounted a directory of the host over TCP before virtio-fs. `NET_DEVMEM` needs a DMA buffer, which nothing selects without DRM, so the patch that let it be turned off changed nothing. The input layer, ALSA and the network file systems menu are off.
+
+Six went with the disks and the network:
+
+- `kwblk`, upstream's block driver, and the Roomette patch that let every CPU submit to it (`KWBLK_F_ANY_CPU`): virtio-blk has a queue for each CPU. On one CPU it is as fast, and on four a small direct read or write takes half the time.
+- `kwnet`, upstream's Ethernet driver, which copied every frame through imports on CPU 0: virtio-net sends from the CPU that has the packet, into buffers of the guest that the host reads and fills in place.
+- `DUMMY_NUMDUMMIES` and `NF_CONNTRACK_HASHSIZE`, two options that set at build time what Linux takes as boot parameters: `dummy.numdummies=0` and `nf_conntrack.hashsize=1024` are in the command line that the bundle carries (`roomette.cmdline`, [bundle.mjs](bundle.mjs)), with `virtio_net.napi_tx=0`.
+- A change to `map_anon_folio_pte_nopf()` that saved an atomic addition of zero for each anonymous page fault, which no measurement here shows.
+
+[verify.mjs](verify.mjs) checks that the kernel imports the transport's nine functions and none of the removed drivers'. The patches are in the history of this directory and apply to the same tree, should a host get such a device.
+
+The third step took out what neither of Roomette's hosts uses, and what the build or a host can do in the kernel's place:
+
+- Snapshots of a running guest, the profiler and the `sync` that a host asks for (`park.c`, `prof.c`, `sync.c`) left the port, and with the snapshots three patches outside it: park points for every kernel thread, `drop_caches()` for callers in the kernel, and a reseed of the random numbers. The port is no longer upstream's there.
+- The hook in `panic()` became a panic notifier that the port registers, the last of the chain: it flushes the console and ends the machine with the message.
+- erofs lost its compression (`EROFS_FS_ZIP`), and with it the patch that made the decompressors work without `vmap`. A read-only root image reaches the guest as it is. A host keeps it compressed and decompresses the parts that the guest reads ([`zdisk`](../../zdisk)), in native code and outside the guest's memory.
+- The patch that listed the module's exports in the port's Makefile is the list in [`llvm-wrapper.py`](llvm-wrapper.py) now. The kernel's linker script needs `__start_init_stack`, which `wasm-ld` defines only if an object refers to it: [`cpu.c`](cpu.c) does.
+- FUSE reads directories into a buffer of pages that follow each other, where the series had limited the buffer to one page.
+
+Every patch, what it is for and what could take its place is in [the patches' README](patches/linux/README.md), with what the port consists of.
+
+`kwbox` gained the guest's end of the sockets for programs that open files and TCP connections only: `kwbox vsock open` runs a program with descriptors that are streams to the host, `kwbox vsock listen` runs a program for each stream that the host opens, and `kwbox vsock forward` passes streams on to TCP ports of the guest's loopback.
+
+## What runs in the guest
+
+The initramfs has BusyBox, `/init` and the base shell. The boot layer, which `/init` lays over a distro image as the upper of two read-only layers, has the scripts below and `kwbox`.
+
+| File | What it does | What for | What could take its place |
+| --- | --- | --- | --- |
+| [`/init`](guest/base/initramfs/init) | Finds the disks labelled `kwroot` and `kwdata`, lays an overlay over the image whose changes live on the data disk, and starts the distro's init; safe mode and `kw.root=`. | A distro image with changes that last. | An embedder's own `/init`: mola and timmy bring their PID 1 already, and Roomette would have the base shell alone. |
+| [`kwbox`](guest/src) (C without a C library) | `growfs`; `vsock open`, `listen` and `forward`; a stand-in for `tty`. | The streams of mola and timmy; a data disk that grew. | In a distro image, `socat` or systemd's socket units for the streams and `resize2fs` for the disk. In the initramfs there is nothing else. |
+| [`/usr/lib/kw/rc`](guest/base/rootfs/usr/lib/kw/rc) | Mounts cgroup2, devpts and shm, sets the host name, brings up `lo`, and gives `eth0` the address, route and name server of the kernel's command line (`ip=`). | Images whose init does none of it. | An init such as systemd for the mounts. For the network: `CONFIG_IP_PNP`, with which the kernel reads `ip=` itself, 40 ms slower at each start (it sleeps through four ticks for a link that is up); or DHCP, which the host still answers, with a client and its script in the guest. |
+| [`/usr/lib/kw/shutdown`](guest/base/rootfs/usr/lib/kw/shutdown) | Ends every process and leaves `/data` clean. | A data disk that needs no recovery after a poweroff. | A distro's own shutdown. |
+| [`/usr/lib/kw/welcome`](guest/base/rootfs/usr/lib/kw/welcome), [`kw-overlay`](guest/base/rootfs/usr/sbin/kw-overlay) | What a user should read after a start; a look at the overlay's changes, and a way to set them aside. | Convenience. | The embedders. |
+| [`kw/lib/sysinit`](guest/base/initramfs/kw/lib/sysinit), `etc/inittab`, `etc/profile` | The base shell, when there is no distro. | Examples and tests. | Nothing. |
+
+## What the build consists of
+
+| File | What it does | What could take its place |
+| --- | --- | --- |
+| [`Dockerfile`](Dockerfile), [`build.sh`](build.sh), [`linux.sh`](linux.sh) | The build of both kernels, pinned and without a network; applies the series. | Nothing. |
+| [`patches/llvm`](patches/llvm), [`llvm-wrapper.py`](llvm-wrapper.py) | Linker scripts in the Wasm linker; Kbuild's calls of the tools made to fit; the kernel's exports. | The linker patches upstream. |
+| [`fetch-tools.sh`](fetch-tools.sh) | Binaryen and BusyBox, by their checksums. | Nothing. |
+| [`cpu.c`](cpu.c), [`include/kw_emu.h`](include/kw_emu.h) | What the kernel and the Go host agree on about a guest CPU, with checks of the layout. | Nothing. |
+| [`guest/initramfs.sh`](guest/initramfs.sh), [`guest/mkcpio.py`](guest/mkcpio.py), [`guest/programs.sh`](guest/programs.sh) | The initramfs and `kwbox`, the same at every build. | Nothing. |
+| [`datadisk.sh`](datadisk.sh), [`mke2fs.conf`](mke2fs.conf), [`sparse.mjs`](sparse.mjs) | The template of an empty ext4 data disk. | `mke2fs` in the guest at the first start, which the initramfs would have to carry. |
+| [`bundle.mjs`](bundle.mjs), [`memory.mjs`](memory.mjs), [`verify.mjs`](verify.mjs) | Appends the initramfs, the command line and the disk template to the kernel; checks its imports and exports. | Nothing. |
+| [`roomette_defconfig`](roomette_defconfig), [`smp.config`](smp.config) | The configuration. | Nothing. |

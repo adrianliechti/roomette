@@ -41,8 +41,24 @@ const expected = several
 if (exported !== expected) {
     throw new Error(`unexpected kernel exports: ${exported}`);
 }
-if (imports.some(i => i.name.startsWith("wasm_driver_fb_") || i.name.startsWith("wasm_driver_virtio_"))) {
-    throw new Error("unexpected framebuffer or virtio display import in the headless kernel");
+// The kernel's devices beside the console are the host's virtio devices: it
+// has the transport's nine imports and none of the drivers that the port
+// has for disks, Ethernet, a display, input, sound, sockets of its own or
+// shared memory.
+const virtio = ["init", "features", "set_features", "config", "status", "queue_max", "queue_set", "notify", "interrupt"]
+    .map(name => `wasm_driver_virtio_${name}`).sort().join(" ");
+if (imports.filter(i => i.name.startsWith("wasm_driver_virtio_")).map(i => i.name).sort().join(" ") !== virtio) {
+    throw new Error("the virtio transport's imports are not the nine that the host answers");
+}
+const unused = imports.find(i => /^wasm_driver_(block|net|fb|input|sound|vsock|shm)_/.test(i.name));
+if (unused) {
+    throw new Error(`unexpected import ${unused.name}: the kernel has no such driver`);
+}
+// Nor does it take snapshots of itself, sample its tasks for a profile or
+// write its filesystems back when the host says so.
+const gone = imports.find(i => /^wasm_(snapshot|prof|sync)/.test(i.name));
+if (gone) {
+    throw new Error(`unexpected import ${gone.name}: the port has no such service`);
 }
 if (WebAssembly.Module.customSections(wasm, ".modinfo").length) {
     throw new Error("unstripped built-in module metadata in the boot image");

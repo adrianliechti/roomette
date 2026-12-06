@@ -1,43 +1,34 @@
 package roomette
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/adrianliechti/roomette/internal/virtio"
+	"github.com/containers/gvisor-tap-vsock/pkg/services/dhcp"
+	"github.com/containers/gvisor-tap-vsock/pkg/services/dns"
+	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
+	"github.com/containers/gvisor-tap-vsock/pkg/tap"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
-	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
+	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
-
-// Only the kernel goroutine touches guest memory. The switch queues complete
-// Ethernet frames and signals the kernel's idle loop when a frame arrives.
-type Network struct {
-	stack  *virtualnetwork.VirtualNetwork
-	wire   net.Conn
-	cancel context.CancelFunc
-	wake   chan struct{}
-	frames chan []byte
-	next   []byte
-	// told: the kernel has the interrupt for the frames that are pending,
-	// and has not looked at them since.
-	told bool
-	wg   sync.WaitGroup
-	// Whether the guest has sent a frame. Before that its Ethernet device is
-	// not up: nothing takes a frame for it, and one that is pending would
-	// interrupt the kernel for as long as it boots.
-	up atomic.Bool
-}
 
 const GatewayIP = "192.168.127.1"
 const GuestIP = "192.168.127.2"
@@ -46,6 +37,38 @@ const GuestIP = "192.168.127.2"
 // what listens on the host's loopback. The guest's DNS server knows it as
 // host.containers.internal and host.docker.internal.
 const HostIP = "192.168.127.254"
+
+const (
+	netSubnet     = "192.168.127.0/24"
+	netMask       = "255.255.255.0"
+	netGatewayMAC = "5a:94:ef:e4:0c:dd"
+	netGuestMAC   = "5a:94:ef:e4:0c:ee"
+	netMTU        = 1500
+	netNIC        = 1
+)
+
+// A Network is a guest's way out: a gateway in this process that answers the
+// guest's DHCP and DNS and makes the guest's connections its own, from the
+// host. It is a TCP/IP stack (gVisor's) whose one link is the guest's
+// Ethernet device, so a packet goes from the guest's memory into the stack
+// and from the stack into the guest's memory, with nothing between. A
+// Network is for one guest at a time.
+type Network struct {
+	stack   *stack.Stack
+	link    *link
+	ports   *forwarder.PortsForwarder
+	closers []io.Closer
+	close   sync.Once
+	stop    func() bool
+}
+
+func address(ip string) (tcpip.Address, error) {
+	parsed := net.ParseIP(ip).To4()
+	if parsed == nil {
+		return tcpip.Address{}, fmt.Errorf("%q is not an IPv4 address", ip)
+	}
+	return tcpip.AddrFrom4Slice(parsed), nil
+}
 
 // Listen opens a TCP service reachable only from this VM's private network.
 func (n *Network) Listen(port uint16) (net.Listener, error) {
@@ -56,13 +79,18 @@ func (n *Network) Listen(port uint16) (net.Listener, error) {
 // the guest reaches through its gateway. Each address has ports of its own, so
 // that several of them can serve the same port.
 func (n *Network) ListenAt(ip string, port uint16) (net.Listener, error) {
-	return n.stack.Listen("tcp", net.JoinHostPort(ip, strconv.Itoa(int(port))))
+	addr, err := address(ip)
+	if err != nil {
+		return nil, err
+	}
+	return gonet.ListenTCP(n.stack, tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, ipv4.ProtocolNumber)
 }
 
 // Dial connects to a TCP port of the guest. Unlike Publish, it opens no port
 // on the host.
 func (n *Network) Dial(ctx context.Context, port uint16) (net.Conn, error) {
-	return n.stack.DialContextTCP(ctx, net.JoinHostPort(GuestIP, strconv.Itoa(int(port))))
+	addr, _ := address(GuestIP)
+	return gonet.DialContextTCP(ctx, n.stack, tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, ipv4.ProtocolNumber)
 }
 
 // Publish forwards a host TCP or UDP address to the guest until Close.
@@ -70,147 +98,489 @@ func (n *Network) Publish(protocol, hostAddress string, guestPort uint16) error 
 	if protocol != "tcp" && protocol != "udp" {
 		return fmt.Errorf("unsupported protocol %q", protocol)
 	}
-	body, err := json.Marshal(types.ExposeRequest{Protocol: types.TransportProtocol(protocol), Local: hostAddress, Remote: net.JoinHostPort(GuestIP, strconv.Itoa(int(guestPort)))})
-	if err != nil {
-		return err
-	}
-	// The upstream port forwarder exposes its control API through an HTTP handler.
-	req, err := http.NewRequest(http.MethodPost, "/services/forwarder/expose", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	resp := httptest.NewRecorder()
-	n.stack.ServicesMux().ServeHTTP(resp, req)
-	if resp.Code != http.StatusOK {
-		return fmt.Errorf("publish %s/%s: %s", hostAddress, protocol, strings.TrimSpace(resp.Body.String()))
+	guest := net.JoinHostPort(GuestIP, strconv.Itoa(int(guestPort)))
+	if err := n.ports.Expose(types.TransportProtocol(protocol), hostAddress, guest); err != nil {
+		return fmt.Errorf("publish %s/%s: %w", hostAddress, protocol, err)
 	}
 	return nil
 }
 
+// NewNetwork returns a network for a guest. It ends with Close, or when
+// parent does.
 func NewNetwork(parent context.Context) (*Network, error) {
-	internal := []types.Record{{Name: "gateway", IP: net.ParseIP(GatewayIP)}, {Name: "host", IP: net.ParseIP(HostIP)}}
-	stack, err := virtualnetwork.New(&types.Configuration{
-		Subnet: "192.168.127.0/24", GatewayIP: GatewayIP, GatewayMacAddress: "5a:94:ef:e4:0c:dd", MTU: 1500,
-		DHCPStaticLeases: map[string]string{GuestIP: "5a:94:ef:e4:0c:ee"},
-		// The gateway also answers for the host address, and connects what
-		// the guest sends there to the host's own loopback.
-		GatewayVirtualIPs: []string{HostIP},
-		NAT:               map[string]string{HostIP: "127.0.0.1"},
-		DNS:               []types.Zone{{Name: "containers.internal.", Records: internal}, {Name: "docker.internal.", Records: internal}},
+	gateway, _ := address(GatewayIP)
+	host, _ := address(HostIP)
+	mac, _ := net.ParseMAC(netGatewayMAC)
+	guest, _ := net.ParseMAC(netGuestMAC)
+	// The gateway also answers for the host address, and connects what the
+	// guest sends there to the host's own loopback.
+	l := &link{mac: tcpip.LinkAddress(mac), answers: map[tcpip.Address]bool{gateway: true, host: true}}
+	copy(l.guest[:], guest)
+
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4},
+		Clock:              networkClock(),
 	})
-	if err != nil {
+	n := &Network{stack: s, link: l}
+	fail := func(err error) (*Network, error) {
+		n.Close()
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(parent)
-	guest, sw := net.Pipe()
-	n := &Network{stack: stack, wire: guest, cancel: cancel, wake: make(chan struct{}, 1), frames: make(chan []byte, 256)}
-	n.wg.Add(2)
-	go func() { defer n.wg.Done(); defer sw.Close(); _ = stack.AcceptQemu(ctx, sw) }()
-	go func() {
-		defer n.wg.Done()
-		var size [4]byte
-		for {
-			if _, err := io.ReadFull(guest, size[:]); err != nil {
-				return
-			}
-			l := binary.BigEndian.Uint32(size[:])
-			if l > 65535 {
-				return
-			}
-			frame := make([]byte, l)
-			if _, err := io.ReadFull(guest, frame); err != nil {
-				return
-			}
-			if !n.up.Load() {
-				// Like a link that is down: what the host sends early, such
-				// as a connection to a published port, is lost and retried.
-				continue
-			}
-			select {
-			case n.frames <- frame:
-			case <-ctx.Done():
-				return
-			default:
-				// Drop on congestion, like an Ethernet receive ring. The switch
-				// must keep draining while the guest is transmitting.
-				continue
-			}
-			select {
-			case n.wake <- struct{}{}:
-			default:
-			}
+	if err := s.CreateNIC(netNIC, l); err != nil {
+		return fail(errors.New(err.String()))
+	}
+	if err := s.AddProtocolAddress(netNIC, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: gateway.WithPrefix()},
+		stack.AddressProperties{}); err != nil {
+		return fail(errors.New(err.String()))
+	}
+	// The gateway takes what the guest sends to any address, and answers
+	// as that address.
+	s.SetSpoofing(netNIC, true)
+	s.SetPromiscuousMode(netNIC, true)
+	_, cidr, _ := net.ParseCIDR(netSubnet)
+	subnet, _ := tcpip.NewSubnet(tcpip.AddrFromSlice(cidr.IP), tcpip.MaskFromBytes(cidr.Mask))
+	s.SetRouteTable([]tcpip.Route{{Destination: subnet, NIC: netNIC}})
+
+	// A connection of the guest to an address is one of this process to
+	// that address, and to the host's loopback for HostIP.
+	nat := map[tcpip.Address]tcpip.Address{host: tcpip.AddrFrom4([4]byte{127, 0, 0, 1})}
+	var natLock sync.Mutex
+	s.SetTransportProtocolHandler(tcp.ProtocolNumber, forwarder.TCP(s, nat, &natLock, false, 0, 0).HandlePacket)
+	s.SetTransportProtocolHandler(udp.ProtocolNumber, forwarder.UDP(s, nat, &natLock, false).HandlePacket)
+	s.SetTransportProtocolHandler(icmp.ProtocolNumber4, forwarder.ICMP(s, nat, &natLock).HandlePacket)
+	n.ports = forwarder.NewPortsForwarder(s)
+
+	// DNS: the names of the gateway and the host, and for all others what
+	// the host resolves them to.
+	internal := []types.Record{{Name: "gateway", IP: net.ParseIP(GatewayIP)}, {Name: "host", IP: net.ParseIP(HostIP)}}
+	zones := []types.Zone{{Name: "containers.internal.", Records: internal}, {Name: "docker.internal.", Records: internal}}
+	at := tcpip.FullAddress{NIC: netNIC, Addr: gateway, Port: 53}
+	names, e := gonet.DialUDP(s, &at, nil, ipv4.ProtocolNumber)
+	if e != nil {
+		return fail(e)
+	}
+	n.closers = append(n.closers, names)
+	streams, e := gonet.ListenTCP(s, at, ipv4.ProtocolNumber)
+	if e != nil {
+		return fail(e)
+	}
+	n.closers = append(n.closers, streams)
+	resolver, e := dns.New(names, streams, zones)
+	if e != nil {
+		return fail(e)
+	}
+	go resolver.Serve()
+	go resolver.ServeTCP()
+
+	// DHCP: the guest's address, its gateway and its name server.
+	config := &types.Configuration{Subnet: netSubnet, GatewayIP: GatewayIP, GatewayMacAddress: netGatewayMAC, MTU: netMTU,
+		DHCPStaticLeases: map[string]string{GuestIP: netGuestMAC}}
+	pool, e := tap.NewIPPool(netSubnet)
+	if e != nil {
+		return fail(e)
+	}
+	for ip, mac := range map[string]string{GatewayIP: netGatewayMAC, GuestIP: netGuestMAC} {
+		if e := pool.Reserve(ip, mac); e != nil {
+			return fail(e)
 		}
-	}()
+	}
+	leases, e := dhcp.New(config, s, pool)
+	if e != nil {
+		return fail(e)
+	}
+	go leases.Serve()
+
+	n.stop = context.AfterFunc(parent, n.Close)
 	return n, nil
 }
 
+// Close ends the network: its services, and the connections that it made
+// for the guest.
 func (n *Network) Close() {
-	n.cancel()
-	// Wake the switch's blocking frame read so it observes cancellation.
-	n.wire.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-	n.wire.Write([]byte{0, 0, 0, 0})
-	n.wire.Close()
-	n.wg.Wait()
-	n.stack.Close()
-}
-func (n *Network) peek() []byte {
-	if n.next == nil {
-		select {
-		case n.next = <-n.frames:
-		default:
+	n.close.Do(func() {
+		if n.stop != nil {
+			n.stop()
 		}
-	}
-	return n.next
+		if n.ports != nil {
+			n.ports.Close()
+		}
+		for _, c := range n.closers {
+			c.Close()
+		}
+		n.stack.Destroy()
+	})
 }
 
-// raiseNetworkIRQ interrupts the kernel for frames that are pending, once
-// until the kernel looks at them: a kernel for several CPUs takes what is
-// pending wherever it lets interrupts in, and with an interrupt that
-// returned whenever it read the clock it would never get to the frames.
-// Only the kernel's first CPU has the network device, and calls this.
-func (m *machine) raiseNetworkIRQ() {
-	if n := m.net; n != nil && !n.told && len(n.peek()) > 0 {
-		n.told = true
-		m.raise(1 << 2)
+// The guest's Ethernet device is virtio-net (virtio 1.2, 5.1), which the
+// kernel's stock driver serves as eth0. Every packet begins with a header
+// that says what the sender left for the receiver to do.
+const (
+	netCsum      = 1 << 0  // the device takes packets whose checksum the guest did not finish
+	netGuestCsum = 1 << 1  // and the guest such packets
+	netHasMTU    = 1 << 3  // config.mtu is valid
+	netHasMAC    = 1 << 5  // config.mac is valid
+	netGuestTSO4 = 1 << 7  // the guest takes TCP segments of more than the MTU
+	netHostTSO4  = 1 << 11 // and the device does
+	netMergeRx   = 1 << 15 // a packet for the guest may span buffers
+	netHasStatus = 1 << 16 // config.status is valid
+
+	netHeaderSize = 12
+	netNeedsCsum  = 1 << 0 // the checksum at csum_start + csum_offset is the pseudo-header's
+	netDataValid  = 1 << 1 // the checksum is good: nothing to verify
+	netGSOTCPv4   = 1
+
+	netQueueSize = 256
+	netReceive   = 0
+	netTransmit  = 1
+	// netPending is how many packets wait for the guest's CPUs at most:
+	// what comes on top is lost, as on a link whose ring is full.
+	netPending = 1024
+	// netFrameMax is the largest frame: a TCP segment of 64 KiB.
+	netFrameMax = header.EthernetMinimumSize + 65535
+)
+
+// A link is the guest's Ethernet device and the stack's end of it: what the
+// guest sends is the stack's to route, and what the stack sends is copied
+// to the guest's buffers by a CPU of the guest.
+//
+// Neither end computes or verifies the checksum of a packet, which never
+// leaves this process's memory, and TCP's segments are as large as its
+// window allows in both directions, not the MTU: the stack and the guest's
+// kernel each do the work of one large packet where a wire would have them
+// do that of forty small ones.
+type link struct {
+	mac     tcpip.LinkAddress // the gateway's
+	guest   [6]byte
+	answers map[tcpip.Address]bool // whom the gateway answers ARP requests for
+
+	dispatcher atomic.Pointer[stack.NetworkDispatcher]
+
+	// features is what the guest's driver took, and 0 while there is none.
+	features atomic.Uint64
+	// tx and rx let one CPU at a time move packets each way, in their
+	// order.
+	tx, rx  sync.Mutex
+	chain   virtio.Chain // tx
+	buffers virtio.Chain // rx
+	room    [][]byte
+	used    []virtio.Used
+
+	mu      sync.Mutex
+	queues  []*virtio.Queue
+	wake    func()
+	pending []*stack.PacketBuffer
+
+	// sent is the guest's frames on their way into the stack, which a
+	// goroutine of the link's routes while the guest goes on: the stack's
+	// work for a packet is not the sending CPU's to wait for. spin has the
+	// goroutine look for the next frame for a while before it sleeps.
+	sent    chan *stack.PacketBuffer
+	done    chan struct{}
+	routing sync.WaitGroup
+	spin    bool
+}
+
+func (l *link) ID() uint32 { return virtio.IDNet }
+
+func (l *link) Features() uint64 {
+	return netCsum | netGuestCsum | netHasMTU | netHasMAC | netGuestTSO4 | netHostTSO4 | netMergeRx | netHasStatus
+}
+
+// Config is struct virtio_net_config: the address, that the link is up,
+// one pair of queues, and the MTU.
+func (l *link) Config() []byte {
+	c := make([]byte, 12)
+	copy(c, l.guest[:])
+	c[6], c[8] = 1, 1
+	binary.LittleEndian.PutUint16(c[10:], netMTU)
+	return c
+}
+
+func (l *link) Queues() []uint16 { return []uint16{netQueueSize, netQueueSize} }
+
+func (l *link) Start(features uint64, queues []*virtio.Queue, wake func()) {
+	sent, done := make(chan *stack.PacketBuffer, netQueueSize), make(chan struct{})
+	l.mu.Lock()
+	l.queues, l.wake, l.sent, l.done = queues, wake, sent, done
+	l.mu.Unlock()
+	l.features.Store(features)
+	l.routing.Add(1)
+	go l.route(sent, done)
+}
+
+func (l *link) Stop() {
+	l.features.Store(0)
+	l.mu.Lock()
+	pending, done := l.pending, l.done
+	l.queues, l.wake, l.pending, l.sent, l.done = nil, nil, nil, nil, nil
+	l.mu.Unlock()
+	if done != nil {
+		close(done)
+		l.routing.Wait()
+	}
+	for _, pkt := range pending {
+		pkt.DecRef()
 	}
 }
-func (m *machine) network(name string, s []uint64) {
-	n := m.net
-	if n == nil {
-		if name == "wasm_driver_net_init" {
-			s[0] = ^uint64(0)
-		} else {
-			s[0] = 0
+
+// route gives the stack the guest's frames, in their order.
+func (l *link) route(sent chan *stack.PacketBuffer, done chan struct{}) {
+	defer l.routing.Done()
+	for {
+		var pkt *stack.PacketBuffer
+		for start := time.Now(); l.spin && pkt == nil && time.Since(start) < spin; {
+			select {
+			case pkt = <-sent:
+			default:
+			}
 		}
+		if pkt == nil {
+			select {
+			case pkt = <-sent:
+			case <-done:
+				for {
+					select {
+					case pkt := <-sent:
+						pkt.DecRef()
+					default:
+						return
+					}
+				}
+			}
+		}
+		if d := l.dispatcher.Load(); d != nil {
+			h, _ := pkt.LinkHeader().Consume(header.EthernetMinimumSize)
+			(*d).DeliverNetworkPacket(header.Ethernet(h).Type(), pkt)
+		}
+		pkt.DecRef()
+	}
+}
+
+// Kick: the driver has packets to send, or new buffers for packets to it.
+func (l *link) Kick(i int) {
+	if i == netTransmit {
+		l.send()
+	} else {
+		l.fill()
+	}
+}
+
+// Serve is for the packets that the stack sent since a CPU last looked.
+func (l *link) Serve() { l.fill() }
+
+// send gives the stack the frames that the guest sent.
+func (l *link) send() {
+	l.tx.Lock()
+	defer l.tx.Unlock()
+	if len(l.queues) <= netTransmit {
 		return
 	}
-	switch name {
-	case "wasm_driver_net_init":
-		m.mem.Write(s[0], []byte{0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee})
-		s[0] = 0
-	case "wasm_driver_net_send":
-		n.up.Store(true)
-		frame, ok := m.mem.Read(s[0], s[1])
-		if !ok || len(frame) > 65535 {
-			s[0] = 0
-			return
+	q := l.queues[netTransmit]
+	sent := false
+	for q.Pop(&l.chain) {
+		if pkt := l.packet(l.chain.Out); pkt != nil {
+			select {
+			case l.sent <- pkt:
+			case <-l.done:
+				pkt.DecRef()
+			}
 		}
-		packet := binary.BigEndian.AppendUint32(nil, uint32(len(frame)))
-		packet = append(packet, frame...)
-		if _, err := n.wire.Write(packet); err != nil {
-			s[0] = 0
-			return
-		}
-		s[0] = s[1]
-	case "wasm_driver_net_rx_len":
-		n.told = false
-		s[0] = uint64(len(n.peek()))
-	case "wasm_driver_net_recv":
-		frame := n.peek()
-		n.next, n.told = nil, false
-		if s[0] != 0 {
-			m.mem.Write(s[0], frame[:min(uint64(len(frame)), s[1])])
-		}
-		s[0] = uint64(len(frame))
+		q.Push(l.chain.Head, 0)
+		sent = true
 	}
+	if sent {
+		q.Interrupt()
+		// What the stack answered meanwhile, such as TCP's
+		// acknowledgements, is for the CPU that sends: it need not wait
+		// for another to be woken for it.
+		l.fill()
+	}
+}
+
+// packet is one frame of the guest, after its virtio header, as a packet
+// for the stack, or nil if it is not for the gateway or for everyone. The
+// stack keeps the packet, so it is copied out of the guest's memory, which
+// the guest uses again.
+func (l *link) packet(out [][]byte) *stack.PacketBuffer {
+	size := virtio.Size(out) - netHeaderSize
+	if size < header.EthernetMinimumSize || size > netFrameMax {
+		return nil
+	}
+	view := buffer.NewViewSize(size)
+	frame := view.AsSlice()
+	virtio.Read(frame, virtio.Skip(out, netHeaderSize))
+	if to := header.Ethernet(frame).DestinationAddress(); to != l.mac && !header.IsMulticastEthernetAddress(to) {
+		view.Release()
+		return nil
+	}
+	return stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithView(view)})
+}
+
+// fill copies the packets that wait for the guest to the buffers that its
+// driver has ready, as far as these go.
+func (l *link) fill() {
+	l.rx.Lock()
+	defer l.rx.Unlock()
+	l.mu.Lock()
+	pending := l.pending
+	l.pending = nil
+	queues := l.queues
+	l.mu.Unlock()
+	if len(queues) == 0 {
+		return
+	}
+	q, features := queues[netReceive], l.features.Load()
+	done := 0
+	for ; done < len(pending); done++ {
+		if !l.receive(q, pending[done], features) {
+			break
+		}
+		pending[done].DecRef()
+	}
+	if done > 0 {
+		q.Interrupt()
+	}
+	if done < len(pending) {
+		// No buffers left: these go first when the driver has more.
+		l.mu.Lock()
+		l.pending = append(pending[done:], l.pending...)
+		l.mu.Unlock()
+	}
+}
+
+// receive copies a packet to the guest's buffers, and says false if these
+// do not hold it yet. A packet that no buffers of the guest will ever hold
+// is lost.
+func (l *link) receive(q *virtio.Queue, pkt *stack.PacketBuffer, features uint64) bool {
+	total := netHeaderSize + pkt.Size()
+	l.used, l.room = l.used[:0], l.room[:0]
+	for have := 0; have < total; {
+		if !q.Pop(&l.buffers) {
+			q.Rewind(len(l.used))
+			return false
+		}
+		n := virtio.Size(l.buffers.In)
+		l.room = append(l.room, l.buffers.In...)
+		l.used = append(l.used, virtio.Used{Head: l.buffers.Head, Len: uint32(min(n, total-have))})
+		have += n
+		if (features&netMergeRx == 0 || n == 0) && have < total {
+			// One buffer a packet, and this one is too small.
+			q.Rewind(len(l.used))
+			return true
+		}
+	}
+
+	var h [netHeaderSize]byte
+	if gso := pkt.GSOOptions; gso.Type != stack.GSONone && gso.NeedsCsum {
+		// TCP left the checksum to the receiver, and the segment as long
+		// as its window allowed.
+		h[0] = netNeedsCsum
+		binary.LittleEndian.PutUint16(h[6:], header.EthernetMinimumSize+gso.L3HdrLen)
+		binary.LittleEndian.PutUint16(h[8:], gso.CsumOffset)
+		if pkt.Data().Size() > int(gso.MSS) {
+			h[1] = netGSOTCPv4
+			binary.LittleEndian.PutUint16(h[2:], uint16(pkt.HeaderSize()))
+			binary.LittleEndian.PutUint16(h[4:], gso.MSS)
+		}
+	} else if features&netGuestCsum != 0 {
+		h[0] = netDataValid
+	}
+	binary.LittleEndian.PutUint16(h[10:], uint16(len(l.used)))
+
+	room := l.room
+	write := func(p []byte) { room = virtio.Skip(room, virtio.Write(room, p)) }
+	write(h[:])
+	for _, b := range pkt.AsSlices() {
+		write(b)
+	}
+	q.PushAll(l.used)
+	return true
+}
+
+// The stack's end.
+
+func (l *link) Attach(d stack.NetworkDispatcher) {
+	if d == nil {
+		l.dispatcher.Store(nil)
+		return
+	}
+	l.dispatcher.Store(&d)
+}
+
+func (l *link) IsAttached() bool                        { return l.dispatcher.Load() != nil }
+func (l *link) MTU() uint32                             { return netMTU }
+func (l *link) SetMTU(uint32)                           {}
+func (l *link) MaxHeaderLength() uint16                 { return header.EthernetMinimumSize }
+func (l *link) LinkAddress() tcpip.LinkAddress          { return l.mac }
+func (l *link) SetLinkAddress(tcpip.LinkAddress)        {}
+func (l *link) ARPHardwareType() header.ARPHardwareType { return header.ARPHardwareEther }
+func (l *link) AddHeader(*stack.PacketBuffer)           {}
+func (l *link) ParseHeader(*stack.PacketBuffer) bool    { return true }
+func (l *link) Wait()                                   {}
+func (l *link) Close()                                  {}
+func (l *link) SetOnCloseAction(func())                 {}
+
+// Capabilities: the stack finds the guest's Ethernet address by ARP, does
+// not verify the checksums of what the guest sent, and, with a guest that
+// takes it so, does not compute those of what it sends.
+func (l *link) Capabilities() stack.LinkEndpointCapabilities {
+	c := stack.CapabilityResolutionRequired | stack.CapabilityRXChecksumOffload
+	if l.features.Load()&netGuestCsum != 0 {
+		c |= stack.CapabilityTXChecksumOffload
+	}
+	return c
+}
+
+// GSOMaxSize is the longest packet that TCP makes of what it has to send.
+func (l *link) GSOMaxSize() uint32 { return 65535 }
+
+// SupportedGSO: with a guest that takes them, TCP sends segments of more
+// than the MTU, which the guest's kernel takes for as many small ones that
+// were put together on their way.
+func (l *link) SupportedGSO() stack.SupportedGSO {
+	const needed = netGuestCsum | netGuestTSO4 | netMergeRx
+	if l.features.Load()&needed == needed {
+		return stack.HostGSOSupported
+	}
+	return stack.GSONotSupported
+}
+
+// WritePackets takes the stack's packets for the guest. They wait for a CPU
+// of the guest, which copies them to the guest's memory (fill).
+func (l *link) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	l.mu.Lock()
+	was := len(l.pending)
+	for _, pkt := range pkts.AsSlice() {
+		if l.wake == nil || len(l.pending) >= netPending || !l.frame(pkt) {
+			continue
+		}
+		l.pending = append(l.pending, pkt.IncRef())
+	}
+	wake := l.wake
+	queued := was == 0 && len(l.pending) > 0
+	l.mu.Unlock()
+	if queued && wake != nil {
+		wake()
+	}
+	return pkts.Len(), nil
+}
+
+// frame makes an Ethernet frame of a packet, and says false for one that is
+// not to be sent: the gateway answers ARP requests for its own addresses
+// and not, as a stack that takes every address for its own would, for all.
+func (l *link) frame(pkt *stack.PacketBuffer) bool {
+	if pkt.NetworkProtocolNumber == arp.ProtocolNumber {
+		if h := header.ARP(pkt.NetworkHeader().Slice()); h.IsValid() && h.Op() == header.ARPReply &&
+			!l.answers[tcpip.AddrFromSlice(h.ProtocolAddressSender())] {
+			return false
+		}
+	}
+	from := l.mac
+	if a := pkt.EgressRoute.LocalLinkAddress; a != "" {
+		from = a
+	}
+	eth := header.Ethernet(pkt.LinkHeader().Push(header.EthernetMinimumSize))
+	eth.Encode(&header.EthernetFields{Type: pkt.NetworkProtocolNumber, SrcAddr: from, DstAddr: pkt.EgressRoute.RemoteLinkAddress})
+	return true
 }

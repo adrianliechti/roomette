@@ -59,12 +59,12 @@ func TestChecksums(t *testing.T) {
 	script := `#!/bin/busybox sh
 B=/bin/busybox
 $B mount -t devtmpfs dev /dev
-$B mount -t ext4 /dev/wda /mnt || echo MOUNT-FAILED
+$B mount -t ext4 /dev/vda /mnt || echo MOUNT-FAILED
 $B mkdir /mnt/d
 i=0; while [ $i -lt 200 ]; do $B head -c 5000 /dev/zero > /mnt/d/f$i; i=$((i+1)); done
 $B sync
 $B umount /mnt
-$B mount -t ext4 /dev/wda /mnt || echo REMOUNT-FAILED
+$B mount -t ext4 /dev/vda /mnt || echo REMOUNT-FAILED
 echo "files: $($B ls /mnt/d | $B wc -l)"
 $B umount /mnt
 $B dmesg | $B grep -i -E "checksum|csum|EXT4-fs error|JBD2.*error" && echo CHECKSUM-ERRORS

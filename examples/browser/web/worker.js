@@ -86,7 +86,7 @@ onmessage = async (e) => {
   }
 };
 
-async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", jit = true, hot = 0, spec = -1, options = {} }) {
+async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, options = {} }) {
   if (!Number.isInteger(memoryMiB) || memoryMiB < LEAST_MIB || memoryMiB > MOST_MIB) {
     throw new Error(`memory of ${memoryMiB} MiB: it must be from ${LEAST_MIB} to ${MOST_MIB}`);
   }
@@ -98,6 +98,8 @@ async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", ji
 
   const kernel = await WebAssembly.compileStreaming(fetch("roomette.wasm"));
   const initrd = new Uint8Array(WebAssembly.Module.customSections(kernel, "roomette.initrd")[0]);
+  // The kernel's own command line, unless the page has another.
+  cmdline ||= new TextDecoder().decode(WebAssembly.Module.customSections(kernel, "roomette.cmdline")[0]);
   const pages = memoryMiB * 16; // of 64 KiB
   memory = new WebAssembly.Memory({ initial: pages, maximum: pages });
   view = new Uint8Array(memory.buffer);
@@ -324,32 +326,19 @@ async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", ji
   const zero = { i32: () => 0, i64: () => 0n, void: () => {} };
   const roomette = {
     wasm_switch_to: switchTo,
-    wasm_snapshot_point: zero.i32,
     wasm_dump_stacktrace: (buf) => { bytes()[num(buf)] = 0; },
     wasm_driver_console_size: () => (24 << 16) | 80,
-    wasm_driver_block_info: () => ENODEV,
-    wasm_driver_block_reap: zero.i64,
-    wasm_driver_block_submit: zero.i32,
-    wasm_driver_net_init: () => -1n,
-    wasm_driver_net_rx_len: zero.i64,
-    wasm_driver_net_recv: zero.i64,
-    wasm_driver_net_send: zero.i64,
-    wasm_driver_shm_init: () => ENODEV,
-    wasm_driver_shm_request: zero.i32,
-    wasm_driver_shm_reply: zero.void,
-    wasm_driver_shm_detach: zero.void,
-    wasm_driver_shm_attach: zero.void,
-    wasm_driver_input_init: () => BigInt(ENODEV),
-    wasm_driver_input_read: zero.i64,
-    wasm_driver_input_state: zero.void,
-    wasm_driver_sound_init: () => BigInt(ENODEV),
-    wasm_driver_sound_event: zero.void,
-    wasm_driver_sound_write: zero.i64,
-    wasm_driver_vsock_init: () => ENODEV,
-    wasm_driver_vsock_send: zero.i32,
-    wasm_driver_vsock_rx_len: zero.i32,
-    wasm_driver_vsock_recv: zero.i32,
-    wasm_driver_vsock_keep: zero.i32,
+    // No virtio devices: the kernel asks for the first and makes none of
+    // the transport's other calls.
+    wasm_driver_virtio_init: () => ENODEV,
+    wasm_driver_virtio_features: zero.i64,
+    wasm_driver_virtio_set_features: zero.i32,
+    wasm_driver_virtio_config: zero.void,
+    wasm_driver_virtio_status: zero.void,
+    wasm_driver_virtio_queue_max: zero.i32,
+    wasm_driver_virtio_queue_set: zero.i32,
+    wasm_driver_virtio_notify: zero.void,
+    wasm_driver_virtio_interrupt: zero.i32,
     // The guest CPU: cpu.wasm. Addresses fit in a Number; what may not
     // travels as a decimal string.
     cpu_run: (c, regs) => (jit ? jitRun(0, num(c), num(regs)) : cpu.run(num(c), num(regs))),

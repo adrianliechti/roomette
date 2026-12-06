@@ -1,0 +1,214 @@
+package virtiofs
+
+import (
+	"encoding/binary"
+	"time"
+)
+
+// The FUSE protocol, as include/uapi/linux/fuse.h has it. The server speaks
+// 7.38: what came after is the pass-through of files to the kernel's own and
+// statx, neither of which a host across a virtqueue has a use for.
+const (
+	protocolMajor = 7
+	protocolMinor = 38
+)
+
+// The operations.
+const (
+	opLookup      = 1
+	opForget      = 2
+	opGetattr     = 3
+	opSetattr     = 4
+	opReadlink    = 5
+	opSymlink     = 6
+	opMknod       = 8
+	opMkdir       = 9
+	opUnlink      = 10
+	opRmdir       = 11
+	opRename      = 12
+	opLink        = 13
+	opOpen        = 14
+	opRead        = 15
+	opWrite       = 16
+	opStatfs      = 17
+	opRelease     = 18
+	opFsync       = 20
+	opInit        = 26
+	opOpendir     = 27
+	opReaddir     = 28
+	opReleasedir  = 29
+	opFsyncdir    = 30
+	opCreate      = 35
+	opDestroy     = 38
+	opBatchForget = 42
+	opReaddirplus = 44
+	opRename2     = 45
+)
+
+// The sizes of the protocol's structures.
+const (
+	inHeaderSize  = 40
+	outHeaderSize = 16
+	attrSize      = 88
+	entryOutSize  = 40 + attrSize
+	attrOutSize   = 16 + attrSize
+	openOutSize   = 16
+	writeInSize   = 40
+	initOutSize   = 64
+	statfsSize    = 80
+	direntSize    = 24
+)
+
+// The flags of INIT that the server answers with.
+const (
+	initAsyncRead       = 1 << 0  // reads of one file at several offsets at once
+	initAtomicTrunc     = 1 << 3  // O_TRUNC is OPEN's to do
+	initBigWrites       = 1 << 5  // writes of more than a page
+	initAutoInval       = 1 << 12 // cached data goes when the file's time or size changed
+	initReaddirplus     = 1 << 13
+	initReaddirplusAuto = 1 << 14 // READDIRPLUS only where it is likely to pay
+	initAsyncDIO        = 1 << 15
+	initParallelDirops  = 1 << 18 // lookups and reads of one directory at once
+	initMaxPages        = 1 << 22
+	initCacheSymlinks   = 1 << 23
+)
+
+// What the server tells the kernel of its limits: a request reads or writes
+// up to 1 MiB, which is 256 pages, and so a request has up to 258 buffers.
+const (
+	maxPages  = 256
+	maxWrite  = maxPages << 12
+	readAhead = maxWrite
+)
+
+// The bits of SETATTR's valid, GETATTR's flags and OPEN's answer.
+const (
+	setMode     = 1 << 0
+	setUID      = 1 << 1
+	setGID      = 1 << 2
+	setSize     = 1 << 3
+	setAtime    = 1 << 4
+	setMtime    = 1 << 5
+	setHandle   = 1 << 6
+	setAtimeNow = 1 << 7
+	setMtimeNow = 1 << 8
+
+	// A write of pages that the kernel had of a mapped file, not of what
+	// a program writes now.
+	writeCache = 1 << 0
+
+	// The pages that the kernel has of a file stay over an open: they go
+	// when the file's time or size says that it changed (initAutoInval).
+	openKeepCache = 1 << 1
+)
+
+// unknownIno is the number in a directory's entry for a file whose number
+// the FS does not say: not 0, which is an entry that is not there.
+const unknownIno = 0xffffffff
+
+var le = binary.LittleEndian
+
+// An inHeader is what a request begins with.
+type inHeader struct {
+	length, opcode uint32
+	unique, node   uint64
+	uid, gid       uint32
+}
+
+func (h *inHeader) decode(b []byte) {
+	h.length = le.Uint32(b)
+	h.opcode = le.Uint32(b[4:])
+	h.unique = le.Uint64(b[8:])
+	h.node = le.Uint64(b[16:])
+	h.uid = le.Uint32(b[24:])
+	h.gid = le.Uint32(b[28:])
+}
+
+// split is a duration as the seconds and nanoseconds for which an answer
+// holds.
+func split(d time.Duration) (uint64, uint32) {
+	if d <= 0 {
+		return 0, 0
+	}
+	return uint64(d / time.Second), uint32(d % time.Second)
+}
+
+// clock is a time as the seconds and nanoseconds of a file's.
+func clock(t time.Time) (uint64, uint32) {
+	if t.IsZero() {
+		return 0, 0
+	}
+	return uint64(t.Unix()), uint32(t.Nanosecond())
+}
+
+// putAttr stores a fuse_attr, with ino for a file whose FS has no numbers.
+func putAttr(b []byte, a *Attr, ino uint64) {
+	if a.Ino != 0 {
+		ino = a.Ino
+	}
+	blocks, nlink := a.Blocks, a.Nlink
+	if blocks == 0 {
+		blocks = (a.Size + 511) / 512
+	}
+	if nlink == 0 {
+		nlink = 1
+	}
+	le.PutUint64(b, ino)
+	le.PutUint64(b[8:], a.Size)
+	le.PutUint64(b[16:], blocks)
+	as, an := clock(a.Atime)
+	ms, mn := clock(a.Mtime)
+	cs, cn := clock(a.Ctime)
+	le.PutUint64(b[24:], as)
+	le.PutUint64(b[32:], ms)
+	le.PutUint64(b[40:], cs)
+	le.PutUint32(b[48:], an)
+	le.PutUint32(b[52:], mn)
+	le.PutUint32(b[56:], cn)
+	le.PutUint32(b[60:], a.Mode)
+	le.PutUint32(b[64:], nlink)
+	le.PutUint32(b[68:], a.UID)
+	le.PutUint32(b[72:], a.GID)
+	le.PutUint32(b[76:], a.Rdev)
+	le.PutUint32(b[80:], 4096) // the block size of the file's I/O
+	le.PutUint32(b[84:], 0)
+}
+
+// putEntry stores a fuse_entry_out: a name is the node id, and that and
+// the attributes hold for valid.
+func putEntry(b []byte, id uint64, a *Attr, valid time.Duration) {
+	s, n := split(valid)
+	le.PutUint64(b, id)
+	le.PutUint64(b[8:], 0) // the generation: an id names one file for good
+	le.PutUint64(b[16:], s)
+	le.PutUint64(b[24:], s)
+	le.PutUint32(b[32:], n)
+	le.PutUint32(b[36:], n)
+	putAttr(b[40:], a, id)
+}
+
+// putAttrOut stores a fuse_attr_out.
+func putAttrOut(b []byte, id uint64, a *Attr, valid time.Duration) {
+	s, n := split(valid)
+	le.PutUint64(b, s)
+	le.PutUint32(b[8:], n)
+	le.PutUint32(b[12:], 0)
+	putAttr(b[16:], a, id)
+}
+
+// appendDirent adds a fuse_dirent to b, which has room for limit bytes, and
+// says whether it fit. next is the offset to go on from after the entry.
+func appendDirent(b []byte, limit int, name string, ino, next uint64, mode uint32) ([]byte, bool) {
+	size := (direntSize + len(name) + 7) &^ 7
+	if len(b)+size > limit {
+		return b, false
+	}
+	at := len(b)
+	b = append(b, make([]byte, size)...)
+	le.PutUint64(b[at:], ino)
+	le.PutUint64(b[at+8:], next)
+	le.PutUint32(b[at+16:], uint32(len(name)))
+	le.PutUint32(b[at+20:], mode&ModeType>>12)
+	copy(b[at+direntSize:], name)
+	return b, true
+}

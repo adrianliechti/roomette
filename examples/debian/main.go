@@ -8,8 +8,9 @@
 //
 // The first run downloads the Debian image of mola
 // (github.com/adrianliechti/mola, about 40 MB) to the user cache directory,
-// which also keeps the compiled kernel. Changes to the root file system
-// persist there on a data disk.
+// which also keeps the compiled kernel. The image stays compressed there:
+// package zdisk gives the guest the parts that it reads. Changes to the root
+// file system persist on a data disk in the same directory.
 package main
 
 import (
@@ -25,14 +26,15 @@ import (
 	"strings"
 
 	"github.com/adrianliechti/roomette"
+	"github.com/adrianliechti/roomette/zdisk"
 )
 
 // The kernel's own /init mounts the disk labelled kwroot as a read-only root,
 // overlays the disk labelled kwdata for changes, and then runs kw-init as
 // PID 1. The initramfs, with the files added below, stays at /run/kw-lower.
+// rc sets up what Debian's programs expect, the network among it.
 const initScript = `#!/bin/sh
 /usr/lib/kw/rc
-/usr/lib/kw/net
 status=0
 sh /run/kw-lower/command || status=$?
 /usr/lib/kw/shutdown
@@ -67,25 +69,37 @@ func run(ctx context.Context, args []string, memory int64) error {
 	}
 	dir := filepath.Join(cache, "roomette")
 
-	image, err := debianImage(ctx, dir)
+	path, err := debianImage(ctx, dir)
 	if err != nil {
 		return err
 	}
-	root, err := openDisk(image, true)
+	compressed, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	defer root.File.Close()
+	defer compressed.Close()
+	info, err := compressed.Stat()
+	if err != nil {
+		return err
+	}
+	image, err := zdisk.Open(compressed, info.Size())
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	root := roomette.Disk{Image: image, Size: image.Size()}
 
-	path, err := dataDisk(dir)
+	if path, err = dataDisk(dir); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}
-	data, err := openDisk(path, false)
-	if err != nil {
+	defer file.Close()
+	if info, err = file.Stat(); err != nil {
 		return err
 	}
-	defer data.File.Close()
+	data := roomette.Disk{File: file, Size: info.Size()}
 
 	network, err := roomette.NewNetwork(ctx)
 	if err != nil {
@@ -110,34 +124,16 @@ func run(ctx context.Context, args []string, memory int64) error {
 	})
 }
 
-// openDisk attaches a file as a block device of whole 512-byte sectors.
-func openDisk(path string, readOnly bool) (roomette.Disk, error) {
-	mode := os.O_RDWR
-	if readOnly {
-		mode = os.O_RDONLY
-	}
-	f, err := os.OpenFile(path, mode, 0)
-	if err != nil {
-		return roomette.Disk{}, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return roomette.Disk{}, err
-	}
-	return roomette.Disk{File: f, Size: info.Size(), ReadOnly: readOnly}, nil
-}
-
-// debianImage returns the debian.erofs that mola builds for Roomette, which
-// the first run downloads from mola's main branch. Delete the file to fetch
-// the current one.
+// debianImage returns the compressed debian.erofs that mola builds for
+// Roomette, which the first run downloads from mola's main branch. Delete
+// the file to fetch the current one.
 func debianImage(ctx context.Context, dir string) (string, error) {
-	path := filepath.Join(dir, "debian.erofs")
+	path := filepath.Join(dir, "debian.erofs.zst")
 	if _, err := os.Stat(path); err == nil {
 		return path, nil
 	}
 	fmt.Fprintln(os.Stderr, "Downloading Debian from mola")
-	const url = "https://raw.githubusercontent.com/adrianliechti/mola/main/shell/assets/debian.erofs"
+	const url = "https://raw.githubusercontent.com/adrianliechti/mola/main/shell/assets/debian.erofs.zst"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", err

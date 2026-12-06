@@ -1,0 +1,22 @@
+//go:build !linux && !darwin && !windows
+
+package virtiofs
+
+import "io/fs"
+
+const (
+	openNoWait    = 0
+	openDirectory = 0
+)
+
+// badName says whether the host has no file of a name.
+func badName(string) bool { return false }
+
+// hostAttr adds what the host says of a file beyond what Go's FileInfo
+// has: nothing that this package knows how to ask this host for.
+func hostAttr(fs.FileInfo, *Attr) {}
+
+// hostStatFS is a file system of a size that no program finds too small.
+func hostStatFS(string) (StatFS, error) {
+	return StatFS{Blocks: 1 << 28, BlocksFree: 1 << 27, BlocksAvailable: 1 << 27}, nil
+}

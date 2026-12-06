@@ -1,0 +1,2245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sun, 6 Dec 2026 12:00:00 +0000
+Subject: [PATCH] wasm: no snapshots, profiler or host-requested sync
+
+Three services of the port that are a host's to ask for, and that
+Roomette's hosts do not ask for:
+
+- Parking and snapshots (park.c, kwparkd, /proc/kwpark, kw_resume and
+  kw_secondary_resume, wasm_snapshot_point(), WASM_IRQ_SNAPSHOT and
+  WASM_IRQ_DROP_CACHES): bringing every task to a point where its state
+  is in memory, for the host to save the memory and start it again in
+  another instance.
+- The profiler (prof.c, asm/kwprof.h, WASM_IRQ_PROFILE): samples of the
+  guest's program counter in a ring that the host reads.
+- The sync that the host asks for before it may lose the session
+  (sync.c, WASM_IRQ_SYNC).
+
+Without them the series needs neither the park points in the kernel's
+threads, nor drop_caches() for callers in the kernel, nor the RNG's reseed
+after a restore. The interrupt numbers of these and of the drivers that
+went before them are gone; the timer, the console and virtio keep theirs.
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -67,12 +67,8 @@ config SMP
+ 	  Build a kernel that runs on as many CPUs as the host offers
+ 	  (wasm_cpu_count(), at most NR_CPUS). Needs a host that starts one
+ 	  worker per CPU and kwemu built with atomics
+-	  (zig build -Dkwemu-atomics=true). Parking and snapshots
+-	  (KW_PARK) work on SMP too; a snapshot restores only with the
+-	  CPU count it was saved with.
++	  (zig build -Dkwemu-atomics=true).
+ 
+-# Parking every task on demand (arch/wasm/kernel/park.c, linux/kw_park.h),
+-# and the snapshots built on it (kernel.md, Parking).
+ config WASM_X86
+ 	bool "x86-64 user space beside arm64"
+ 	default y
+@@ -83,9 +79,6 @@ config WASM_X86
+ 	  get the x86-64 syscall table, signal frames and registers;
+ 	  arm64 tasks are unchanged.
+ 
+-config KW_PARK
+-	def_bool y
+-
+ config 64BIT
+ 	def_bool y
+ 
+diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
+--- a/arch/wasm/include/asm/irq.h
++++ b/arch/wasm/include/asm/irq.h
+@@ -5,18 +5,11 @@
+ 
+ #define NR_IRQS 32
+ 
++/* The host's interrupts keep the numbers that they had among those of the
++ * drivers and services that are gone. */
+ #define WASM_IRQ_TIMER			0	/* kernel-internal clockevent */
+ #define WASM_IRQ_CONSOLE		1	/* host: console input pending */
+-#define WASM_IRQ_NET			2	/* host: network frames queued */
+-#define WASM_IRQ_BLOCK			3	/* host: kwblk completions */
+-#define WASM_IRQ_SYNC			4	/* host: write back all filesystems */
+-#define WASM_IRQ_INPUT			5	/* host: kwinput events queued */
+-#define WASM_IRQ_VSOCK			6	/* host: kwvsock packets queued, or room again */
+-#define WASM_IRQ_SHM			7	/* host: kwshm requests queued */
+-#define WASM_IRQ_SNAPSHOT		8	/* host: park every task, then wasm_snapshot_point() */
+-#define WASM_IRQ_PROFILE		9	/* host: take a time sample (prof.c), set in every CPU's word */
+ #define WASM_IRQ_VIRTIO			10	/* host: kwvirtio used buffers or a config change */
+-#define WASM_IRQ_DROP_CACHES		11	/* host: with WASM_IRQ_SNAPSHOT, drop the caches first (park.c) */
+ 
+ /*
+  * SMP: inter-processor interrupts are bits of the target CPU's pending word
+diff --git a/arch/wasm/include/asm/kwprof.h b/arch/wasm/include/asm/kwprof.h
+deleted file mode 100644
+--- a/arch/wasm/include/asm/kwprof.h
++++ /dev/null
+@@ -1,106 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-only */
+-/*
+- * Guest PC sampling for the host (prof.c; host js/core/profile.ts). The
+- * host reads struct kw_prof (the exported symbol kw_prof) by the offsets
+- * below, and the names of the files samples refer to at kw_prof.files, and
+- * writes only `flags`, `insn_period` and each ring's `tail`.
+- */
+-
+-#ifndef _ASM_WASM_KWPROF_H
+-#define _ASM_WASM_KWPROF_H
+-
+-#include <linux/cache.h>
+-#include <linux/compiler.h>
+-#include <linux/types.h>
+-
+-/* The layout below; the host refuses another. */
+-#define KW_PROF_VERSION		2
+-/* Samples per CPU ring (a power of two). */
+-#define KW_PROF_RING		512
+-/* Files with a name in kw_prof.files, and the bytes of each name (with the NUL). */
+-#define KW_PROF_FILES		512
+-#define KW_PROF_PATH		128
+-
+-/* kw_prof.flags (host): what to sample. */
+-#define KW_PROF_TIME		1	/* on WASM_IRQ_PROFILE, which the host sets */
+-#define KW_PROF_INSNS		2	/* every insn_period user instructions of a CPU */
+-
+-/* kw_prof_sample.kind */
+-#define KW_PROF_USER		1	/* time: user code at pc, after block */
+-#define KW_PROF_KERNEL		2	/* time: in the kernel (pc: the task's user pc, or 0) */
+-#define KW_PROF_IDLE		3	/* time: the idle task */
+-#define KW_PROF_INSN		4	/* instructions: pc is the next one to retire */
+-
+-/*
+- * kw_prof_sample.file, for KW_PROF_USER and KW_PROF_INSN: what backs the
+- * sample's address (`block` if set, else `pc`). 1..KW_PROF_FILES: a file,
+- * whose name is kw_prof.files[file - 1] and `off` the address's offset in
+- * it (stable across processes, whatever ASLR did); else one of these.
+- */
+-#define KW_PROF_FILE_ANON	0		/* anonymous memory (a JIT's code, [vdso]): pc only */
+-#define KW_PROF_FILE_FULL	0xfffffffe	/* a file, but every name slot is taken */
+-#define KW_PROF_FILE_UNKNOWN	0xffffffff	/* not looked up (other kinds), no VMA, or mmap_lock busy */
+-
+-struct kw_prof_sample {
+-	u64 pc;
+-	u64 block;	/* KW_PROF_USER: start pc of the block that ran before, 0 if unknown */
+-	u64 icount;	/* the CPU's retired user instructions */
+-	u32 pid;	/* the thread */
+-	u32 tgid;
+-	u16 cpu;
+-	u8 kind;
+-	u8 tier;	/* KW_PROF_USER: how kwemu saw the stop (kw_debug_last_stop) */
+-	u32 file;	/* KW_PROF_FILE_* or a file id (above) */
+-	char comm[16];
+-	u64 off;	/* a file id: the file offset of the sample's address */
+-};
+-
+-struct kw_prof_ring {
+-	u32 head;	/* the CPU's next sample (release) */
+-	u32 dropped;	/* samples that found the ring full */
+-	u32 _pad0[6];
+-	u32 tail;	/* the host's next sample to read */
+-	u32 _pad1[7];
+-	struct kw_prof_sample s[KW_PROF_RING];
+-};
+-
+-struct kw_prof {
+-	u32 version;
+-	u32 flags;
+-	u64 insn_period;
+-	u32 nr_rings;
+-	u32 ring_size;
+-	u32 rec_size;
+-	u32 ring_stride;
+-	u32 rings_off;
+-	u32 irq_bit;
+-	/* Address of the names, char[max_files][path_size] (filled at boot). */
+-	u32 files;
+-	u32 max_files;
+-	u32 path_size;
+-	/* Names written (release): file ids 1..nr_files have one. */
+-	u32 nr_files;
+-	/* Each possible CPU's word of pending interrupts (filled at boot). */
+-	u32 irq_word[NR_CPUS];
+-	struct kw_prof_ring rings[NR_CPUS] ____cacheline_aligned;
+-};
+-
+-struct kw_cpu;
+-struct pt_regs;
+-
+-extern struct kw_prof kw_prof;
+-
+-static __always_inline bool kw_prof_active(void)
+-{
+-	return READ_ONCE(kw_prof.flags) != 0;
+-}
+-
+-/* user_mode_loop() around kw_run() while kw_prof_active() (traps.c). */
+-u64 kw_prof_enter(struct kw_cpu *cpu);
+-bool kw_prof_leave(struct kw_cpu *cpu, struct pt_regs *regs, unsigned int ev, u64 rest);
+-/* WASM_IRQ_PROFILE taken (irq.c), with the frame it interrupted. */
+-void kw_prof_tick(struct pt_regs *regs);
+-/* do_user_interrupt() after the interrupts (traps.c): record a user time sample. */
+-void kw_prof_user_tick(void);
+-
+-#endif /* _ASM_WASM_KWPROF_H */
+diff --git a/arch/wasm/include/asm/park.h b/arch/wasm/include/asm/park.h
+deleted file mode 100644
+--- a/arch/wasm/include/asm/park.h
++++ /dev/null
+@@ -1,77 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-only */
+-
+-#ifndef _ASM_WASM_PARK_H
+-#define _ASM_WASM_PARK_H
+-
+-#include <linux/compiler.h>
+-#include <linux/linkage.h>
+-#include <linux/types.h>
+-
+-/*
+- * thread_struct.park_state. A task that is still KW_PARK_PARKED when it
+- * starts on a fresh stack was woken after a restore before kwparkd resumed
+- * everything (park.c, kw_park_resume()).
+- */
+-#define KW_PARK_NONE		0
+-#define KW_PARK_PARKED		1	/* asleep in kw_park_self(), stack not needed */
+-#define KW_PARK_RESUMING	2	/* resumes in kw_park_resume() on a fresh stack */
+-
+-struct task_struct;
+-
+-#ifdef CONFIG_SMP
+-/* How long an idle CPU waits at most while kw_park_final is set (irq.c). */
+-#define KW_PARK_POLL_NS		1000000
+-#endif
+-
+-#ifdef CONFIG_KW_PARK
+-/* Set while user tasks are asked to park at the top of user_mode_loop(). */
+-extern int kw_park_users;
+-/* Set once every task but the idle tasks is parked: arch_cpu_idle() finishes. */
+-extern int kw_park_final;
+-
+-/* Request a park cycle (any context). */
+-void kw_park_request(void);
+-/* user_mode_loop(), interrupts disabled: park this user task. */
+-void kw_park_user(void);
+-/* __ret_from_fork() of a task whose park_state is not KW_PARK_NONE. */
+-void __noreturn kw_park_resume(struct task_struct *prev);
+-/* kw_resume (entry.S): a restored snapshot starts here, on CPU 0. */
+-asmlinkage void __noreturn __kw_resume(void);
+-#ifdef CONFIG_SMP
+-/*
+- * arch_cpu_idle(), interrupts off, once kw_park_final is set: the
+- * rendezvous (CPU 0 leads, the others are held). False: wait in the idle
+- * path (at most KW_PARK_POLL_NS) and come back.
+- */
+-bool kw_park_rendezvous(void);
+-/*
+- * kw_secondary_resume (entry.S, smp.c): another CPU of a restored snapshot,
+- * started again by __kw_resume(), runs its idle task on from here.
+- */
+-void __noreturn kw_park_cpu_resume(unsigned int cpu);
+-#else
+-/* arch_cpu_idle(), within irqentry_enter(), once kw_park_final is set. */
+-void kw_park_idle(void);
+-#endif
+-#else
+-static const int kw_park_users;
+-static const int kw_park_final;
+-static inline void kw_park_user(void)
+-{
+-}
+-
+-static inline void kw_park_resume(struct task_struct *prev)
+-{
+-}
+-
+-static inline void kw_park_idle(void)
+-{
+-}
+-
+-static inline bool kw_park_rendezvous(void)
+-{
+-	return true;
+-}
+-#endif
+-
+-#endif /* _ASM_WASM_PARK_H */
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -69,10 +69,6 @@ struct thread_struct {
+ #endif
+ 	int (*fn)(void *);	/* kernel thread entry (until first run) */
+ 	void *fn_arg;
+-	/* Parking (kernel/park.c): how the task resumes on a fresh stack. */
+-	int (*park_fn)(void *);	/* kernel thread: re-enters its loop */
+-	void *park_arg;
+-	int park_state;		/* KW_PARK_* (asm/park.h) */
+ #ifdef CONFIG_SMP
+ 	/* The CPU whose host thread holds the task's wasm stack (process.c). */
+ 	int stack_cpu;
+diff --git a/arch/wasm/include/asm/smp.h b/arch/wasm/include/asm/smp.h
+--- a/arch/wasm/include/asm/smp.h
++++ b/arch/wasm/include/asm/smp.h
+@@ -42,12 +42,6 @@ static inline void arch_csd_unlocked(unsigned int *flags)
+ void __init kw_smp_init_cpus(void);
+ /* kw_secondary_entry (entry.S): a secondary CPU's idle task starts here. */
+ asmlinkage void __noreturn kw_secondary_start(void);
+-/* kw_secondary_resume (entry.S): the same CPU in a restored snapshot. */
+-asmlinkage void __noreturn kw_secondary_restart(void);
+-/* A restored snapshot (park.c): forget every CPU's stacks to drop (process.c). */
+-void kw_stack_drops_reset(void);
+-/* ... and every other CPU's pending interrupts (irq.c). */
+-void kw_irq_words_reset(void);
+ #else
+ static inline void kw_smp_init_cpus(void)
+ {
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -53,19 +53,6 @@ void __init wasm_load_initrd(void);
+ void wasm_dump_stacktrace(char *buffer, unsigned long max_size)
+ 	__roomette_import(wasm_dump_stacktrace);
+ 
+-/*
+- * A snapshot the host asked for (WASM_IRQ_SNAPSHOT) reached its end:
+- * result 0 means every task is parked and this is the consistent point
+- * (park.c), where the host copies the memory during the call; otherwise
+- * it is the error, with @blocker naming the task that did not park. At
+- * the consistent point, @free_map (or NULL) has a bit set for each free
+- * pfn below @free_bits, pages the host may leave out (they restore as
+- * zeros). The host returns 0 if it saved the snapshot, or a negative errno.
+- */
+-int wasm_snapshot_point(int result, const char *blocker,
+-			const unsigned long *free_map, unsigned long free_bits)
+-	__roomette_import(wasm_snapshot_point);
+-
+ /*
+  * Console window size, rows << 16 | cols, or 0 if unknown. hvc_wasm reads it
+  * when the tty is opened and on each input poll; the host raises
+@@ -100,10 +87,8 @@ int wasm_cpu_count(void)
+ /*
+  * Start CPU @cpu: the host creates another instance of this module on the
+  * same memory, in its own thread (a worker), and calls the export
+- * kw_secondary_entry(@idle) there, or kw_secondary_resume(@idle) in a
+- * restored snapshot (the host knows it restored one). Returns 0, or a
+- * negative errno if it cannot. Called on CPU 0 from __cpu_up(), and from
+- * __kw_resume() for each CPU that was online (park.c).
++ * kw_secondary_entry(@idle) there. Returns 0, or a negative errno if it
++ * cannot. Called on CPU 0 from __cpu_up().
+  */
+ int wasm_cpu_start(int cpu, struct task_struct *idle)
+ 	__roomette_import(wasm_cpu_start);
+diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
+--- a/arch/wasm/kernel/Makefile
++++ b/arch/wasm/kernel/Makefile
+@@ -7,16 +7,13 @@ obj-y += entry.o
+ obj-y += head.o
+ obj-y += irq.o
+ obj-y += irqflags.o
+-obj-$(CONFIG_KW_PARK) += park.o
+ obj-y += process.o
+-obj-y += prof.o
+ obj-y += ptrace.o
+ obj-y += random.o
+ obj-y += reboot.o
+ obj-y += setup.o
+ obj-$(CONFIG_SMP) += smp.o wait.o
+ obj-y += signal.o
+-obj-y += sync.o
+ obj-y += sys.o
+ obj-y += syscall_table.o
+ obj-y += time.o
+diff --git a/arch/wasm/kernel/entry.S b/arch/wasm/kernel/entry.S
+--- a/arch/wasm/kernel/entry.S
++++ b/arch/wasm/kernel/entry.S
+@@ -64,34 +64,6 @@ wasm_arch_switch:
+ 	local.get 5
+ 	end_function
+ 
+-#ifdef CONFIG_KW_PARK
+-/*
+- * kw_resume(): entry point of a restored snapshot, called by the host on a
+- * fresh Wasm stack (JSPI "promising" export) instead of _start, after it
+- * copied the saved memory into the new instance's. Runs CPU 0's idle task
+- * (on SMP, __kw_resume() starts the other CPUs again: kw_secondary_resume).
+- */
+-.functype __kw_resume() -> ()
+-.globl kw_resume
+-kw_resume:
+-	.functype kw_resume() -> ()
+-
+-	iLONG.const init_task
+-	global.set current
+-
+-	iLONG.const init_stack+THREAD_STACK_START
+-	global.set __stack_pointer
+-
+-#ifdef CONFIG_SMP
+-	/* A global of the instance, as _start (head.S) sets it. */
+-	iLONG.const wasm_host_irqs
+-	global.set kw_irq_word
+-#endif
+-
+-	call __kw_resume
+-	unreachable
+-	end_function
+-#endif
+ 
+ #ifdef CONFIG_SMP
+ /*
+@@ -120,33 +92,6 @@ kw_secondary_entry:
+ 	unreachable
+ 	end_function
+ 
+-#ifdef CONFIG_KW_PARK
+-/*
+- * kw_secondary_resume(idle): as kw_secondary_entry, for a CPU of a
+- * restored snapshot: the host starts it again when __kw_resume() asks
+- * (wasm_cpu_start() in a restored kernel), and its idle task runs on in
+- * kw_secondary_restart() without the bring-up. Never returns.
+- */
+-.functype kw_secondary_restart() -> ()
+-.globl kw_secondary_resume
+-kw_secondary_resume:
+-	.functype kw_secondary_resume(iLONG) -> ()
+-
+-	local.get 0
+-	global.set current
+-
+-	local.get 0
+-	iLONG.const zeroptr+TASK_STRUCT_STACK
+-	iLONG.add
+-	iLONG.load 0
+-	iLONG.const zeroptr+THREAD_STACK_START
+-	iLONG.add
+-	global.set __stack_pointer
+-
+-	call kw_secondary_restart
+-	unreachable
+-	end_function
+-#endif
+ #endif
+ 
+ /*
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -19,8 +19,6 @@
+ #include <linux/export.h>
+ #include <asm/irq.h>
+ #include <asm/irq_regs.h>
+-#include <asm/kwprof.h>
+-#include <asm/park.h>
+ #include <asm/time.h>
+ #include <asm/wasm.h>
+ 
+@@ -57,19 +55,6 @@ void kw_irq_raise(int cpu, u32 bits)
+ 	__builtin_wasm_memory_atomic_notify((int *)word, ~0U);
+ }
+ 
+-/*
+- * A restored snapshot, on CPU 0 before the others start again: what their
+- * words held (a kick at most: a CPU held at the snapshot point takes no
+- * other IPI) belonged to the old session. The host clears CPU 0's.
+- */
+-void kw_irq_words_reset(void)
+-{
+-	int cpu;
+-
+-	for (cpu = 1; cpu < NR_CPUS; cpu++)
+-		WRITE_ONCE(kw_irq_words[cpu].pending, 0);
+-}
+-
+ static u32 *kw_this_irq_word(void)
+ {
+ 	u32 *word;
+@@ -163,10 +148,6 @@ void wasm_poll_irqs(struct pt_regs *regs)
+ 		kw_handle_ipis(pending & KW_IPI_MASK);
+ 	pending &= ~KW_IPI_MASK;
+ #endif
+-	if (pending & BIT(WASM_IRQ_PROFILE)) {
+-		kw_prof_tick(regs);
+-		pending &= ~BIT(WASM_IRQ_PROFILE);
+-	}
+ 	for (irq = 0; pending; irq++, pending >>= 1)
+ 		if (pending & 1)
+ 			generic_handle_irq(irq);
+@@ -232,27 +213,6 @@ void arch_cpu_idle(void)
+ 	irqentry_state_t state;
+ 	long long timeout = wasm_timer_timeout();
+ 
+-	/*
+-	 * Every other task is parked (park.c). Nothing is runnable, and with
+-	 * interrupts off nothing can become so: this is the consistent point.
+-	 * SMP: once CPU 0 holds every other CPU here (park.c, the rendezvous).
+-	 */
+-	if (unlikely(READ_ONCE(kw_park_final))) {
+-#ifdef CONFIG_SMP
+-		if (kw_park_rendezvous())
+-			return;
+-		/* Held for a while, perhaps: the timer may be due by now. */
+-		timeout = wasm_timer_timeout();
+-		if (timeout < 0 || timeout > KW_PARK_POLL_NS)
+-			timeout = KW_PARK_POLL_NS;
+-#else
+-		state = irqentry_enter(&regs);
+-		kw_park_idle();
+-		irqentry_exit(&regs, state);
+-		return;
+-#endif
+-	}
+-
+ #ifdef CONFIG_SMP
+ 	/* Stacks of tasks that moved away: dropped before this CPU sleeps. */
+ 	kw_stack_drain();
+diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
+deleted file mode 100644
+--- a/arch/wasm/kernel/park.c
++++ /dev/null
+@@ -1,1158 +0,0 @@
+-// SPDX-License-Identifier: GPL-2.0-only
+-/*
+- * Parking: bring every task to a point where all of its state is in guest
+- * memory, then resume each one on a fresh Wasm stack.
+- *
+- * A sleeping task's continuation normally lives on its Wasm stack, which the
+- * host engine keeps (JSPI) and nobody can save. A parked task's does not:
+- *
+- *  - A user task parks at the top of user_mode_loop(), after the exit work.
+- *    Its state is pt_regs (and the restart block, signal state and so on in
+- *    task_struct). To get it there, kwparkd sets TIF_NOTIFY_SIGNAL, which
+- *    ends interruptible sleeps like a signal does; the syscall then restarts
+- *    (-ERESTARTSYS and friends) or, for the few calls that do not restart
+- *    after a stop either (epoll_wait, sigtimedwait, socket timeouts),
+- *    returns -EINTR, as after SIGSTOP and SIGCONT.
+- *  - A kernel thread parks at a kw_park_point() in its main loop
+- *    (linux/kw_park.h), after kwparkd wakes it. It resumes in fn(arg).
+- *
+- * Phases: user tasks first, while kernel threads still run (a user task in
+- * a D-state wait for a journal commit or a writeback finishes it), then
+- * kernel threads, then kwparkd itself. The idle loop then sees kw_park_final
+- * and, with interrupts off, checks that every task is parked, a zombie or
+- * not yet started (TIF_NEVER_RUN). That is the consistent point; a
+- * snapshot would be taken there. It then marks every parked task
+- * KW_PARK_RESUMING and TIF_NEVER_RUN and wakes it, so the next switch to it
+- * starts a fresh stack (ret_from_fork, then kw_park_resume()), and the host
+- * drops the old one.
+- *
+- * A task that does not park within KW_PARK_TIMEOUT (stopped or traced, in a
+- * D-state sleep, a kernel thread without a park point, a FUSE request whose
+- * daemon is parked) ends the cycle: everything is resumed and the result is
+- * -EBUSY, naming the task.
+- *
+- * /proc/kwpark: write anything to request a cycle (asynchronous: the writer
+- * parks too); read for the counters and the last result.
+- *
+- * Snapshots: the host raises WASM_IRQ_SNAPSHOT for a cycle and gets
+- * wasm_snapshot_point() at its end; on success that call is made at the
+- * consistent point, and the host copies the memory during it. A restored
+- * snapshot enters at kw_resume (entry.S) instead of _start, on a fresh
+- * stack as the idle task: __kw_resume() tells kwemu that the host changed
+- * and resumes kwparkd alone, which steps the realtime clock, reseeds the
+- * RNG (two restores of one snapshot must not share its output), runs the
+- * restore notifiers (kwvsock resets its connections, which the new host
+- * does not have) and then resumes everything else. A task woken before
+- * that starts on a fresh stack and waits there (kw_park_resume()).
+- *
+- * Free pages: at the consistent point the kernel also hands the host a
+- * bitmap of the free pages (one bit per pfn), after draining this CPU's
+- * per-cpu lists into the buddy allocator, as hibernation does. The host
+- * leaves those pages out, and a restore brings them back as zeros. Nothing
+- * reads a free page's contents (no page poisoning; init_on_free expects
+- * zeros); the free lists are linked through struct page, which is saved.
+- * The bitmap is allocated on the first snapshot and kept.
+- *
+- * Caches: a snapshot the host asked for with WASM_IRQ_DROP_CACHES too (one
+- * it stores and stops the machine at) first writes back what is dirty
+- * (sync, before anything parks: a parked FUSE daemon would never answer)
+- * and, once the user tasks are parked and write nothing more, drops the
+- * clean page cache and the unused dentries and inodes, which are then free
+- * pages the host leaves out. A resumed machine reads them again.
+- *
+- * SMP: a parked task stays held on its CPU (migrate_disable() from its
+- * first run, process.c), so it resumes there and keeps that one hold.
+- * kw_unpark() marks a task under task_call_func(), so only once it is off
+- * its CPU; one still on its old stack (on its way out, or woken in the
+- * park loop) is told to go on there instead (kw_park_self() returns). The
+- * consistent point is a rendezvous in the idle loop, led by CPU 0, where
+- * the host's device imports (wasm_snapshot_point()) answer: once
+- * kw_park_final is set, every other CPU that reaches arch_cpu_idle() with
+- * nothing pending checks in for the current round (kw_park_slots[]) and
+- * blocks with interrupts off until CPU 0 ends the round. CPU 0 waits for
+- * the check-ins with interrupts working, claims every slot, and only then
+- * checks the tasks; a held CPU that gets an IPI or whose timer expires
+- * before it is claimed leaves (the sender may wait for it) and checks in
+- * again. When the claims find something to do first (a task still on its
+- * way to sleep, an interrupt for CPU 0), CPU 0 gives the claimed CPUs back
+- * unclaimed and retries. A round still missing a CPU after a window
+- * (KW_PARK_ROUND_NS, doubled at each such retry, so that a slow host does
+- * not fail every round) is ended, every held CPU leaving once, until the
+- * cycle's deadline, which ends it with -EBUSY. While the others are
+- * claimed CPU 0 sends no IPI it waits for and takes no lock they could
+- * hold (they are idle).
+- *
+- * SMP snapshots: each held CPU drains its per-cpu page lists before it
+- * checks in (its seq-cst check-in orders that before CPU 0's claim and
+- * free-page walk; CPU 0 cannot drain them for it). CPU 0 calls
+- * wasm_snapshot_point() outside its irqentry_enter(), so every CPU's idle
+- * task is in the same state there; kwparkd is bound to CPU 0, so a failure
+- * is reported there too. A restore enters kw_resume on CPU 0 alone, which
+- * starts the others again (kw_secondary_resume): each CPU's idle task
+- * leaves the saved idle state on its fresh stack (kw_park_restart_idle()),
+- * and kwparkd waits for every CPU before it does its restore work and
+- * resumes the tasks, each where it is held. The CPU count must be the
+- * snapshot's (the host checks it).
+- */
+-
+-#include <linux/bitmap.h>
+-#include <linux/cpu.h>
+-#include <linux/cpuidle.h>
+-#include <linux/gfp.h>
+-#include <linux/init.h>
+-#include <linux/interrupt.h>
+-#include <linux/irq-entry-common.h>
+-#include <linux/jiffies.h>
+-#include <linux/mm.h>
+-#include <linux/kthread.h>
+-#include <linux/kw_park.h>
+-#include <linux/memblock.h>
+-#include <linux/mmzone.h>
+-#include <linux/notifier.h>
+-#include <linux/proc_fs.h>
+-#include <linux/random.h>
+-#include <linux/sched.h>
+-#include <linux/sched/signal.h>
+-#include <linux/sched/task.h>
+-#include <linux/seq_file.h>
+-#include <linux/slab.h>
+-#include <linux/syscalls.h>
+-#include <linux/tick.h>
+-#include <linux/timekeeping.h>
+-#include <linux/wait.h>
+-#include <asm/entry.h>
+-#include <asm/irq.h>
+-#include <asm/kw_emu.h>
+-#include <asm/kwcpu.h>
+-#include <asm/park.h>
+-#include <asm/smp.h>
+-#include <asm/wasi.h>
+-#include <asm/wasm.h>
+-
+-#define KW_PARK_TIMEOUT	(2 * HZ)
+-
+-int kw_park_users;
+-int kw_park_kthreads;
+-EXPORT_SYMBOL_GPL(kw_park_kthreads);
+-int kw_park_final;
+-
+-static struct task_struct *kw_parkd;
+-static DECLARE_WAIT_QUEUE_HEAD(kw_park_wait);
+-static atomic_t kw_park_req;
+-static unsigned int kw_park_done, kw_park_cur;
+-static int kw_park_result;
+-static unsigned int kw_park_nr_users, kw_park_nr_kthreads;
+-static u64 kw_park_t0, kw_park_us;
+-static char kw_park_blocker[TASK_COMM_LEN + 16] = "-";
+-/* The host asked for a snapshot (WASM_IRQ_SNAPSHOT); this cycle is one. */
+-static int kw_park_snap_req, kw_park_snap;
+-/* ... and for the caches to be dropped first (WASM_IRQ_DROP_CACHES). */
+-static int kw_park_drop_req, kw_park_drop;
+-/* The last cycle's sync and cache drop, which kw_park_us leaves out. */
+-static u64 kw_park_drop_us;
+-/* Resumed from a snapshot: kwparkd finishes the resume. */
+-static int kw_park_restored;
+-/* Free pages at the snapshot point, one bit per pfn (kw_park_mark_free). */
+-static unsigned long *kw_park_free_map;
+-static unsigned long kw_park_free_bits, kw_park_nr_free;
+-/* In the kernel image: below 4 GiB, as WASI needs (asm/wasi.h). */
+-static u8 kw_park_seed[32];
+-
+-#ifdef CONFIG_SMP
+-/*
+- * The rendezvous. kw_park_round names the current round (never 0); a CPU
+- * that checked in for it stores it in its slot, and CPU 0 claims the slot
+- * by setting KW_PARK_CLAIMED (a held CPU withdraws by clearing it while
+- * unclaimed: one cmpxchg wins). A new round number releases every held
+- * CPU. The deadline and the round's start are CPU 0's (written by kwparkd
+- * before it sets kw_park_final).
+- */
+-#define KW_PARK_TIMEOUT_NS	(2 * NSEC_PER_SEC)
+-#define KW_PARK_ROUND_NS	(5 * NSEC_PER_MSEC)
+-#define KW_PARK_CLAIMED		0x80000000U
+-
+-static u32 kw_park_round;
+-static struct {
+-	u32 round;
+-} ____cacheline_aligned kw_park_slots[NR_CPUS];
+-static u64 kw_park_deadline, kw_park_round_t0, kw_park_window;
+-/* The CPU that had not checked in when CPU 0 last looked, or -1. */
+-static int kw_park_missing;
+-/* The rendezvous failed: kwparkd resumes everything (kw_park_abort()). */
+-static int kw_park_aborted;
+-#endif
+-
+-static int kw_parkd_fn(void *unused);
+-
+-static BLOCKING_NOTIFIER_HEAD(kw_park_restore_chain);
+-
+-int kw_park_register_restore_notifier(struct notifier_block *nb)
+-{
+-	return blocking_notifier_chain_register(&kw_park_restore_chain, nb);
+-}
+-EXPORT_SYMBOL_GPL(kw_park_register_restore_notifier);
+-
+-static void kw_park_record(struct task_struct *t)
+-{
+-	snprintf(kw_park_blocker, sizeof(kw_park_blocker), "%s[%d]:%c",
+-		 t->comm, task_pid_nr(t), task_state_to_char(t));
+-}
+-
+-static void kw_park_finish(int result)
+-{
+-	if (kw_park_snap && result) {
+-		kw_park_snap = 0;
+-		wasm_snapshot_point(result, kw_park_blocker, NULL, 0);
+-	}
+-	kw_park_result = result;
+-	kw_park_us = div_u64(ktime_get_ns() - kw_park_t0, NSEC_PER_USEC);
+-	WRITE_ONCE(kw_park_done, kw_park_cur);
+-}
+-
+-#ifdef CONFIG_SMP
+-static u32 kw_park_next_round(void)
+-{
+-	u32 r = (READ_ONCE(kw_park_round) + 1) & ~KW_PARK_CLAIMED;
+-
+-	return r ?: 1;
+-}
+-
+-/* kwparkd parked last: start the rendezvous and wake every idle CPU for it. */
+-static void kw_park_start_final(void)
+-{
+-	u64 now = ktime_get_mono_fast_ns();
+-	int cpu;
+-
+-	kw_park_deadline = max(kw_park_t0 + KW_PARK_TIMEOUT_NS, now + 20 * NSEC_PER_MSEC);
+-	kw_park_round_t0 = now;
+-	kw_park_window = KW_PARK_ROUND_NS;
+-	kw_park_missing = -1;
+-	WRITE_ONCE(kw_park_round, kw_park_next_round());
+-	smp_store_release(&kw_park_final, 1);
+-	/* An atomic RMW and a notify each: idle CPUs leave their wait and come back. */
+-	for_each_online_cpu(cpu)
+-		kw_irq_raise(cpu, BIT(KW_IPI_KICK));
+-}
+-#else
+-static void kw_park_start_final(void)
+-{
+-	WRITE_ONCE(kw_park_final, 1);
+-}
+-#endif
+-
+-/*
+- * Sleep until resumed on a fresh stack. Wakeups only land back here
+- * (queue_work() kicking an idle worker, a commit timer, a spurious one);
+- * kw_unpark_all() is what ends the park. Returns only on SMP, when the
+- * park was called off while the task was still on this stack (kw_unpark()
+- * found it on its CPU, or the phase ended before it parked): the caller
+- * then goes on as if it had not parked.
+- */
+-static void kw_park_self(int (*fn)(void *), void *arg)
+-{
+-	struct thread_struct *th = &current->thread;
+-
+-#ifdef CONFIG_SMP
+-	/* Held here since its first run; the resume takes no second hold. */
+-	WARN_ON_ONCE(current->migration_disabled != 1 || th->movable ||
+-		     th->restart_fn);
+-#endif
+-	th->park_fn = fn;
+-	th->park_arg = arg;
+-	WRITE_ONCE(th->park_state, KW_PARK_PARKED);
+-	if (current == kw_parkd) {
+-		kw_park_start_final();
+-	} else {
+-#ifdef CONFIG_SMP
+-		/*
+-		 * The phase may have ended (-EBUSY) after this task saw it set
+-		 * and before kwparkd's kw_unpark_all() saw it parked: pairs
+-		 * with the barrier between kw_park_abort()'s clear and scan.
+-		 */
+-		smp_mb();
+-		if (!READ_ONCE(*(fn ? &kw_park_kthreads : &kw_park_users))) {
+-			cmpxchg(&th->park_state, KW_PARK_PARKED, KW_PARK_NONE);
+-			return;
+-		}
+-#endif
+-		wake_up_process(kw_parkd);	/* recount */
+-	}
+-	for (;;) {
+-		set_current_state(TASK_IDLE);
+-		if (IS_ENABLED(CONFIG_SMP) &&
+-		    READ_ONCE(th->park_state) != KW_PARK_PARKED)
+-			break;
+-		schedule();
+-	}
+-	__set_current_state(TASK_RUNNING);
+-}
+-
+-void kw_park_user(void)
+-{
+-	local_irq_enable();
+-	kw_park_self(NULL, NULL);
+-	/* Called off (SMP): what arrived meanwhile, as kw_park_resume() does. */
+-	local_irq_disable();
+-	irqentry_exit_to_user_mode(current_pt_regs());
+-}
+-
+-void kw_park_kthread(int (*fn)(void *), void *arg)
+-{
+-	if (WARN_ON_ONCE(!(current->flags & PF_KTHREAD) || !fn))
+-		return;
+-	kw_park_self(fn, arg);
+-}
+-EXPORT_SYMBOL_GPL(kw_park_kthread);
+-
+-/*
+- * __ret_from_fork() of a parked task: KW_PARK_RESUMING, or KW_PARK_PARKED
+- * for one woken after a restore before kwparkd resumed everything (a timer,
+- * a work item queued meanwhile): its old stack is gone with the old host
+- * (kw_park_mark_restored() made it start afresh), so it waits for the
+- * resume on this one, as it would have in kw_park_self().
+- */
+-void __noreturn kw_park_resume(struct task_struct *prev)
+-{
+-	struct thread_struct *th = &current->thread;
+-	int (*fn)(void *);
+-	void *arg;
+-	int __user *tid = current->set_child_tid;
+-	struct pt_regs *regs = current_pt_regs();
+-
+-	/*
+-	 * Finish the switch as the schedule() call that parked would have.
+-	 * schedule_tail() also stores the child TID; that happened at the
+-	 * first run and must not be redone.
+-	 */
+-	current->set_child_tid = NULL;
+-	schedule_tail(prev);
+-	current->set_child_tid = tid;
+-
+-	if (READ_ONCE(th->park_state) == KW_PARK_PARKED) {
+-		/* kw_unpark() lets it go on here, or marks it to start afresh again. */
+-		for (;;) {
+-			set_current_state(TASK_IDLE);
+-			if (READ_ONCE(th->park_state) != KW_PARK_PARKED)
+-				break;
+-			schedule();
+-		}
+-		__set_current_state(TASK_RUNNING);
+-	}
+-	fn = th->park_fn;
+-	arg = th->park_arg;
+-	th->park_fn = NULL;
+-	th->park_arg = NULL;
+-	WRITE_ONCE(th->park_state, KW_PARK_NONE);
+-
+-	if (fn)
+-		kthread_exit(fn(arg));
+-
+-	/* Signals that arrived while parked are delivered here. */
+-	local_irq_disable();
+-	irqentry_exit_to_user_mode(regs);
+-	user_mode_loop(regs);
+-}
+-
+-#ifdef CONFIG_SMP
+-/*
+- * With @t pinned (task_call_func(): its wakeup, switch-in and switch-out
+- * held off): off its CPU, its next switch-in starts a fresh stack; still
+- * on it (on its way out after parking, or woken in kw_park_self()'s loop),
+- * it goes on on its old stack, which marking it would orphan.
+- */
+-static int kw_unpark_fn(struct task_struct *t, void *unused)
+-{
+-	if (READ_ONCE(t->thread.park_state) != KW_PARK_PARKED)
+-		return 0;
+-	if (READ_ONCE(t->on_cpu)) {
+-		WRITE_ONCE(t->thread.park_state, KW_PARK_NONE);
+-		return 1;
+-	}
+-	set_tsk_thread_flag(t, TIF_NEVER_RUN);
+-	WRITE_ONCE(t->thread.park_state, KW_PARK_RESUMING);
+-	return 1;
+-}
+-
+-/* Resume a parked task: on a fresh stack at its next switch, or on its own. */
+-static void kw_unpark(struct task_struct *t)
+-{
+-	if (READ_ONCE(t->thread.park_state) != KW_PARK_PARKED)
+-		return;
+-	if (task_call_func(t, kw_unpark_fn, NULL) > 0)
+-		wake_up_process(t);
+-}
+-#else
+-/* Resume a parked task on a fresh stack at its next switch. */
+-static void kw_unpark(struct task_struct *t)
+-{
+-	if (READ_ONCE(t->thread.park_state) != KW_PARK_PARKED)
+-		return;
+-	WRITE_ONCE(t->thread.park_state, KW_PARK_RESUMING);
+-	set_tsk_thread_flag(t, TIF_NEVER_RUN);
+-	wake_up_process(t);
+-}
+-#endif
+-
+-static void kw_unpark_all(void)
+-{
+-	struct task_struct *g, *t;
+-
+-	rcu_read_lock();
+-	for_each_process_thread(g, t)
+-		kw_unpark(t);
+-	rcu_read_unlock();
+-}
+-
+-/*
+- * Ask every task of one kind that has not parked to park: user tasks get
+- * TIF_NOTIFY_SIGNAL, kernel threads sleeping interruptibly or idle are woken
+- * (other sleeps, such as kthread()'s wait for its first wakeup, may not be
+- * woken early). Returns how many are left and names the first.
+- */
+-static int kw_park_kick(bool kthreads)
+-{
+-	struct task_struct *g, *t;
+-	int left = 0;
+-
+-	rcu_read_lock();
+-	for_each_process_thread(g, t) {
+-		if (t == current || t->exit_state ||
+-		    !!(t->flags & PF_KTHREAD) != kthreads ||
+-		    READ_ONCE(t->thread.park_state) != KW_PARK_NONE)
+-			continue;
+-		if (kthreads)
+-			wake_up_state(t, TASK_INTERRUPTIBLE | TASK_NOLOAD);
+-		else
+-			set_notify_signal(t);
+-		if (!left++)
+-			kw_park_record(t);
+-	}
+-	rcu_read_unlock();
+-	return left;
+-}
+-
+-static int kw_park_phase(int *flag, bool kthreads, unsigned long deadline)
+-{
+-	int left;
+-
+-	WRITE_ONCE(*flag, 1);
+-	while ((left = kw_park_kick(kthreads)) && time_before(jiffies, deadline))
+-		schedule_timeout_idle(1);	/* each parking task wakes us */
+-	return left;
+-}
+-
+-/* The cycle failed: resume everything (kwparkd). */
+-static void kw_park_abort(void)
+-{
+-	WRITE_ONCE(kw_park_users, 0);
+-	WRITE_ONCE(kw_park_kthreads, 0);
+-	/* SMP: pairs with kw_park_self()'s, for a task parking just now. */
+-	smp_mb();
+-	kw_unpark_all();
+-	kw_park_finish(-EBUSY);
+-}
+-
+-/*
+- * A snapshot that drops the caches, with the user tasks parked and the
+- * kernel threads running: nothing dirties or reads a file meanwhile. The
+- * cycle's time limit and its time (kw_park_t0) do not count this.
+- */
+-static unsigned long kw_park_drop_caches(unsigned long deadline)
+-{
+-	unsigned long j = jiffies;
+-	u64 t = ktime_get_ns();
+-
+-	drop_caches(3);
+-	t = ktime_get_ns() - t;
+-	kw_park_t0 += t;
+-	kw_park_drop_us += div_u64(t, NSEC_PER_USEC);
+-	return deadline + (jiffies - j);
+-}
+-
+-/*
+- * SMP: with the user tasks parked and every kernel thread still running,
+- * let work that is under way finish. A workqueue worker in the middle of
+- * an item may wait for other kernel threads: a netns teardown's
+- * cleanup_net() waits for grace periods, the expedited grace-period
+- * worker and other work items. Once those have parked it never gets back
+- * to its park point. An idle worker sleeps in TASK_IDLE; wait until every
+- * worker is idle, at most HZ/2 and never past the cycle's deadline.
+- */
+-static int kw_park_settle_work(unsigned long deadline)
+-{
+-	unsigned long until = min(deadline, jiffies + HZ / 2);
+-
+-	if (!IS_ENABLED(CONFIG_SMP))
+-		return 0;
+-	while (time_before(jiffies, until)) {
+-		struct task_struct *g, *t;
+-		bool busy = false;
+-
+-		rcu_read_lock();
+-		for_each_process_thread(g, t) {
+-			if ((t->flags & PF_WQ_WORKER) &&
+-			    !(READ_ONCE(t->__state) & TASK_NOLOAD)) {
+-				busy = true;
+-				break;
+-			}
+-		}
+-		rcu_read_unlock();
+-		if (!busy)
+-			break;
+-		schedule_timeout_idle(1);
+-	}
+-	return 0;	/* never fails the cycle: the phase below names a blocker */
+-}
+-
+-static void kw_park_cycle(void)
+-{
+-	unsigned long deadline;
+-
+-	kw_park_drop_us = 0;
+-	if (kw_park_drop) {
+-		/* While everything runs, as sync(2): dirty pages cannot be dropped. */
+-		kw_park_t0 = ktime_get_ns();
+-		ksys_sync();
+-		kw_park_drop_us = div_u64(ktime_get_ns() - kw_park_t0, NSEC_PER_USEC);
+-	}
+-	deadline = jiffies + KW_PARK_TIMEOUT;
+-	kw_park_t0 = ktime_get_ns();
+-	kw_park_nr_users = kw_park_nr_kthreads = 0;
+-	kw_park_nr_free = 0;	/* /proc/kwpark: this cycle's snapshot's */
+-	if (!kw_park_phase(&kw_park_users, false, deadline) &&
+-	    !kw_park_settle_work(deadline) &&
+-	    !kw_park_phase(&kw_park_kthreads, true,
+-			   kw_park_drop ? kw_park_drop_caches(deadline) : deadline)) {
+-		strscpy(kw_park_blocker, "-");
+-		kw_park_self(kw_parkd_fn, NULL);	/* the idle loop finishes */
+-#ifdef CONFIG_SMP
+-		/* CPU 0 called the rendezvous off before this stack switched out. */
+-		WRITE_ONCE(kw_park_aborted, 0);
+-#endif
+-	}
+-	kw_park_abort();
+-}
+-
+-/*
+- * Set a bit for each free page, at the consistent point (interrupts off).
+- * Draining the per-cpu lists first puts the pages freed last back on the
+- * buddy lists, where this finds them. Returns the number of free pages, or
+- * 0 without a bitmap.
+- */
+-static unsigned long kw_park_mark_free(void)
+-{
+-	struct list_head *list;
+-	struct page *page;
+-	struct zone *zone;
+-	unsigned long flags, n = 0;
+-	unsigned int order;
+-
+-	if (!kw_park_free_map)
+-		return 0;
+-	bitmap_zero(kw_park_free_map, kw_park_free_bits);
+-	drain_local_pages(NULL);
+-	for_each_populated_zone(zone) {
+-		spin_lock_irqsave(&zone->lock, flags);
+-		for_each_free_list(list, zone, order) {
+-			list_for_each_entry(page, list, buddy_list) {
+-				unsigned long pfn = page_to_pfn(page);
+-
+-				if (pfn + (1UL << order) > kw_park_free_bits)
+-					continue;
+-				bitmap_set(kw_park_free_map, pfn, 1U << order);
+-				n += 1UL << order;
+-			}
+-		}
+-		spin_unlock_irqrestore(&zone->lock, flags);
+-	}
+-	return n;
+-}
+-
+-#ifdef CONFIG_SMP
+-/*
+- * A task that is not settled yet: running or runnable (parked, but still
+- * on its way out, or woken in the park loop; resumed by the last cycle and
+- * not yet parked again), or with its wakeup queued on another CPU.
+- */
+-static bool kw_park_moving(struct task_struct *t)
+-{
+-	return READ_ONCE(t->on_cpu) || READ_ONCE(t->on_rq) ||
+-	       READ_ONCE(t->__state) == TASK_WAKING;
+-}
+-#endif
+-
+-/*
+- * Count the parked tasks; with interrupts off, nothing runnable here (and
+- * on SMP every other CPU held in the idle loop). Returns how many tasks
+- * are not parked, naming the first, or on SMP -EAGAIN if one is not
+- * settled yet (try again).
+- */
+-static int kw_park_count(void)
+-{
+-	struct task_struct *g, *t;
+-	unsigned int users = 0, kthreads = 0;
+-	int bad = 0;
+-
+-	rcu_read_lock();
+-	for_each_process_thread(g, t) {
+-		if (t->exit_state)
+-			continue;
+-#ifdef CONFIG_SMP
+-		if (kw_park_moving(t)) {
+-			kw_park_record(t);
+-			bad = -EAGAIN;
+-			goto out;
+-		}
+-#endif
+-		if (test_tsk_thread_flag(t, TIF_NEVER_RUN))
+-			continue;
+-		if (READ_ONCE(t->thread.park_state) == KW_PARK_PARKED &&
+-		    !READ_ONCE(t->on_rq)) {
+-			if (t->flags & PF_KTHREAD)
+-				kthreads++;
+-			else
+-				users++;
+-			continue;
+-		}
+-		if (!bad++)
+-			kw_park_record(t);
+-	}
+-#ifdef CONFIG_SMP
+-out:
+-#endif
+-	rcu_read_unlock();
+-	kw_park_nr_users = users;
+-	kw_park_nr_kthreads = kthreads;
+-	return bad;
+-}
+-
+-/*
+- * The consistent point: interrupts are off, nothing is runnable, and only
+- * the idle task runs (on SMP: on CPU 0, every other CPU held in the idle
+- * loop), after the count found @bad tasks not parked. End the cycle's
+- * phases and, for a snapshot that may be taken, mark the free pages.
+- * Returns whether to take it (kw_park_snapshot()).
+- */
+-static bool kw_park_settle(int bad)
+-{
+-	WRITE_ONCE(kw_park_final, 0);
+-	WRITE_ONCE(kw_park_users, 0);
+-	WRITE_ONCE(kw_park_kthreads, 0);
+-	if (!bad)
+-		strscpy(kw_park_blocker, "-");	/* SMP: a retried round named one */
+-	if (bad || !kw_park_snap)
+-		return false;
+-	kw_park_snap = 0;
+-	kw_park_nr_free = kw_park_mark_free();
+-	return true;
+-}
+-
+-/*
+- * The snapshot, at the consistent point: the host copies the memory during
+- * the call. A restored one continues in __kw_resume() instead of here.
+- * Returns 0, or the host's error.
+- */
+-static int kw_park_snapshot(void)
+-{
+-	int err = wasm_snapshot_point(0, kw_park_blocker,
+-				      kw_park_nr_free ? kw_park_free_map : NULL,
+-				      kw_park_nr_free ? kw_park_free_bits : 0);
+-
+-	if (err)
+-		strscpy(kw_park_blocker, "host");
+-	return err;
+-}
+-
+-/* After the consistent point: resume everything, with the cycle's result. */
+-static void kw_park_resume_all(int bad)
+-{
+-	kw_unpark_all();
+-	kw_park_finish(bad ? (bad < 0 ? bad : -EBUSY) : 0);
+-}
+-
+-#ifdef CONFIG_SMP
+-static void kw_park_regs_init(struct pt_regs *regs)
+-{
+-	regs->kernel = 1;
+-	regs->irqflags = ARCH_IRQ_ENABLED;
+-	regs->cause = PT_CAUSE_NONE;
+-}
+-
+-/* End the round: every held CPU leaves (and checks in again if it may). */
+-static void kw_park_release(void)
+-{
+-	int cpu;
+-
+-	__atomic_store_n(&kw_park_round, kw_park_next_round(), __ATOMIC_SEQ_CST);
+-	kw_park_round_t0 = ktime_get_mono_fast_ns();
+-	for_each_online_cpu(cpu)
+-		if (cpu)
+-			kw_irq_raise(cpu, BIT(KW_IPI_KICK));
+-}
+-
+-/*
+- * Something needs doing before the consistent point (an interrupt for CPU
+- * 0, a wakeup queued on a held CPU): give back the claimed CPUs, which
+- * stay held for this round but leave on an IPI or their timer again.
+- * Only CPU 0 writes a claimed slot.
+- */
+-static void kw_park_unclaim(u32 round)
+-{
+-	int cpu;
+-
+-	for_each_online_cpu(cpu)
+-		if (cpu && READ_ONCE(kw_park_slots[cpu].round) == (round | KW_PARK_CLAIMED))
+-			__atomic_store_n(&kw_park_slots[cpu].round, round, __ATOMIC_SEQ_CST);
+-}
+-
+-/*
+- * The deadline passed with a CPU not checked in or a task not settled:
+- * resume kwparkd (or, still on its old stack, let it go on), which
+- * resumes the rest with -EBUSY in process context, while the other CPUs
+- * run again.
+- */
+-static void kw_park_give_up(void)
+-{
+-	if (kw_park_missing >= 0)
+-		snprintf(kw_park_blocker, sizeof(kw_park_blocker), "cpu%d",
+-			 kw_park_missing);
+-	WRITE_ONCE(kw_park_final, 0);
+-	kw_park_release();
+-	WRITE_ONCE(kw_park_aborted, 1);
+-	smp_mb();
+-	kw_unpark(kw_parkd);
+-}
+-
+-/*
+- * A CPU other than 0, in arch_cpu_idle() with interrupts off (RCU not
+- * watching), while kw_park_final is set: check in for the round and block
+- * until CPU 0 ends it, or until an IPI arrives or its timer expires while
+- * unclaimed. Returns false if something is pending, for the idle path to
+- * take.
+- */
+-static bool kw_park_hold(int cpu)
+-{
+-	struct pt_regs regs;
+-	irqentry_state_t state;
+-	u32 *word = kw_irq_word_of(cpu);
+-	u32 *slot = &kw_park_slots[cpu].round;
+-	u32 round = smp_load_acquire(&kw_park_round), cur;
+-	long long wait, timer;
+-
+-	/* Interrupts first, its timer among them (a held CPU does not take it). */
+-	if ((kw_irq_pending() & ~BIT(KW_IPI_KICK)) || !wasm_timer_timeout())
+-		return false;
+-	if (need_resched())
+-		return true;
+-	/*
+-	 * kwparkd set kw_park_snap before kw_park_final's release, which this
+-	 * CPU read before the acquire above.
+-	 */
+-	if (READ_ONCE(kw_park_snap)) {
+-		/*
+-		 * The free-page walk on CPU 0 finds this CPU's pages too: the
+-		 * check-in below orders this before CPU 0's claim and walk.
+-		 */
+-		kw_park_regs_init(&regs);
+-		state = irqentry_enter(&regs);
+-		drain_local_pages(NULL);
+-		irqentry_exit(&regs, state);
+-	}
+-	__atomic_store_n(slot, round, __ATOMIC_SEQ_CST);
+-	kw_irq_raise(0, BIT(KW_IPI_KICK));
+-	for (;;) {
+-		/* No lock or csd key is published here (wait.c): a kick means nothing. */
+-		if (READ_ONCE(*word) & BIT(KW_IPI_KICK))
+-			atomic_andnot(BIT(KW_IPI_KICK), (atomic_t *)word);
+-		if (__atomic_load_n(&kw_park_round, __ATOMIC_SEQ_CST) != round)
+-			break;
+-		cur = READ_ONCE(*word);
+-		if (cur & BIT(KW_IPI_STOP))
+-			kw_handle_ipis(BIT(KW_IPI_STOP));
+-		/* A sender may wait for the answer: leave, unless CPU 0 claimed us. */
+-		if (cur && cmpxchg(slot, round, 0) == round)
+-			return true;
+-		/*
+-		 * Unclaimed, the timer too: CPU 0 waits as long as it takes for
+-		 * the others to check in, and does not end the round for it.
+-		 */
+-		wait = KW_PARK_POLL_NS;
+-		if (READ_ONCE(*slot) == round) {
+-			timer = wasm_timer_timeout();
+-			if (!timer && cmpxchg(slot, round, 0) == round)
+-				return false;
+-			if (timer > 0 && timer < wait)
+-				wait = timer;
+-		}
+-		__builtin_wasm_memory_atomic_wait32((int *)word, (int)cur, wait);
+-	}
+-	WRITE_ONCE(*slot, 0);
+-	return true;
+-}
+-
+-/*
+- * CPU 0, in arch_cpu_idle() with interrupts off, while kw_park_final is
+- * set: once every other online CPU is held for this round, claim them and
+- * run the consistent point. Returns false to wait in the idle path (for
+- * the others, or to take what is pending here first).
+- */
+-static bool kw_park_lead(void)
+-{
+-	struct pt_regs regs;
+-	irqentry_state_t state;
+-	u32 round = READ_ONCE(kw_park_round);
+-	u64 now = ktime_get_mono_fast_ns();
+-	int cpu, bad;
+-	bool snap;
+-
+-	kw_park_regs_init(&regs);
+-	if (READ_ONCE(wasm_host_irqs) & BIT(KW_IPI_KICK))
+-		atomic_andnot(BIT(KW_IPI_KICK), (atomic_t *)&wasm_host_irqs);
+-	if (now >= kw_park_deadline) {
+-		state = irqentry_enter(&regs);
+-		kw_park_give_up();
+-		irqentry_exit(&regs, state);
+-		return true;
+-	}
+-	if (kw_irq_pending() || !wasm_timer_timeout())
+-		return false;
+-	if (need_resched())
+-		return true;
+-	for_each_online_cpu(cpu) {
+-		if (cpu && READ_ONCE(kw_park_slots[cpu].round) != round) {
+-			/*
+-			 * The held ones leave by themselves for an IPI or their
+-			 * timer; still, after a window, let them all go once (for
+-			 * anything else the missing one may wait for), and wait
+-			 * twice as long before the next time.
+-			 */
+-			if (now - kw_park_round_t0 >= kw_park_window) {
+-				kw_park_release();
+-				kw_park_window *= 2;
+-			}
+-			kw_park_missing = cpu;
+-			return false;
+-		}
+-	}
+-	kw_park_missing = -1;
+-	for_each_online_cpu(cpu) {
+-		/* It left just now (an IPI, its timer): wait for it again. */
+-		if (cpu && cmpxchg(&kw_park_slots[cpu].round, round,
+-				   round | KW_PARK_CLAIMED) != round) {
+-			kw_park_unclaim(round);
+-			kw_park_missing = cpu;
+-			return false;
+-		}
+-	}
+-
+-	/*
+-	 * Every other CPU is held until kw_park_release(). What a CPU raised
+-	 * here before it checked in (a block request for CPU 0: kwblk_pending)
+-	 * is taken first: a restore clears this word.
+-	 */
+-	if (READ_ONCE(wasm_host_irqs) & ~BIT(KW_IPI_KICK)) {
+-		kw_park_unclaim(round);
+-		return false;
+-	}
+-	/*
+-	 * A task not settled yet needs a CPU (a wakeup queued on a held one,
+-	 * whose IPI that CPU takes once unclaimed): retry.
+-	 */
+-	state = irqentry_enter(&regs);
+-	bad = kw_park_count();
+-	snap = bad != -EAGAIN && kw_park_settle(bad);
+-	irqentry_exit(&regs, state);
+-	if (bad == -EAGAIN) {
+-		kw_park_unclaim(round);
+-		return false;
+-	}
+-	/*
+-	 * The snapshot outside irqentry_enter(), so in the state every held CPU
+-	 * is in: in arch_cpu_idle() with interrupts off, in RCU's idle state
+-	 * (ct_cpuidle_enter()), after tick_nohz_idle_enter(). A restore starts
+-	 * every CPU's idle task from there alike (kw_park_restart_idle()).
+-	 */
+-	if (snap)
+-		bad = kw_park_snapshot();
+-	state = irqentry_enter(&regs);
+-	kw_park_resume_all(bad);
+-	irqentry_exit(&regs, state);
+-	kw_park_release();
+-	return true;
+-}
+-
+-/* arch_cpu_idle() while kw_park_final is set; false: wait in the idle path. */
+-bool kw_park_rendezvous(void)
+-{
+-	int cpu = smp_processor_id();
+-
+-	return cpu ? kw_park_hold(cpu) : kw_park_lead();
+-}
+-#else
+-void kw_park_idle(void)
+-{
+-	int bad = kw_park_count();
+-
+-	if (kw_park_settle(bad))
+-		bad = kw_park_snapshot();
+-	kw_park_resume_all(bad);
+-}
+-#endif
+-
+-/*
+- * A restored snapshot, before anything runs: every parked task's stack was
+- * the old host's. kw_unpark() marks them to start afresh; one woken before
+- * that (a timer, a work item) must not resume a stack that is gone, so it
+- * starts afresh too and waits for the resume there (kw_park_resume()).
+- */
+-static void kw_park_mark_restored(void)
+-{
+-	struct task_struct *g, *t;
+-
+-	rcu_read_lock();
+-	for_each_process_thread(g, t)
+-		if (READ_ONCE(t->thread.park_state) == KW_PARK_PARKED)
+-			set_tsk_thread_flag(t, TIF_NEVER_RUN);
+-	rcu_read_unlock();
+-}
+-
+-#ifdef CONFIG_SMP
+-/*
+- * The CPUs started again after a restore (kw_park_cpu_resume()), and
+- * kwparkd's wait for them (kw_park_after_restore()).
+- */
+-static struct cpumask kw_park_back;
+-static DECLARE_WAIT_QUEUE_HEAD(kw_park_back_wait);
+-#define KW_PARK_BACK_TIMEOUT	(30 * HZ)
+-
+-/*
+- * A restored snapshot: the idle task of this CPU, on a fresh stack, was
+- * held in the park rendezvous when the memory was saved: in arch_cpu_idle()
+- * with interrupts off (the new instance's flag says so too), in RCU's idle
+- * state since default_idle_call()'s ct_cpuidle_enter(), inside a do_idle()
+- * that ran tick_nohz_idle_enter() (the tick perhaps stopped), outside any
+- * irqentry_enter() (CPU 0 takes the snapshot outside its own, kw_park_lead()).
+- * Leave it as the old stack would have, then start a new do_idle():
+- * ct_cpuidle_exit() and the interrupt enable are default_idle_call()'s,
+- * tick_nohz_idle_exit() ends that do_idle()'s nohz idle period (restarting
+- * a stopped tick, accounting the idle time). The rest of the unwinding
+- * touches no state: no PREEMPT_COUNT, CPU_IDLE, polling flag, broadcast or
+- * tracing here. cpu_startup_entry() with CPUHP_ONLINE redoes nothing of
+- * the bring-up (cpuhp_online_idle() acts only for CPUHP_AP_ONLINE_IDLE).
+- */
+-static void __noreturn kw_park_restart_idle(void)
+-{
+-	local_irq_enable();
+-	tick_nohz_idle_exit();
+-	cpu_startup_entry(CPUHP_ONLINE);
+-}
+-
+-void __noreturn kw_park_cpu_resume(unsigned int cpu)
+-{
+-	ct_cpuidle_exit();
+-	cpumask_set_cpu(cpu, &kw_park_back);
+-	wake_up(&kw_park_back_wait);
+-	kw_park_restart_idle();
+-}
+-
+-/*
+- * kw_resume (entry.S): CPU 0's idle task on a fresh stack, in a new
+- * instance, the other CPUs not started yet. Reset what belonged to the old
+- * session's instances (kwemu's compiled code here, the others' pending
+- * words, stacks to drop and rendezvous slots), mark the parked tasks,
+- * resume kwparkd alone and start every other CPU that was online. Their
+- * kwemu's static words need nothing: the snapshot is taken with every CPU
+- * out of kw_run(), so pair_lock is free, and code_epoch only counts up
+- * (kw_host_reset() takes its value). Nor do the wait keys and sleeper
+- * counts (wait.c): no CPU waits for a lock or a csd in the rendezvous.
+- */
+-asmlinkage void __noreturn __kw_resume(void)
+-{
+-	int cpu, err;
+-
+-	kw_host_reset(wasm_kw_cpu);
+-	kw_irq_words_reset();
+-	kw_stack_drops_reset();
+-	memset(kw_park_slots, 0, sizeof(kw_park_slots));
+-	cpumask_clear(&kw_park_back);
+-	cpumask_set_cpu(0, &kw_park_back);
+-	ct_cpuidle_exit();
+-	kw_park_mark_restored();
+-	WRITE_ONCE(kw_park_restored, 1);
+-	kw_unpark(kw_parkd);
+-	for_each_online_cpu(cpu) {
+-		if (!cpu)
+-			continue;
+-		/* Its tasks are held there: without it they could never run. */
+-		err = wasm_cpu_start(cpu, idle_task(cpu));
+-		if (err)
+-			panic("park: the host cannot start CPU%d again after the restore (%d)",
+-			      cpu, err);
+-	}
+-	kw_park_restart_idle();
+-}
+-
+-/*
+- * kwparkd after a restore: every CPU that was online must be back before
+- * anything is resumed (each holds its own tasks), and before the clock is
+- * stepped (do_settimeofday64() calls on every CPU). Fatal otherwise.
+- */
+-static void kw_park_wait_cpus(void)
+-{
+-	int cpu;
+-
+-	if (wait_event_idle_timeout(kw_park_back_wait,
+-				    cpumask_subset(cpu_online_mask, &kw_park_back),
+-				    KW_PARK_BACK_TIMEOUT))
+-		return;
+-	for_each_online_cpu(cpu)
+-		if (!cpumask_test_cpu(cpu, &kw_park_back))
+-			panic("park: CPU%d did not start again after the restore", cpu);
+-}
+-#else
+-/* kw_resume (entry.S): the idle task on a fresh stack, in a new instance. */
+-asmlinkage void __noreturn __kw_resume(void)
+-{
+-	kw_host_reset(wasm_kw_cpu);
+-	kw_park_mark_restored();
+-	WRITE_ONCE(kw_park_restored, 1);
+-	kw_unpark(kw_parkd);
+-	cpu_startup_entry(CPUHP_ONLINE);
+-}
+-
+-static void kw_park_wait_cpus(void)
+-{
+-}
+-#endif
+-
+-/*
+- * kwparkd, first thing after a restore: then nothing else has run yet (a
+- * task woken meanwhile only waited again, kw_park_resume()).
+- */
+-static void kw_park_after_restore(void)
+-{
+-	struct timespec64 ts;
+-
+-	/* /proc/kwpark's time: from here, not from the saved cycle's start. */
+-	kw_park_t0 = ktime_get_ns();
+-	kw_park_wait_cpus();
+-	ts = ns_to_timespec64(wasm_clock_get_realtime());
+-	do_settimeofday64(&ts);
+-	if (!wasi_random_get(wasi_ptr(kw_park_seed), sizeof(kw_park_seed)))
+-		add_vmfork_randomness(kw_park_seed, sizeof(kw_park_seed));
+-	memzero_explicit(kw_park_seed, sizeof(kw_park_seed));
+-	/* Before anything else runs; on SMP kwparkd is on CPU 0, where the device imports answer. */
+-	blocking_notifier_call_chain(&kw_park_restore_chain, 0, NULL);
+-	WRITE_ONCE(kw_park_restored, 0);
+-	kw_unpark_all();
+-	kw_park_finish(0);
+-}
+-
+-static int kw_parkd_fn(void *unused)
+-{
+-	if (unlikely(READ_ONCE(kw_park_restored)))
+-		kw_park_after_restore();
+-#ifdef CONFIG_SMP
+-	if (unlikely(READ_ONCE(kw_park_aborted))) {
+-		/* Resumed by CPU 0: the rendezvous did not complete in time. */
+-		WRITE_ONCE(kw_park_aborted, 0);
+-		kw_park_abort();
+-	}
+-#endif
+-	for (;;) {
+-		wait_event_idle(kw_park_wait,
+-				(unsigned int)atomic_read(&kw_park_req) != READ_ONCE(kw_park_done));
+-		kw_park_cur = atomic_read(&kw_park_req);
+-		kw_park_snap = READ_ONCE(kw_park_snap_req);
+-		WRITE_ONCE(kw_park_snap_req, 0);
+-		kw_park_drop = kw_park_snap && READ_ONCE(kw_park_drop_req);
+-		WRITE_ONCE(kw_park_drop_req, 0);
+-		if (kw_park_snap && !kw_park_free_map) {
+-			/* Without it the host saves the free pages too. */
+-			kw_park_free_bits = max_pfn;
+-			kw_park_free_map = kvcalloc(BITS_TO_LONGS(max_pfn),
+-						    sizeof(long), GFP_KERNEL);
+-		}
+-		kw_park_cycle();
+-	}
+-	return 0;
+-}
+-
+-/* Request a cycle; any context. Requests made before it starts coalesce. */
+-void kw_park_request(void)
+-{
+-	atomic_inc(&kw_park_req);
+-	wake_up(&kw_park_wait);
+-}
+-
+-static int kw_park_show(struct seq_file *m, void *v)
+-{
+-	seq_printf(m, "requests %u done %u result %d users %u kthreads %u us %llu blocker %s free %lu drop %llu\n",
+-		   (unsigned int)atomic_read(&kw_park_req), READ_ONCE(kw_park_done),
+-		   kw_park_result, kw_park_nr_users, kw_park_nr_kthreads,
+-		   kw_park_us, kw_park_blocker, kw_park_nr_free, kw_park_drop_us);
+-	return 0;
+-}
+-
+-static int kw_park_open(struct inode *inode, struct file *file)
+-{
+-	return single_open(file, kw_park_show, NULL);
+-}
+-
+-static ssize_t kw_park_write(struct file *file, const char __user *buf,
+-			     size_t count, loff_t *ppos)
+-{
+-	kw_park_request();
+-	return count;
+-}
+-
+-static const struct proc_ops kw_park_proc_ops = {
+-	.proc_open	= kw_park_open,
+-	.proc_read	= seq_read,
+-	.proc_lseek	= seq_lseek,
+-	.proc_release	= single_release,
+-	.proc_write	= kw_park_write,
+-};
+-
+-static irqreturn_t kw_park_snapshot_irq(int irq, void *dev_id)
+-{
+-	WRITE_ONCE(kw_park_snap_req, 1);
+-	kw_park_request();
+-	return IRQ_HANDLED;
+-}
+-
+-/*
+- * The host sets this bit together with WASM_IRQ_SNAPSHOT, so both are
+- * taken before kwparkd runs; alone it does nothing.
+- */
+-static irqreturn_t kw_park_drop_irq(int irq, void *dev_id)
+-{
+-	WRITE_ONCE(kw_park_drop_req, 1);
+-	return IRQ_HANDLED;
+-}
+-
+-static int __init kw_park_init(void)
+-{
+-	struct task_struct *t = kthread_create(kw_parkd_fn, NULL, "kwparkd");
+-	int err;
+-
+-	if (IS_ERR(t))
+-		return PTR_ERR(t);
+-	/*
+-	 * SMP: on CPU 0, where the device imports answer (a failed snapshot's
+-	 * wasm_snapshot_point(), the restore notifiers), and which leads the
+-	 * rendezvous.
+-	 */
+-	if (IS_ENABLED(CONFIG_SMP))
+-		kthread_bind(t, 0);
+-	wake_up_process(t);
+-	kw_parkd = t;
+-	proc_create("kwpark", 0600, NULL, &kw_park_proc_ops);
+-	err = request_irq(WASM_IRQ_DROP_CACHES, kw_park_drop_irq, 0,
+-			  "drop-caches", NULL);
+-	if (err)
+-		return err;
+-	return request_irq(WASM_IRQ_SNAPSHOT, kw_park_snapshot_irq, 0,
+-			   "snapshot", NULL);
+-}
+-device_initcall(kw_park_init);
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -24,7 +24,6 @@
+ #include <asm/entry.h>
+ #include <asm/kw_emu.h>
+ #include <asm/kwcpu.h>
+-#include <asm/park.h>
+ #include <asm/wasm.h>
+ #include <asm/x86.h>
+ 
+@@ -120,19 +119,6 @@ void kw_stack_drain(void)
+ 	raw_spin_unlock_irqrestore(&d->lock, flags);
+ }
+ 
+-/*
+- * A restored snapshot, on CPU 0 before the others start again: the stacks
+- * a CPU held at the snapshot point had still to drop were the old hosts',
+- * which are gone with all the others.
+- */
+-void kw_stack_drops_reset(void)
+-{
+-	int cpu;
+-
+-	for_each_possible_cpu(cpu)
+-		WRITE_ONCE(per_cpu_ptr(&kw_stack_drops, cpu)->n, 0);
+-}
+-
+ static int kw_move_show(struct seq_file *m, void *v)
+ {
+ 	struct kw_move_stats s = { };
+@@ -177,14 +163,6 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
+ 	/* Atomic: other CPUs set flags of these tasks (need_resched). */
+ 	if (test_ti_thread_flag(task_thread_info(next), TIF_NEVER_RUN)) {
+ 		clear_ti_thread_flag(task_thread_info(next), TIF_NEVER_RUN);
+-		/*
+-		 * A parked task resumes where it is held, so its old stack is
+-		 * this host's, which drops it now; were it elsewhere, that
+-		 * CPU's host must learn it.
+-		 */
+-		if (unlikely(READ_ONCE(next->thread.park_state) == KW_PARK_RESUMING &&
+-			     next->thread.stack_cpu != cpu))
+-			kw_stack_drop(next->thread.stack_cpu, next);
+ 		is_new = 1;
+ 	} else if (unlikely(next->thread.stack_cpu != cpu)) {
+ 		/* Moved while released: start it here, drop the old stack there. */
+@@ -364,17 +342,13 @@ void arch_kthread_move(int cpu, int (*fn)(void *), void *arg)
+ 
+ /*
+  * Called from ret_from_fork (entry.S) on the new task's fresh Wasm stack:
+- * a task's first run, a task that moved to this CPU (SMP), or a parked
+- * task resuming (park.c).
++ * a task's first run, or a task that moved to this CPU (SMP).
+  */
+ asmlinkage void __ret_from_fork(struct task_struct *prev)
+ {
+ 	struct pt_regs *regs = current_pt_regs();
+ 
+ #ifdef CONFIG_SMP
+-	/* A parked task is still held here from before it parked (park.c). */
+-	if (unlikely(READ_ONCE(current->thread.park_state) != KW_PARK_NONE))
+-		kw_park_resume(prev);
+ 	/*
+ 	 * From now on the task's wasm stack lives in this CPU's thread, which
+ 	 * alone can resume it: hold it here (ARCH_TASKS_STAY_ON_CPU). Still
+@@ -393,9 +367,6 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
+ 		current->thread.movable = 0;
+ 		kw_user_resume(prev);
+ 	}
+-#else
+-	if (unlikely(READ_ONCE(current->thread.park_state) != KW_PARK_NONE))
+-		kw_park_resume(prev);
+ #endif
+ 
+ 	schedule_tail(prev);
+@@ -447,9 +418,6 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 	}
+ 	childregs->kernel = 0;
+ 	childregs->cause = PT_CAUSE_NONE;
+-	p->thread.park_fn = NULL;
+-	p->thread.park_arg = NULL;
+-	p->thread.park_state = KW_PARK_NONE;
+ #ifdef CONFIG_SMP
+ 	p->thread.restart_fn = NULL;
+ 	p->thread.movable = 0;
+diff --git a/arch/wasm/kernel/prof.c b/arch/wasm/kernel/prof.c
+deleted file mode 100644
+--- a/arch/wasm/kernel/prof.c
++++ /dev/null
+@@ -1,314 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-only */
+-/*
+- * Guest PC sampling for the host (js/core/profile.ts): where user time goes,
+- * by task and user pc, in two domains.
+- *
+- * - Time: the host sets WASM_IRQ_PROFILE in each CPU's word of pending
+- *   interrupts at its own rate (it needs a thread of its own, so a shared
+- *   memory: the SMP kernel). kwemu polls the word at block ends, so the bit
+- *   stops user code within a block, and the sample takes the pc there and,
+- *   from kw_debug_last_stop(), the block that ran before it (the stop pc is
+- *   the next block's start) and the tier that saw it. If the last kw_run()
+- *   retired nothing (the bit was pending when it began) or the bit is taken
+- *   outside user mode, the time went to the kernel or idle, and the sample
+- *   says so.
+- * - Instructions: every insn_period user instructions of a CPU, exactly, by
+- *   lowering kwemu's budget to what is left of the period (its budget is
+- *   exact) and giving the slice the rest back afterwards.
+- *
+- * Each CPU writes its own ring (single producer, interrupts off; the host is
+- * the single consumer), so nothing is shared between CPUs. Samples that find
+- * the ring full are counted. The state is plain memory: a snapshot keeps it,
+- * and the host resets the rings and the flags when it attaches.
+- *
+- * A user sample also says which file backs its address and at what offset
+- * (kw_prof_where()), so the host can add up the same code across processes
+- * whatever ASLR did. That needs the task's mmap_lock, which the interrupt
+- * cannot take: a user time sample is only noted by kw_prof_tick() and
+- * recorded by kw_prof_user_tick() right after, in do_user_interrupt(), and
+- * an instruction sample in user_mode_loop(). Both are task context with
+- * interrupts off and nothing held, on the way back to user mode, so a
+- * trylock (never a sleep) suffices; a busy lock leaves the file unknown.
+- * Each file gets an id when first seen (keyed by device and inode, so all
+- * processes share it) and its path, once, in kw_prof_files[], which the host
+- * reads by id; when the KW_PROF_FILES slots are taken, further files are
+- * KW_PROF_FILE_FULL.
+- */
+-
+-#include <linux/dcache.h>
+-#include <linux/fs.h>
+-#include <linux/hash.h>
+-#include <linux/init.h>
+-#include <linux/mm.h>
+-#include <linux/mmap_lock.h>
+-#include <linux/percpu.h>
+-#include <linux/pid.h>
+-#include <linux/sched.h>
+-#include <linux/sched/task_stack.h>
+-#include <linux/smp.h>
+-#include <linux/string.h>
+-#include <asm/irq.h>
+-#include <asm/kw_emu.h>
+-#include <asm/kwcpu.h>
+-#include <asm/kwprof.h>
+-#include <asm/ptrace.h>
+-#include <asm/wasm.h>
+-
+-/* kwemu, not part of its ABI: how the last interrupt or budget stop was seen. */
+-u32 kw_debug_last_stop(struct kw_cpu *cpu, u64 *block);
+-
+-struct kw_prof kw_prof = {
+-	.version	= KW_PROF_VERSION,
+-	.nr_rings	= NR_CPUS,
+-	.ring_size	= KW_PROF_RING,
+-	.rec_size	= sizeof(struct kw_prof_sample),
+-	.ring_stride	= sizeof(struct kw_prof_ring),
+-	.rings_off	= offsetof(struct kw_prof, rings),
+-	.irq_bit	= WASM_IRQ_PROFILE,
+-	.max_files	= KW_PROF_FILES,
+-	.path_size	= KW_PROF_PATH,
+-};
+-
+-/* Read by the host: file id n's path is kw_prof_files[n - 1]. */
+-static char kw_prof_files[KW_PROF_FILES][KW_PROF_PATH];
+-
+-/* Which file has which id: open addressing, never more than half full. */
+-#define KW_PROF_HASH_BITS	(ilog2(KW_PROF_FILES) + 1)
+-struct kw_prof_key {
+-	u64 ino;
+-	dev_t dev;
+-	u32 id;		/* 0: free */
+-};
+-static struct kw_prof_key kw_prof_keys[1 << KW_PROF_HASH_BITS];
+-static DEFINE_SPINLOCK(kw_prof_files_lock);
+-static char kw_prof_path_buf[256];	/* d_path() under kw_prof_files_lock */
+-
+-struct kw_prof_cpu {
+-	u64 icount0;	/* cpu->icount when kw_run() began */
+-	u64 retired;	/* user instructions retired since kw_run() last returned for a reason of its own */
+-	u64 carry;	/* retired before a stop that was only the period's end */
+-	u64 left;	/* of the instruction period */
+-	bool counting;	/* this kw_run() counts towards the period */
+-	bool tick;	/* kw_prof_tick() noted a user time sample (below) */
+-	u8 tick_tier;
+-	u64 tick_pc;
+-	u64 tick_block;
+-};
+-
+-static DEFINE_PER_CPU(struct kw_prof_cpu, kw_prof_cpu);
+-
+-static int __init kw_prof_init(void)
+-{
+-	int cpu;
+-
+-	for_each_possible_cpu(cpu)
+-#ifdef CONFIG_SMP
+-		kw_prof.irq_word[cpu] = (u32)(unsigned long)kw_irq_word_of(cpu);
+-#else
+-		kw_prof.irq_word[cpu] = (u32)(unsigned long)&wasm_host_irqs;
+-#endif
+-	kw_prof.files = (u32)(unsigned long)kw_prof_files;
+-	return 0;
+-}
+-early_initcall(kw_prof_init);
+-
+-/* The path the task sees (an overlay's, not its lower layer's), its tail if long. */
+-static void kw_prof_name(struct file *f, char *out)
+-{
+-	char *p = d_path(file_user_path(f), kw_prof_path_buf, sizeof(kw_prof_path_buf));
+-	size_t n;
+-
+-	if (IS_ERR(p)) {
+-		snprintf(out, KW_PROF_PATH, ".../%pD4", f);
+-		return;
+-	}
+-	n = strlen(p);
+-	if (n >= KW_PROF_PATH)
+-		p += n - (KW_PROF_PATH - 1);
+-	strscpy(out, p, KW_PROF_PATH);
+-}
+-
+-/* The id of f's file, naming it when first seen. Interrupts off. */
+-static u32 kw_prof_file_id(struct file *f)
+-{
+-	struct inode *inode = file_inode(f);
+-	dev_t dev = inode->i_sb->s_dev;
+-	u64 ino = inode->i_ino;
+-	u32 i = hash_64(ino ^ ((u64)dev << 32), KW_PROF_HASH_BITS);
+-	struct kw_prof_key *k;
+-	u32 id;
+-
+-	spin_lock(&kw_prof_files_lock);
+-	for (;; i = (i + 1) & (ARRAY_SIZE(kw_prof_keys) - 1)) {
+-		k = &kw_prof_keys[i];
+-		if (!k->id)
+-			break;
+-		if (k->ino == ino && k->dev == dev) {
+-			id = k->id;
+-			goto out;
+-		}
+-	}
+-	id = kw_prof.nr_files;
+-	if (id >= KW_PROF_FILES) {
+-		id = KW_PROF_FILE_FULL;
+-		goto out;
+-	}
+-	kw_prof_name(f, kw_prof_files[id]);
+-	*k = (struct kw_prof_key){ .ino = ino, .dev = dev, .id = ++id };
+-	smp_store_release(&kw_prof.nr_files, id);
+-out:
+-	spin_unlock(&kw_prof_files_lock);
+-	return id;
+-}
+-
+-/*
+- * The file that backs user address addr, and the offset in it. Task context,
+- * interrupts off, nothing held (see above): never sleeps.
+- */
+-static void kw_prof_where(struct kw_prof_sample *s, u64 addr)
+-{
+-	struct mm_struct *mm = current->mm;
+-	struct vm_area_struct *vma;
+-
+-	s->file = KW_PROF_FILE_UNKNOWN;
+-	s->off = 0;
+-	if (!mm || !mmap_read_trylock(mm))
+-		return;
+-	vma = vma_lookup(mm, addr);
+-	if (vma && vma->vm_file) {
+-		s->file = kw_prof_file_id(vma->vm_file);
+-		if (s->file != KW_PROF_FILE_FULL)
+-			s->off = ((u64)vma->vm_pgoff << PAGE_SHIFT) + addr - vma->vm_start;
+-	} else if (vma) {
+-		s->file = KW_PROF_FILE_ANON;
+-	}
+-	mmap_read_unlock(mm);
+-}
+-
+-/*
+- * Interrupts off, on this CPU. `where`: look up the file at block (if set,
+- * else pc), only from task context (see above).
+- */
+-static void kw_prof_record(unsigned int kind, u64 pc, u64 block, unsigned int tier, bool where)
+-{
+-	unsigned int cpu = smp_processor_id();
+-	struct kw_prof_ring *r = &kw_prof.rings[cpu];
+-	struct kw_prof_sample *s;
+-	u32 head = r->head;
+-
+-	BUILD_BUG_ON(sizeof(current->comm) < sizeof(s->comm));
+-	if (head - smp_load_acquire(&r->tail) >= KW_PROF_RING) {
+-		WRITE_ONCE(r->dropped, r->dropped + 1);
+-		return;
+-	}
+-	s = &r->s[head % KW_PROF_RING];
+-	s->pc = pc;
+-	s->block = block;
+-	s->icount = wasm_kw_cpu->icount;
+-	s->pid = task_pid_nr(current);
+-	s->tgid = task_tgid_nr(current);
+-	s->cpu = cpu;
+-	s->kind = kind;
+-	s->tier = tier;
+-	memcpy(s->comm, current->comm, sizeof(s->comm));
+-	if (where) {
+-		kw_prof_where(s, block ? block : pc);
+-	} else {
+-		s->file = KW_PROF_FILE_UNKNOWN;
+-		s->off = 0;
+-	}
+-	smp_store_release(&r->head, head + 1);
+-}
+-
+-/*
+- * Before kw_run(): with instruction samples on, lower the budget to what is
+- * left of the period; returns the part of the slice taken away.
+- */
+-u64 kw_prof_enter(struct kw_cpu *cpu)
+-{
+-	struct kw_prof_cpu *p = this_cpu_ptr(&kw_prof_cpu);
+-	u64 period = READ_ONCE(kw_prof.insn_period);
+-	u64 rest = 0;
+-
+-	p->icount0 = cpu->icount;
+-	p->counting = (READ_ONCE(kw_prof.flags) & KW_PROF_INSNS) && period;
+-	if (!p->counting)
+-		return 0;
+-	if (!p->left || p->left > period)
+-		p->left = period;
+-	if (cpu->budget > p->left) {
+-		rest = cpu->budget - p->left;
+-		cpu->budget = p->left;
+-	}
+-	return rest;
+-}
+-
+-/*
+- * After kw_run(): give the slice its rest back, and take an instruction
+- * sample where the period ended. True if kw_run() stopped only for that
+- * (not a slice end).
+- */
+-bool kw_prof_leave(struct kw_cpu *cpu, struct pt_regs *regs, unsigned int ev, u64 rest)
+-{
+-	struct kw_prof_cpu *p = this_cpu_ptr(&kw_prof_cpu);
+-	u64 retired = cpu->icount - p->icount0;
+-
+-	p->retired = p->carry + retired;
+-	p->carry = 0;
+-	if (!p->counting)
+-		return false;
+-	p->counting = false;
+-	cpu->budget += rest;
+-	if (retired < p->left) {
+-		p->left -= retired;
+-		return false;
+-	}
+-	p->left = 0;
+-	kw_prof_record(KW_PROF_INSN, instruction_pointer(regs), 0, 0, true);
+-	if (ev != KW_EV_BUDGET || !rest)
+-		return false;
+-	/* User code goes on at once: a time sample after this counts it. */
+-	p->carry = p->retired;
+-	return true;
+-}
+-
+-/*
+- * In the interrupt: a user sample is only noted here, and recorded by
+- * kw_prof_user_tick(), which do_user_interrupt() calls right after (the
+- * only caller with a user frame).
+- */
+-void kw_prof_tick(struct pt_regs *regs)
+-{
+-	struct kw_prof_cpu *p = this_cpu_ptr(&kw_prof_cpu);
+-	struct task_struct *t = current;
+-	unsigned int kind;
+-	u64 pc = 0;
+-
+-	if (!(READ_ONCE(kw_prof.flags) & KW_PROF_TIME))
+-		return;
+-	if (user_mode(regs) && p->retired) {
+-		p->tick = true;
+-		p->tick_pc = instruction_pointer(regs);
+-		p->tick_tier = kw_debug_last_stop(wasm_kw_cpu, &p->tick_block);
+-		return;
+-	} else if (is_idle_task(t)) {
+-		kind = KW_PROF_IDLE;
+-	} else {
+-		kind = KW_PROF_KERNEL;
+-		if (user_mode(regs))
+-			pc = instruction_pointer(regs);
+-		else if (!(t->flags & PF_KTHREAD))
+-			pc = instruction_pointer(task_pt_regs(t));
+-	}
+-	kw_prof_record(kind, pc, 0, 0, false);
+-}
+-
+-void kw_prof_user_tick(void)
+-{
+-	struct kw_prof_cpu *p = this_cpu_ptr(&kw_prof_cpu);
+-
+-	if (!p->tick)
+-		return;
+-	p->tick = false;
+-	kw_prof_record(KW_PROF_USER, p->tick_pc, p->tick_block, p->tick_tier, true);
+-}
+diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
+--- a/arch/wasm/kernel/smp.c
++++ b/arch/wasm/kernel/smp.c
+@@ -27,7 +27,6 @@
+ #include <linux/workqueue.h>
+ #include <asm/irq.h>
+ #include <asm/kwcpu.h>
+-#include <asm/park.h>
+ #include <asm/time.h>
+ #include <asm/wasm.h>
+ 
+@@ -105,24 +104,6 @@ asmlinkage void __noreturn kw_secondary_start(void)
+ 	cpu_startup_entry(CPUHP_AP_ONLINE_IDLE);
+ }
+ 
+-#ifdef CONFIG_KW_PARK
+-/*
+- * kw_secondary_resume (entry.S): this CPU of a restored snapshot, in a new
+- * instance in a new thread. Everything the bring-up set up is in the saved
+- * memory (online, its clockevent, its kwemu's ISA and page table, the idle
+- * task's mm); only what lives in the instance is new: the kw_irq_word
+- * global, and kwemu's compiled and decoded code (kw_host_reset()). Its
+- * idle task was held in the park rendezvous; park.c restarts it.
+- */
+-asmlinkage void __noreturn kw_secondary_restart(void)
+-{
+-	unsigned int cpu = smp_processor_id();
+-
+-	kw_irq_word_set(kw_irq_word_of(cpu));
+-	kw_host_reset(wasm_kw_cpu);
+-	kw_park_cpu_resume(cpu);
+-}
+-#endif
+ 
+ void arch_smp_send_reschedule(int cpu)
+ {
+diff --git a/arch/wasm/kernel/sync.c b/arch/wasm/kernel/sync.c
+deleted file mode 100644
+--- a/arch/wasm/kernel/sync.c
++++ /dev/null
+@@ -1,35 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-only */
+-/*
+- * Host-requested sync. The host sets WASM_IRQ_SYNC in wasm_host_irqs when it
+- * may lose the session soon (a browser tab being hidden or closed), and then
+- * waits for the device flush that follows. The handler runs in interrupt
+- * context, so it only queues the work, which does what sync(2) does: write
+- * back every filesystem, commit the journals and flush the devices.
+- * Requests that arrive before the work runs coalesce into one sync; one that
+- * arrives while it runs queues it once more.
+- */
+-
+-#include <linux/init.h>
+-#include <linux/interrupt.h>
+-#include <linux/syscalls.h>
+-#include <linux/workqueue.h>
+-#include <asm/irq.h>
+-
+-static void wasm_sync_work_fn(struct work_struct *work)
+-{
+-	ksys_sync();
+-}
+-
+-static DECLARE_WORK(wasm_sync_work, wasm_sync_work_fn);
+-
+-static irqreturn_t wasm_sync_irq(int irq, void *dev_id)
+-{
+-	queue_work(system_dfl_wq, &wasm_sync_work);
+-	return IRQ_HANDLED;
+-}
+-
+-static int __init wasm_sync_init(void)
+-{
+-	return request_irq(WASM_IRQ_SYNC, wasm_sync_irq, 0, "sync", NULL);
+-}
+-device_initcall(wasm_sync_init);
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -17,8 +17,6 @@
+ #include <asm/irq.h>
+ #include <asm/kw_emu.h>
+ #include <asm/kwcpu.h>
+-#include <asm/kwprof.h>
+-#include <asm/park.h>
+ #include <asm/syscall.h>
+ #include <asm/tlbflush.h>
+ #include <asm/wasm.h>
+@@ -133,8 +131,6 @@ static void do_user_interrupt(struct pt_regs *regs)
+ 
+ 	irqentry_enter_from_user_mode(regs);
+ 	wasm_poll_irqs(regs);
+-	/* A time sample of user code, which needs task context (prof.c). */
+-	kw_prof_user_tick();
+ 	irqentry_exit_to_user_mode(regs);
+ 
+ 	if (yield && IS_ENABLED(CONFIG_SMP)) {
+@@ -150,18 +146,11 @@ static void a64_user_mode_loop(struct pt_regs *regs)
+ 	unsigned int ev;
+ 
+ 	for (;;) {
+-		u64 prof_rest, step_rest = 0;
+-		bool prof, step;
++		u64 step_rest = 0;
++		bool step;
+ 
+ 		regs->cause = PT_CAUSE_NONE;
+ 
+-		/*
+-		 * The exit work is done: the task's whole state is in *regs, and
+-		 * it can park here (park.c) to resume on a fresh stack.
+-		 */
+-		if (unlikely(READ_ONCE(kw_park_users)))
+-			kw_park_user();
+-
+ 		/*
+ 		 * Each entry to user mode is an exception return, and on arm64
+ 		 * ERET clears the local exclusive monitor (qemu-user does the
+@@ -182,11 +171,6 @@ static void a64_user_mode_loop(struct pt_regs *regs)
+ 			cpu->budget = 1;
+ 		}
+ 
+-		/* Guest PC sampling (prof.c): may lower the budget to its period's end. */
+-resume:
+-		prof = !step && kw_prof_active();
+-		prof_rest = unlikely(prof) ? kw_prof_enter(cpu) : 0;
+-
+ 		/*
+ 		 * As after ERET, user mode runs with interrupts enabled. On SMP
+ 		 * without taking what is pending here: kw_run() sees it at once
+@@ -202,13 +186,6 @@ static void a64_user_mode_loop(struct pt_regs *regs)
+ 		ev = kw_run(cpu, &regs->user);
+ 		local_irq_disable();
+ 
+-		/*
+-		 * A stop only for an instruction sample: user code goes on, as if
+-		 * it had not stopped (the exclusive monitor stays).
+-		 */
+-		if (unlikely(prof) && kw_prof_leave(cpu, regs, ev, prof_rest))
+-			goto resume;
+-
+ 		/*
+ 		 * A step that retired its instruction (the budget of 1 used)
+ 		 * traps with pc at the next one, as arm64's software step:
+@@ -411,14 +388,11 @@ void x86_user_mode_loop(struct pt_regs *regs)
+ 	unsigned int ev;
+ 
+ 	for (;;) {
+-		u64 prof_rest, step_rest = 0;
+-		bool prof, step;
++		u64 step_rest = 0;
++		bool step;
+ 
+ 		regs->cause = PT_CAUSE_NONE;
+ 
+-		if (unlikely(READ_ONCE(kw_park_users)))
+-			kw_park_user();
+-
+ 		step = unlikely(test_thread_flag(TIF_SINGLESTEP) ||
+ 				(regs->x86.rflags & X86_EFLAGS_TF)) && cpu->budget;
+ 		if (unlikely(step)) {
+@@ -426,10 +400,6 @@ void x86_user_mode_loop(struct pt_regs *regs)
+ 			cpu->budget = 1;
+ 		}
+ 
+-resume:
+-		prof = !step && kw_prof_active();
+-		prof_rest = unlikely(prof) ? kw_prof_enter(cpu) : 0;
+-
+ #ifdef CONFIG_SMP
+ 		trace_hardirqs_on();
+ 		kw_irq_flags_set(ARCH_IRQ_ENABLED);
+@@ -439,9 +409,6 @@ void x86_user_mode_loop(struct pt_regs *regs)
+ 		ev = kw_x64_run(cpu, &regs->x86);
+ 		local_irq_disable();
+ 
+-		if (unlikely(prof) && kw_prof_leave(cpu, regs, ev, prof_rest))
+-			goto resume;
+-
+ 		/* MOV/POP SS and LSS suppress an interrupt/debug boundary:
+ 		 * complete the next instruction first. */
+ 		if (regs->x86.interrupt_shadow &&

@@ -19,7 +19,15 @@ const parts = [kernel];
 const files = [
     ["roomette.guest_arches", Buffer.from("arm64 amd64")],
     ["roomette.initrd", readFileSync("base.cpio")],
-    ["roomette.cmdline", Buffer.from("console=hvc0 rdinit=/init")],
+    // The kernel's command line, which a host passes on. Besides the console
+    // and the first program:
+    //  - virtio_net.napi_tx=0: the host's network device ends a sent packet
+    //    where it is sent, so its driver need not be interrupted for each.
+    //  - dummy.numdummies=0: no dummy0 interface at boot.
+    //  - nf_conntrack.hashsize=1024: tables of 8 KiB each for connection
+    //    tracking and NAT, instead of 1/16384 of the memory each (512 KiB
+    //    above 1 GiB).
+    ["roomette.cmdline", Buffer.from("console=hvc0 rdinit=/init virtio_net.napi_tx=0 dummy.numdummies=0 nf_conntrack.hashsize=1024")],
     ["roomette.datadisk", readFileSync("datadisk.gz")],
 ];
 for (const [name, data] of files) {

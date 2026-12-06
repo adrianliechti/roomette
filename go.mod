@@ -4,8 +4,10 @@ go 1.27.4
 
 require (
 	github.com/containers/gvisor-tap-vsock v0.9.1
+	github.com/klauspost/compress v1.20.5
 	golang.org/x/arch v0.28.0
 	golang.org/x/sys v0.50.0
+	gvisor.dev/gvisor v0.0.0-20260413194555-9680d69bf798
 )
 
 require (
@@ -25,5 +27,4 @@ require (
 	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/time v0.12.0 // indirect
-	gvisor.dev/gvisor v0.0.0-20260413194555-9680d69bf798 // indirect
 )

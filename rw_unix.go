@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/adrianliechti/roomette/internal/virtio"
 	"golang.org/x/sys/unix"
 )
 
@@ -35,7 +36,7 @@ func readv(f *os.File, bufs [][]byte, off int64) error {
 				}
 				return
 			}
-			bufs, off = advance(bufs, n), off+int64(n)
+			bufs, off = virtio.Skip(bufs, n), off+int64(n)
 		}
 	}); err != nil {
 		return err
@@ -63,7 +64,7 @@ func writev(f *os.File, bufs [][]byte, off int64) error {
 				written = io.ErrShortWrite
 				return
 			}
-			bufs, off = advance(bufs, n), off+int64(n)
+			bufs, off = virtio.Skip(bufs, n), off+int64(n)
 		}
 	}); err != nil {
 		return err
