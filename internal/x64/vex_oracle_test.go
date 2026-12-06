@@ -233,7 +233,7 @@ func normalizeIntel(s string) string {
 		a = strings.TrimSpace(a)
 		a = strings.ReplaceAll(a, " ptr ", " ")
 		a = strings.ReplaceAll(a, "ptr ", "")
-		for _, size := range []string{"xmmword ", "ymmword ", "qword ", "dword ", "word ", "byte ", "oword "} {
+		for _, size := range []string{"xmmword ", "ymmword ", "zmmword ", "qword ", "dword ", "word ", "byte ", "oword "} {
 			a = strings.TrimPrefix(a, size)
 		}
 		if j := strings.Index(a, "["); j >= 0 {
@@ -383,10 +383,10 @@ func sameText(a, b string) bool {
 	return true
 }
 
-// Mnemonics that the disassemblers know behind VEX and x86-64-v3 does not
-// have: AES, PCLMULQDQ, GFNI, the AVX-512 mask instructions, VNNI, IFMA,
-// AMX and later extensions. The decoder has to refuse them.
-var notV3 = regexp.MustCompile(`^(\{vex\} |vfn?m(addsub|subadd|add|sub)(ps|pd|ss|sd) |vpermil2p|vaes|vpclmul|vgf2p8|k[a-z]+[bwdq]$|vpdp|vpmadd52|tile|tt|ldtilecfg|sttilecfg|tdp|tcmmi|tcmmr|ttdp|tmmul|tcvt|vbcstne|vcvtne|vsha512|vsm3|vsm4|cmp[a-z]*xadd|vpdpb|vpdpw|vmovrs|t2rpntlvw|tileload|tconj|ttransp|vcvtbiasph|vcvt2ph|vminmax|vmovw|vcvtph2bf8|ttmmul|kmov|kand|kor|kxor|knot|kadd|kshift|ktest|kunpck|kxnor|kortest|urdmsr|uwrmsr|pbndkb|wrmsrns|rdmsrlist|wrmsrlist|vpermb|vpermw|tzcnti)`)
+// Mnemonics that the disassemblers know behind VEX and x86-64-v4 does not
+// have: AES, PCLMULQDQ, GFNI, VNNI, IFMA, AMX and later extensions. The
+// decoder has to refuse them.
+var vexLater = regexp.MustCompile(`^(\{vex\} |vfn?m(addsub|subadd|add|sub)(ps|pd|ss|sd) |vpermil2p|vaes|vpclmul|vgf2p8|vpdp|vpmadd52|tile|tt|ldtilecfg|sttilecfg|tdp|tcmmi|tcmmr|ttdp|tmmul|tcvt|vbcstne|vcvtne|vsha512|vsm3|vsm4|cmp[a-z]*xadd|vpdpb|vpdpw|vmovrs|t2rpntlvw|tileload|tconj|ttransp|vcvtbiasph|vcvt2ph|vminmax|vmovw|vcvtph2bf8|ttmmul|urdmsr|uwrmsr|pbndkb|wrmsrns|rdmsrlist|wrmsrlist|vpermb|vpermw|tzcnti)`)
 
 func TestVEXOracle(t *testing.T) {
 	gnu, llvm, hw := os.Getenv("ROOMETTE_VEX_GNU"), os.Getenv("ROOMETTE_VEX_LLVM"), os.Getenv("ROOMETTE_VEX_HW")
@@ -429,7 +429,7 @@ func TestVEXOracle(t *testing.T) {
 				agree++
 			case !ok[k] && !o.bad:
 				text := normalizeIntel(o.text)
-				if notV3.MatchString(text) {
+				if vexLater.MatchString(text) {
 					agree++
 					continue
 				}
@@ -465,7 +465,7 @@ func TestVEXOracle(t *testing.T) {
 	}
 	later := func(k int) bool {
 		for _, n := range named {
-			if notV3.MatchString(normalizeIntel(n[k].text)) {
+			if vexLater.MatchString(normalizeIntel(n[k].text)) {
 				return true
 			}
 		}

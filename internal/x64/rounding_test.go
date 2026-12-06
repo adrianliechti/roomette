@@ -25,8 +25,8 @@ func TestRoundingMode(t *testing.T) {
 		copy(m.page[0][:], code)
 		r.rip, r.gpr[0] = 0, 16777219
 		r.mxcsr = 0x3f80 // down
-		le.PutUint64(r.ymm[1][:], math.Float64bits(1))
-		le.PutUint64(r.ymm[2][:], math.Float64bits(-0x1p-60))
+		le.PutUint64(r.zmm[1][:], math.Float64bits(1))
+		le.PutUint64(r.zmm[2][:], math.Float64bits(-0x1p-60))
 		if ev := run(c, 128); ev != gpf {
 			t.Fatalf("native %d: event %d at %#x", native, ev, r.rip)
 		}
@@ -256,10 +256,10 @@ func TestDirectedRounding(t *testing.T) {
 				r := interpret(t, code, 0x1f80|rc<<13, func(r *registers) {
 					r.gpr[0] = uint64(tc.i)
 					for j := 0; j < 16; j += in {
-						setFloat(r.ymm[0][j:], in, tc.a)
-						setFloat(r.ymm[1][j:], in, tc.b)
+						setFloat(r.zmm[0][j:], in, tc.a)
+						setFloat(r.zmm[1][j:], in, tc.b)
 						if tc.op == "cvtsi" {
-							setLane(r.ymm[1][j:], 4, uint64(tc.i))
+							setLane(r.zmm[1][j:], 4, uint64(tc.i))
 						}
 					}
 				})
@@ -268,7 +268,7 @@ func TestDirectedRounding(t *testing.T) {
 					lanes = 16 / max(in, tc.n)
 				}
 				for j := range lanes {
-					if got := lane(r.ymm[0][j*tc.n:], tc.n); got != wantBits {
+					if got := lane(r.zmm[0][j*tc.n:], tc.n); got != wantBits {
 						t.Errorf("% x (%s %g %g %d) rounding %d: lane %d is %#x, want %#x (%g)",
 							code, tc.op, tc.a, tc.b, tc.i, rc, j, got, wantBits, want)
 					}
@@ -305,11 +305,11 @@ func TestRoundingSpecialCases(t *testing.T) {
 		for rc := range uint32(4) {
 			r := interpret(t, tc.code, 0x1f80|rc<<13, func(r *registers) {
 				for j := range 2 {
-					setFloat(r.ymm[0][8*j:], 8, tc.a[j])
-					setFloat(r.ymm[1][8*j:], 8, tc.b[j])
+					setFloat(r.zmm[0][8*j:], 8, tc.a[j])
+					setFloat(r.zmm[1][8*j:], 8, tc.b[j])
 				}
 			})
-			if got := le.Uint64(r.ymm[0][:]); got != math.Float64bits(tc.want[rc]) {
+			if got := le.Uint64(r.zmm[0][:]); got != math.Float64bits(tc.want[rc]) {
 				t.Errorf("%s rounding %d: %#x, want %g", tc.name, rc, got, tc.want[rc])
 			}
 		}
@@ -327,7 +327,7 @@ func TestRoundingSpecialCases(t *testing.T) {
 	} {
 		for rc := range uint32(4) {
 			r := interpret(t, []byte{0xf2, 0x48, 0x0f, 0x2d, 0xc1}, 0x1f80|rc<<13, func(r *registers) {
-				setFloat(r.ymm[1][:], 8, tc.v)
+				setFloat(r.zmm[1][:], 8, tc.v)
 			})
 			if int64(r.gpr[0]) != tc.want[rc] {
 				t.Errorf("cvtsd2si %g rounding %d: %d, want %d", tc.v, rc, int64(r.gpr[0]), tc.want[rc])
@@ -337,11 +337,11 @@ func TestRoundingSpecialCases(t *testing.T) {
 	for rc, want := range [4]float32{16777220, 16777218, 16777220, 16777218} {
 		r := interpret(t, []byte{0x0f, 0x5b, 0xc1}, 0x1f80|uint32(rc)<<13, func(r *registers) {
 			for j := range 4 {
-				setLane(r.ymm[1][4*j:], 4, 16777219)
+				setLane(r.zmm[1][4*j:], 4, 16777219)
 			}
 		})
 		for j := range 4 {
-			if got := math.Float32frombits(uint32(lane(r.ymm[0][4*j:], 4))); got != want {
+			if got := math.Float32frombits(uint32(lane(r.zmm[0][4*j:], 4))); got != want {
 				t.Errorf("cvtdq2ps rounding %d: lane %d is %g, want %g", rc, j, got, want)
 			}
 		}
@@ -360,23 +360,23 @@ func TestDenormalsAreZero(t *testing.T) {
 		0xf2, 0x0f, 0x58, 0xe4, // addsd xmm4,xmm4
 	}
 	r := interpret(t, code, 0x1f80, func(r *registers) {
-		setFloat(r.ymm[2][:], 8, 100)
-		setFloat(r.ymm[3][:], 8, 3)
+		setFloat(r.zmm[2][:], 8, 100)
+		setFloat(r.zmm[3][:], 8, 3)
 	})
-	if got := le.Uint64(r.ymm[4][:]); got != 0 {
+	if got := le.Uint64(r.zmm[4][:]); got != 0 {
 		t.Errorf("addsd of the least denormal with DAZ: %#x, want 0", got)
 	}
-	if got := le.Uint64(r.ymm[2][:]); got != math.Float64bits(0x1.0aaaaaaaaaaabp5) {
+	if got := le.Uint64(r.zmm[2][:]); got != math.Float64bits(0x1.0aaaaaaaaaaabp5) {
 		t.Errorf("divsd 100/3 rounding up: %#x", got)
 	}
 	code[3] = 0x1f // MXCSR 0x1fc0: DAZ alone
 	r = interpret(t, code, 0x1f80, func(*registers) {})
-	if got := le.Uint64(r.ymm[4][:]); got != 0 {
+	if got := le.Uint64(r.zmm[4][:]); got != 0 {
 		t.Errorf("addsd of the least denormal with DAZ alone: %#x, want 0", got)
 	}
 	code[2] = 0x80 // MXCSR 0x1f80
 	r = interpret(t, code, 0x1f80, func(*registers) {})
-	if got := le.Uint64(r.ymm[4][:]); got != 2 {
+	if got := le.Uint64(r.zmm[4][:]); got != 2 {
 		t.Errorf("addsd of the least denormal: %#x, want 2", got)
 	}
 
@@ -408,8 +408,8 @@ func TestDenormalsAreZero(t *testing.T) {
 				in = 4
 			}
 			for j := 0; j < 16; j += in {
-				setFloat(r.ymm[0][j:], in, tc.a)
-				setFloat(r.ymm[1][j:], in, tc.b)
+				setFloat(r.zmm[0][j:], in, tc.a)
+				setFloat(r.zmm[1][j:], in, tc.b)
 			}
 		})
 		if got := tc.result(&r); got != tc.want {
@@ -418,7 +418,7 @@ func TestDenormalsAreZero(t *testing.T) {
 	}
 }
 
-func xmm0(r *registers) uint64  { return le.Uint64(r.ymm[0][:]) }
+func xmm0(r *registers) uint64  { return le.Uint64(r.zmm[0][:]) }
 func rax(r *registers) uint64   { return r.gpr[0] }
 func flags(r *registers) uint64 { return r.flags & (ZF | PF | CF) }
 
@@ -437,12 +437,12 @@ func TestFlushToZero(t *testing.T) {
 		0xf2, 0x0f, 0x59, 0xe5, // mulsd xmm4,xmm5
 	}
 	r := interpret(t, code, 0x1f80, func(*registers) {})
-	if got := le.Uint64(r.ymm[4][:]); got != 0 || r.mxcsr&0x30 != 0x30 {
+	if got := le.Uint64(r.zmm[4][:]); got != 0 || r.mxcsr&0x30 != 0x30 {
 		t.Errorf("mulsd 2^-1022 by 0.5 with FTZ: %#x and MXCSR %#x, want 0 and 0x9fb0", got, r.mxcsr)
 	}
 	code[3] = 0x1f // MXCSR 0x1f80
 	r = interpret(t, code, 0x1f80, func(*registers) {})
-	if got := le.Uint64(r.ymm[4][:]); got != 0x0008000000000000 {
+	if got := le.Uint64(r.zmm[4][:]); got != 0x0008000000000000 {
 		t.Errorf("mulsd 2^-1022 by 0.5: %#x, want 0x0008000000000000", got)
 	}
 
@@ -481,15 +481,15 @@ func TestFlushToZero(t *testing.T) {
 				in = 4
 			}
 			for j := 0; j < 16; j += in {
-				setFloat(r.ymm[0][j:], in, tc.a)
-				setFloat(r.ymm[1][j:], in, tc.b)
+				setFloat(r.zmm[0][j:], in, tc.a)
+				setFloat(r.zmm[1][j:], in, tc.b)
 			}
 		})
 		n := 8
 		if tc.code[0] == 0xf3 || tc.code[2] == 0x5a {
 			n = 4
 		}
-		if got := lane(r.ymm[0][:], n); got != tc.want {
+		if got := lane(r.zmm[0][:], n); got != tc.want {
 			t.Errorf("%s: %#x, want %#x", tc.name, got, tc.want)
 		}
 	}

@@ -7,14 +7,15 @@ import (
 // The instructions of AVX and AVX2 that move elements across lanes or
 // by masks and indexes: broadcasts, the inserts, extracts and permutes of
 // lanes and elements, blends of doublewords, shifts by a count for each
-// element, masked loads and stores and gathers.
+// element, masked loads and stores and gathers. Those that AVX-512 has
+// too run here at its lengths and with its elements of words.
 
 func (c *CPU) avx2() bool {
 	i := c.inst
 	a, b, d := i.Args[0], i.Args[1], i.Args[2]
 	_, size, _ := VectorReg(a)
 	imm := func(arg x.Arg) int { return int(byte(c.read(arg, 1))) }
-	var out ymm
+	var out vec
 	switch i.Op {
 	case x.VBROADCASTSS, x.VBROADCASTSD, x.VPBROADCASTB, x.VPBROADCASTW, x.VPBROADCASTD, x.VPBROADCASTQ,
 		x.VBROADCASTF128, x.VBROADCASTI128:
@@ -61,7 +62,7 @@ func (c *CPU) avx2() bool {
 		if i.Op == x.VPERMILPD {
 			n = 8
 		}
-		var s, sel ymm
+		var s, sel vec
 		var ok bool
 		_, constant := d.(x.Imm)
 		if constant {
@@ -71,7 +72,7 @@ func (c *CPU) avx2() bool {
 				if n == 4 {
 					sel[4*j] = byte(k >> (2 * (j % 4)) & 3)
 				} else {
-					sel[8*j] = byte(k >> (j % 4) & 1 << 1)
+					sel[8*j] = byte(k >> (j % 8) & 1 << 1)
 				}
 			}
 		} else {
@@ -97,18 +98,19 @@ func (c *CPU) avx2() bool {
 		if !ok || !ok2 {
 			return false
 		}
-		for j := range 8 {
-			k := int(idx[4*j]) & 7
+		for j := range size / 4 {
+			k := int(idx[4*j]) & (size/4 - 1)
 			copy(out[4*j:4*j+4], s[4*k:])
 		}
 	case x.VPERMQ, x.VPERMPD:
+		// By a constant, within each half of a ZMM register.
 		s, ok := c.vread(b)
 		if !ok {
 			return false
 		}
 		k := imm(d)
-		for j := range 4 {
-			from := k >> (2 * j) & 3
+		for j := range size / 8 {
+			from := j&^3 | k>>(2*(j&3))&3
 			copy(out[8*j:8*j+8], s[8*from:])
 		}
 	case x.VPBLENDD:
@@ -124,27 +126,34 @@ func (c *CPU) avx2() bool {
 				copy(out[4*j:4*j+4], s[4*j:])
 			}
 		}
-	case x.VPSLLVD, x.VPSLLVQ, x.VPSRLVD, x.VPSRLVQ, x.VPSRAVD:
+	case x.VPSLLVW, x.VPSLLVD, x.VPSLLVQ, x.VPSRLVW, x.VPSRLVD, x.VPSRLVQ, x.VPSRAVW, x.VPSRAVD, x.VPSRAVQ:
 		h, ok := c.vread(b)
 		s, ok2 := c.vread(d)
 		if !ok || !ok2 {
 			return false
 		}
 		n := 4
-		if i.Op == x.VPSLLVQ || i.Op == x.VPSRLVQ {
+		switch i.Op {
+		case x.VPSLLVW, x.VPSRLVW, x.VPSRAVW:
+			n = 2
+		case x.VPSLLVQ, x.VPSRLVQ, x.VPSRAVQ:
 			n = 8
 		}
 		for j := 0; j < size; j += n {
 			v, count := lane(h[j:], n), lane(s[j:], n)
-			switch {
-			case i.Op == x.VPSRAVD:
+			switch i.Op {
+			case x.VPSRAVW, x.VPSRAVD, x.VPSRAVQ:
 				v = uint64(signed(v, n) >> min(count, 63))
-			case count >= uint64(8*n):
-				v = 0
-			case i.Op == x.VPSLLVD || i.Op == x.VPSLLVQ:
-				v <<= count
+			case x.VPSLLVW, x.VPSLLVD, x.VPSLLVQ:
+				v = v << min(count, 63)
+				if count >= uint64(8*n) {
+					v = 0
+				}
 			default:
-				v >>= count
+				v = v >> min(count, 63)
+				if count >= uint64(8*n) {
+					v = 0
+				}
 			}
 			setLane(out[j:], n, v)
 		}
@@ -181,7 +190,7 @@ func (c *CPU) vexMasked() bool {
 	va := c.address(mem, true)
 	size := i.MemBytes
 	if !store {
-		var out ymm
+		var out vec
 		for j := 0; j < size; j += n {
 			if m[j+n-1]&0x80 != 0 && !c.transfer(va+uint64(j), out[j:j+n], false) {
 				return true
@@ -234,13 +243,13 @@ func (c *CPU) gather() bool {
 	}
 	count := min(dstSize/n, indexSize/w)
 	r := c.r
-	index := r.ymm[idx]
+	index := r.zmm[idx]
 	base := mem
 	base.Index, base.Scale = 0, 0
 	at := c.address(base, false)
 	segment := c.address(base, true) - at
 	for j := range count {
-		if r.ymm[msk][j*n+n-1]&0x80 != 0 {
+		if r.zmm[msk][j*n+n-1]&0x80 != 0 {
 			va := at + uint64(signed(lane(index[j*w:], w), w))*uint64(mem.Scale)
 			if i.AddrSize == 32 {
 				va = uint64(uint32(va))
@@ -250,11 +259,11 @@ func (c *CPU) gather() bool {
 			if !c.transfer(va, e[:n], false) {
 				return true
 			}
-			copy(r.ymm[dst][j*n:], e[:n])
+			copy(r.zmm[dst][j*n:], e[:n])
 		}
-		clear(r.ymm[msk][j*n : j*n+n])
+		clear(r.zmm[msk][j*n : j*n+n])
 	}
-	clear(r.ymm[msk][count*n:])
-	clear(r.ymm[dst][count*n:])
+	clear(r.zmm[msk][count*n:])
+	clear(r.zmm[dst][count*n:])
 	return true
 }

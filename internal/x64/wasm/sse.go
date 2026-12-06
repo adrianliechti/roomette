@@ -49,7 +49,22 @@ const (
 	xrYMM  = 448
 )
 
-func ymmOff(n int) uint32 { return xrYMM + 32*uint32(n) }
+// ymmOff is where the frame has vector register n: its XMM and YMM
+// registers are the lower parts of its ZMM register.
+func ymmOff(n int) uint32 { return xrYMM + 64*uint32(n) }
+
+// clearZMM zeros the upper half of ZMM register n, as an instruction of
+// VEX does that writes the register, where the guest may have AVX-512.
+func (t *xwtr) clearZMM(n int) {
+	if x64.SupportedISA&x64.V4ISA == 0 {
+		return
+	}
+	for k := uint32(32); k < 64; k += 16 {
+		t.C.LocalGet(xlRegs)
+		t.C.V128Const([16]byte{})
+		t.C.V128Store(0, ymmOff(n)+k)
+	}
+}
 
 // xmmOf says which XMM register a is.
 func xmmOf(a x.Arg) (int, bool) {

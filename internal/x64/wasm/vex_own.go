@@ -35,6 +35,7 @@ func (t *xwtr) vexOwn() bool {
 				zero()
 				c.V128Store(0, ymmOff(n)+k)
 			}
+			t.clearZMM(n)
 		}
 		return true
 	case x.VMOVSS, x.VMOVSD:

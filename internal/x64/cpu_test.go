@@ -47,20 +47,28 @@ func bareCPU() (*CPU, *testMemory, *registers) {
 	r.fpuCW = 0x37f
 	r.fpuTW = 0xffff
 	r.mxcsr = 0x1f80
-	// The XCR0 that the kernel gives a task: AVX's state where it is
-	// offered.
-	r.xcr0 = 3
-	if SupportedISA&isaAVX != 0 {
-		r.xcr0 = 7
-	}
+	r.xcr0 = taskXCR0()
 	return c, m, r
+}
+
+// taskXCR0 is the XCR0 that the kernel gives a task: x87 and SSE, and the
+// state of AVX and of AVX-512 where they are offered.
+func taskXCR0() uint64 {
+	switch {
+	case SupportedISA&isaAVX512F != 0:
+		return 0xe7
+	case SupportedISA&isaAVX != 0:
+		return 7
+	}
+	return 3
 }
 
 func run(c *CPU, left uint64) uint64 { le.PutUint64(c.ram[24:], left); return c.Run(0, 128) }
 
 func TestRegisterFrame(t *testing.T) {
 	var r registers
-	if unsafe.Sizeof(r) != 992 || unsafe.Offsetof(r.rip) != 128 || unsafe.Offsetof(r.fsBase) != 152 || unsafe.Offsetof(r.mxcsr) != 284 || unsafe.Offsetof(r.ymm) != 448 {
+	if unsafe.Sizeof(r) != frameBytes || frameBytes != 2624 || unsafe.Offsetof(r.rip) != 128 || unsafe.Offsetof(r.fsBase) != 152 ||
+		unsafe.Offsetof(r.mxcsr) != 284 || unsafe.Offsetof(r.zmm) != 448 || unsafe.Offsetof(r.k) != 2496 || unsafe.Offsetof(r.interruptShadow) != 2560 {
 		t.Fatal("Go register frame differs from the Linux CPU ABI")
 	}
 }
@@ -268,12 +276,12 @@ func TestV2MemoryWidths(t *testing.T) {
 	r.gpr[7] = 3*4096 - 2
 	m.access[3] = 0
 	m.page[2][4094], m.page[2][4095] = 5, 0xfc
-	if run(c, 1) != EvBudget || le.Uint64(r.ymm[0][:]) != 5 || le.Uint64(r.ymm[0][8:]) != 0xfc {
+	if run(c, 1) != EvBudget || le.Uint64(r.zmm[0][:]) != 5 || le.Uint64(r.zmm[0][8:]) != 0xfc {
 		t.Fatal("PMOVZXBQ source width")
 	}
 	r.rip, r.gpr[7] = 0, 3*4096-1
-	before := r.ymm[0]
-	if run(c, 1) != fault || c.addr != 3*4096 || r.ymm[0] != before {
+	before := r.zmm[0]
+	if run(c, 1) != fault || c.addr != 3*4096 || r.zmm[0] != before {
 		t.Fatal("fault changed destination")
 	}
 }
@@ -369,13 +377,13 @@ func TestRoundUnmaskedException(t *testing.T) {
 	c, m, r := testCPU(t)
 	copy(m.page[0][:], []byte{0x66, 0x0f, 0x3a, 0x0a, 0xc1, 0x00}) // roundss xmm0,xmm1,nearest
 	r.mxcsr &^= 1 << 12
-	le.PutUint32(r.ymm[1][:], 0x3fc00000)
-	before := r.ymm[0]
-	if run(c, 1) != fpe || c.detail != 19<<32|6 || r.rip != 0 || r.ymm[0] != before || r.mxcsr&(1<<5) == 0 {
+	le.PutUint32(r.zmm[1][:], 0x3fc00000)
+	before := r.zmm[0]
+	if run(c, 1) != fpe || c.detail != 19<<32|6 || r.rip != 0 || r.zmm[0] != before || r.mxcsr&(1<<5) == 0 {
 		t.Fatal("unmasked precision exception must preserve the destination")
 	}
 	r.mxcsr |= 1 << 12
-	if run(c, 1) != EvBudget || le.Uint32(r.ymm[0][:]) != 0x40000000 {
+	if run(c, 1) != EvBudget || le.Uint32(r.zmm[0][:]) != 0x40000000 {
 		t.Fatal("restart after masking precision")
 	}
 }
@@ -394,7 +402,7 @@ func TestReciprocal(t *testing.T) {
 }
 
 // TestUnimplementedVectorState: without what x86-64-v3 adds, as with
-// ROOMETTE_X64_V3=0, CPUID offers none of it and its instructions are
+// ROOMETTE_X64_LEVEL=v2, CPUID offers none of it and its instructions are
 // invalid.
 func TestUnimplementedVectorState(t *testing.T) {
 	saved := SupportedISA
@@ -435,7 +443,7 @@ func TestPackedStringLengthWidth(t *testing.T) {
 		c, m, r := testCPU(t)
 		copy(m.page[0][:], test.code)
 		r.gpr[0], r.gpr[2] = 1<<32, 16
-		r.ymm[0][0], r.ymm[1][0] = 'a', 'a'
+		r.zmm[0][0], r.zmm[1][0] = 'a', 'a'
 		if run(c, 1) != EvBudget || r.gpr[1] != test.index {
 			t.Fatalf("PCMPESTRI %x index %d, want %d", test.code, r.gpr[1], test.index)
 		}

@@ -17,7 +17,7 @@ const (
 	cpuIRQ    = 16
 	cpuBudget = 24
 	cpuBytes  = 64
-	x64Frame  = 992 // struct kw_x64_regs
+	x64Frame  = 2624 // struct kw_x64_regs
 )
 
 // CPU serves the kernel's guest CPU imports (cpu_run, cpu_x64_run and

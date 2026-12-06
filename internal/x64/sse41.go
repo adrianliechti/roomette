@@ -25,7 +25,7 @@ func (c *CPU) dot(n int, d, s []byte, imm byte, vex bool) bool {
 	if vex {
 		flag = c.flag
 	}
-	var t ymm
+	var t vec
 	lanes := len(d) / 16
 	var status uint32
 	for l := 0; l < 16*lanes; l += 16 {
@@ -158,7 +158,7 @@ func (c *CPU) sse41() bool {
 			take := imm&(1<<(j/n)) != 0
 			switch i.Op {
 			case x.BLENDVPD, x.BLENDVPS, x.PBLENDVB:
-				take = c.r.ymm[0][j+n-1]&0x80 != 0
+				take = c.r.zmm[0][j+n-1]&0x80 != 0
 			}
 			if take {
 				copy(d[j:j+n], s[j:j+n])

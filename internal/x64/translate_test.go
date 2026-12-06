@@ -189,26 +189,22 @@ func snippetRegisters(r *registers, at, seed uint64) {
 			r.gpr[i] = uint64(int64(int8(r.gpr[i])))
 		}
 	}
-	for i := range r.ymm {
+	for i := range r.zmm {
 		for j := range 16 {
-			r.ymm[i][j] = byte(rng.Uint32())
+			r.zmm[i][j] = byte(rng.Uint32())
 		}
 	}
 	// Two doubles of ordinary size in the registers that the floating
 	// point of the snippets reads.
-	le.PutUint64(r.ymm[2][:], 0x4059000000000000)
-	le.PutUint64(r.ymm[3][:], 0x3ff8000000000000)
+	le.PutUint64(r.zmm[2][:], 0x4059000000000000)
+	le.PutUint64(r.zmm[3][:], 0x3ff8000000000000)
 	r.gpr[2], r.gpr[6], r.gpr[7] = 0x2000, 0x2080, 0x2100
 	r.gpr[4], r.gpr[5], r.gpr[12] = 0x4f00, 0x4f80, 0x2400
 	r.fsBase, r.gsBase = 0x2200, 0x2300
 	r.mxcsr = 0x1f80
 	r.flags = 0x202 | seed&1
 	r.rip = at
-	// What the kernel enables: x87 and SSE, and AVX where it is offered.
-	r.xcr0 = 3
-	if SupportedISA&isaAVX != 0 {
-		r.xcr0 = 7
-	}
+	r.xcr0 = taskXCR0()
 }
 
 func TestTranslatorMatchesInterpreter(t *testing.T) {
@@ -248,9 +244,9 @@ func TestTranslatorMatchesInterpreter(t *testing.T) {
 								t.Errorf("register %d: %#x, the interpreter's is %#x", g, rn.gpr[g], ri.gpr[g])
 							}
 						}
-						for x := range ri.ymm {
-							if ri.ymm[x] != rn.ymm[x] {
-								t.Errorf("ymm%d: %x, the interpreter's is %x", x, rn.ymm[x], ri.ymm[x])
+						for x := range ri.zmm {
+							if ri.zmm[x] != rn.zmm[x] {
+								t.Errorf("ymm%d: %x, the interpreter's is %x", x, rn.zmm[x], ri.zmm[x])
 							}
 						}
 						t.Fatalf("seed %d round %d: rip %#x flags %#x mxcsr %#x, the interpreter's are %#x %#x %#x",

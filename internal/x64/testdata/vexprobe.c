@@ -11,10 +11,11 @@
 //	ld -static -e _start vexprobe.o -o vexprobe
 //	./vexprobe vex.bin > hw.txt
 //
-// Every general register but RSP holds the address of a large readable
-// and writable mapping, so that any address that ModRM, SIB and a small
+// Every general register holds the address of a large readable and
+// writable mapping, so that any address that ModRM, SIB and a small
 // displacement make from them is in it, and the vector registers are
-// zero.
+// zero. RSP too: an instruction that the decoder refuses runs into the
+// bytes after it, which may return or push.
 
 typedef unsigned long u64;
 typedef unsigned int u32;
@@ -56,6 +57,7 @@ __asm__(".text\n"
 	"	mov %rax, %r12\n mov %rax, %r13\n mov %rax, %r14\n mov %rax, %r15\n"
 	"	push $0x202\n popf\n"
 	"	mov $0x1000000, %rsi\n"
+	"	mov %rsi, %rsp\n"
 	"	jmp *code_at(%rip)\n"
 	"recover:\n"
 	"	mov saved+0(%rip), %rbx\n"

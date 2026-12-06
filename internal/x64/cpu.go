@@ -44,9 +44,10 @@ type registers struct {
 	fpuCW, fpuSW, fpuTW, fpuOp         uint16
 	fpuIP, fpuDP                       uint64
 	st                                 [8][16]byte
-	ymm                                [16][32]byte
+	zmm                                [32][64]byte
+	k                                  [8]uint64
 	interruptShadow                    uint64
-	_                                  [3]uint64
+	_                                  [7]uint64
 }
 
 type Memory interface {
@@ -83,6 +84,10 @@ type CPU struct {
 	laneInst  x.Inst
 	collect   bool
 	collected uint32
+	// The elements of the EVEX instruction that runs (avx512.go), and
+	// those of them that its opmask selects.
+	elements int
+	active   uint64
 	// stop, if set, is asked at each branch taken whether Run should stop
 	// at its target.
 	stop func(pc uint64) bool
@@ -206,7 +211,7 @@ func (c *CPU) ISA() uint64 { return c.isa }
 func (c *CPU) ExecPage(pc uint64) []byte { return c.mem.UserPage(pc, 2) }
 
 // frameBytes is the size of struct kw_x64_regs.
-const frameBytes = 992
+const frameBytes = 2624
 
 // Interpret is Run for a translator that leaves to the interpreter what it
 // does not take: with the budget in struct kw_cpu cut to limit, of which it
@@ -629,6 +634,9 @@ func Decode(b []byte) (x.Inst, error) {
 		case 0xc4, 0xc5:
 			inst, err = decodeVEX(b, p)
 			matched = true
+		case 0x62:
+			inst, err = decodeEVEX(b, p)
+			matched = true
 		case 0x66, 0xf0, 0xf2, 0xf3:
 			if vexAfterPrefix(b[p:]) {
 				inst, err, matched = x.Inst{}, x.ErrUnrecognized, true
@@ -649,11 +657,6 @@ func Decode(b []byte) (x.Inst, error) {
 	}
 	if !matched {
 		inst, err = decodeChecked(b)
-		if err == nil && inst.Op >= x.KADDB && inst.Op < OpANDN {
-			// What x86asm decodes of EVEX: AVX-512, which this processor
-			// does not have.
-			inst, err = x.Inst{}, x.ErrUnrecognized
-		}
 	}
 	// x86asm represents ModRM disp32 as an unsigned word. Long mode
 	// sign-extends it. The A0..A3 moffs encodings have a full address.
