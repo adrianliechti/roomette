@@ -418,7 +418,7 @@ func (t *translator) fp(inst uint32) bool {
 			t.movTo(true, vreg(rd, half), rax)
 		}
 	default:
-		return t.simd(inst)
+		return t.vfp(inst) || t.simd(inst)
 	}
 	return true
 }

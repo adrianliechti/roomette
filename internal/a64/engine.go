@@ -977,6 +977,9 @@ func (e *Engine) access(inst uint32) memOp {
 // returns where translated code goes on, or 0 if the access is the
 // reference's to make.
 func (e *Engine) fill(regs []byte, d *exitDesc) uintptr {
+	if sveMem(d.inst) {
+		return e.fillSVE(regs, d)
+	}
 	m := e.access(d.inst)
 	va := e.address(regs, m, e.pcOf(d))
 	if va>>12 == (va+uint64(m.Total)-1)>>12 {

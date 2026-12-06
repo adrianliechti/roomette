@@ -26,6 +26,7 @@ const (
 	lateChain         // the target's block is not known yet
 	lateJump          // the target, in rax, is not in the jump cache
 	lateStep          // the instruction is the reference's after all
+	lateMissAt        // lateMiss of an access whose guest address is in rax: SVE's
 )
 
 // xcc is the host's condition for each of the guest's, given the flags as
@@ -1543,6 +1544,13 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 		ok = t.dpReg(inst)
 	case 7, 15:
 		ok = t.fp(inst)
+	case 2:
+		ok = t.e.isa&IsaSVE != 0 && t.sve(inst)
+		for i := lates; ok && i < len(t.late); i++ {
+			if t.late[i].kind == lateMissAt { // one that spans two pages: sveStraddle
+				t.late[i].after = len(t.b)
+			}
+		}
 	}
 	if !ok {
 		t.b, t.late, t.flags, t.fpChecked = t.b[:mark], t.late[:lates], flags, checked
@@ -1620,7 +1628,10 @@ func (e *Engine) translate(pc uint64, pg *page) *block {
 			if l.linked {
 				pg.links = append(pg.links, uint64(id))
 			}
-		case lateMiss:
+		case lateMiss, lateMissAt:
+			if l.kind == lateMissAt {
+				t.movTo(true, slot(slotAux), rax)
+			}
 			d := exitDesc{kind: xMiss, pc: l.pc, inst: l.inst, resume: t.base + uintptr(l.resume), k: l.k}
 			if l.after != 0 {
 				d.after = t.base + uintptr(l.after)
