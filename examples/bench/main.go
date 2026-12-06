@@ -23,13 +23,14 @@
 // given): the copy in tmpfs, which gets half of it, holds two files of
 // 512 MiB. So do the reclaim workloads, which fill a gibibyte of the
 // guest's page cache and print how much memory the host process has
-// (Linux only) after each step.
+// (Linux only) after each step. They run last: the memory that they give
+// back, the host has to fault in again for whatever runs after them.
 //
 // The net workloads move data over TCP between the guest and a listener on
 // the gateway (Network.Listen, and ListenAt for IPv6), and between the
 // guest and a server on the host's loopback (127.0.0.1, which the guest
-// reaches over IPv4 and IPv6). The simd group runs, for each program in the -simd
-// directory, each of its workloads: see simd/simd.c.
+// reaches over IPv4 and IPv6). The simd group runs, for each program in
+// the -simd directory, each of its workloads: see simd/simd.c.
 package main
 
 import (
@@ -219,6 +220,7 @@ func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox, simd s
 		if err != nil {
 			return err
 		}
+		var more []workload
 		for _, path := range programs {
 			program, err := os.ReadFile(path)
 			if err != nil {
@@ -227,10 +229,13 @@ func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox, simd s
 			name := filepath.Base(path)
 			files[name] = program
 			for _, w := range simdWorkloads {
-				workloads = append(workloads, workload{"simd", strings.TrimPrefix(name, "simd-") + " " + w, 0,
+				more = append(more, workload{"simd", strings.TrimPrefix(name, "simd-") + " " + w, 0,
 					fmt.Sprintf("/%s %s > /dev/null || echo '%s %s failed'", name, w, name, w)})
 			}
 		}
+		// Before the reclaim workloads, which run last.
+		at := slices.IndexFunc(workloads, func(w workload) bool { return w.group == "reclaim" })
+		workloads = slices.Insert(workloads, at, more...)
 	}
 	var chosen []int
 	network := false
