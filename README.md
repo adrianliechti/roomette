@@ -64,6 +64,7 @@ hello from Linux 7.3.7+ aarch64
 | `ConsoleInput` | Optional. What the guest's programs read from the console, as if typed at a terminal; it waits until the guest runs its first program. `Console` is never read from. |
 | `Disks` | Files attached as block devices `/dev/vda`, `/dev/vdb` and so on. |
 | `Network` | An optional private network from `NewNetwork`: the guest's `eth0`. |
+| `Certificates` | Optional. Certificate authorities, as PEM, for the guest to trust besides its distribution's. `HostCertificates()` gives those that the host trusts, such as a company's root for a proxy that inspects TLS. See [Proxies and certificates](#proxies-and-certificates). |
 | `Sockets` | The guest's `AF_VSOCK` sockets, from `vsock.New`: streams between guest programs and this process with no network between them. See [Sockets](#sockets). |
 | `Shares` | File systems of the host, such as a directory, that the guest mounts with `mount -t virtiofs`. See [Shared directories](#shared-directories). |
 | `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 128 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory, and those that it frees go back to the host within seconds. The kernel touches about 1.5 % of them when it boots, for its record of every page: 2 GiB and a second for a guest of 128 GiB. |
@@ -87,7 +88,7 @@ Run one with `go run ./examples/hello`. Each takes `-memory`, the guest's memory
 | [network](examples/network) | A host service that the guest calls, and a guest port published on the host. |
 | [sockets](examples/sockets) | The same two directions over `AF_VSOCK` sockets, with no network in the guest. |
 | [share](examples/share) | A directory of the host, mounted in the guest. |
-| [debian](examples/debian) | Debian with a persistent disk, running a command. |
+| [debian](examples/debian) | Debian with a persistent disk, running a command with the host's proxy servers and certificate authorities. |
 | [bench](examples/bench) | Fixed CPU, process switch, memory and disk workloads, timed. |
 | [browser](examples/browser) | The base shell in a web page: the browser's WebAssembly engine runs the kernel and the guest's code (Chrome or Edge, for JSPI). |
 
@@ -146,6 +147,14 @@ The guest's addresses, its routes and its name server are on the kernel's comman
 The network is a TCP/IP stack in this process, gVisor's, and the guest's Ethernet device is its only link: a packet goes from the guest's memory into the stack and back with nothing between. The device is standard virtio-net. Neither side computes or verifies checksums, which a packet that never leaves the process's memory does not need, and TCP segments are as large as the window allows in both directions instead of the MTU. On a 4-core x86-64 host a guest with one CPU downloads at about 1.2 GiB/s and uploads at about 550 MiB/s, from and to a server on the host's loopback as well as a listener on the gateway, over IPv4 and IPv6 alike.
 
 The network stack logs through logrus at info level. Call `logrus.SetLevel(logrus.WarnLevel)` to quiet it.
+
+### Proxies and certificates
+
+A guest behind a company's proxy needs the host's proxy servers and the certificate authority that the proxy signs with when it inspects TLS.
+
+- `Proxies(os.Environ())` gives the host's proxy servers as environment variables for the guest's programs: `http_proxy`, `https_proxy`, `ftp_proxy`, `all_proxy` and `no_proxy`, in lower and upper case. They are the environment's, or where it sets none, the proxy servers of macOS's or Windows' network settings; an automatic configuration (PAC) is not read. A proxy on the host's loopback, such as one that signs in to the company's, is reached at `HostIP`. `no_proxy` adds `localhost` and the guest's, the gateway's and the host's addresses and names to the host's list.
+- `HostCertificates()` gives the certificate authorities that the host trusts for TLS servers, as PEM: on Linux and the BSDs the files that Go's `crypto/x509` reads, so `SSL_CERT_FILE` and `SSL_CERT_DIR` where they are set; on macOS the system's roots and the authorities in the System and login keychains that the system trusts; on Windows the `ROOT` stores of the user and the machine, with group policy's and the enterprise's, less what a `Disallowed` store holds. Expired ones are left out.
+- `Config.Certificates` puts certificates into the guest's trust store. Before the distribution's init starts, the boot layer's `/usr/lib/kw/rc` copies them where the distribution keeps those that an administrator adds, as `roomette-*.crt`, and runs `update-ca-certificates` (Debian, Ubuntu, Alpine, openSUSE) or `update-ca-trust` (Fedora, RHEL, Arch). A distribution without either program gets them at the end of its bundle instead, such as Alpine's `ca-certificates-bundle`. It happens only when they changed since the last start of a root whose changes the data disk keeps, and is undone when the host gives none. Programs that bring a bundle of their own, such as Node.js, do not read the distribution's.
 
 ## Sockets
 

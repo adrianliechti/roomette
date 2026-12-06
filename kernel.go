@@ -42,6 +42,14 @@ type Config struct {
 	// not wait for it. Console is not read from, even where it could be.
 	ConsoleInput io.Reader
 	Network      *Network
+	// Certificates, PEM, are certificate authorities for the guest to
+	// trust besides its distribution's, such as HostCertificates(). Before
+	// the distribution's init starts, the boot layer's rc adds them to its
+	// trust store, with update-ca-certificates or update-ca-trust, or else
+	// at the end of its bundle of certificates. It does where they changed
+	// since the last boot of a distribution whose changes the data disk
+	// keeps, and takes them out again when there are none.
+	Certificates []byte
 	// Sockets is the guest's AF_VSOCK device: streams between programs of
 	// the guest and the host, with no network between them (vsock.New).
 	// Without it the guest has no such sockets.

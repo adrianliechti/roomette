@@ -107,17 +107,31 @@ func run(ctx context.Context, args []string, memory int64) error {
 	}
 	defer network.Close()
 
+	// The command downloads through the host's proxy servers, and Debian
+	// trusts what the host trusts, such as a company's proxy.
+	var script strings.Builder
+	for _, kv := range roomette.Proxies(os.Environ()) {
+		name, value, _ := strings.Cut(kv, "=")
+		fmt.Fprintf(&script, "export %s='%s'\n", name, strings.ReplaceAll(value, "'", `'\''`))
+	}
+	script.WriteString(command + "\n")
+	certs, err := roomette.HostCertificates()
+	if err != nil {
+		log.Print(err)
+	}
+
 	return roomette.Run(ctx, roomette.Config{
-		Kernel:  roomette.Bundle,
-		Console: os.Stdout,
-		Network: network,
-		Disks:   []roomette.Disk{root, data},
-		Memory:  memory,
+		Kernel:       roomette.Bundle,
+		Console:      os.Stdout,
+		Network:      network,
+		Certificates: certs,
+		Disks:        []roomette.Disk{root, data},
+		Memory:       memory,
 		InitFiles: map[string][]byte{
 			// Files below kw/layer/ are overlaid on the Debian root.
 			"kw/layer/usr/local/sbin/":        nil,
 			"kw/layer/usr/local/sbin/kw-init": []byte(initScript),
-			"command":                         []byte(command + "\n"),
+			"command":                         []byte(script.String()),
 			"etc/inittab":                     []byte("::sysinit:/bin/sh /rescue\n"),
 			"rescue":                          []byte(rescueScript),
 		},

@@ -64,4 +64,64 @@ for arg in $line; do
 done
 echo '0 2147483647' > /proc/sys/net/ipv4/ping_group_range
 [ ! -e /dev/fuse ] || chmod 666 /dev/fuse
+# The host's certificate authorities (Config.Certificates), a file each in
+# /run/kw-lower/kw/certificates, for the distribution to trust. They go
+# where it keeps those that an administrator adds, as roomette-*.crt, and
+# its update-ca-certificates (Debian, Ubuntu, Alpine, openSUSE) or
+# update-ca-trust (Fedora, RHEL, Arch) runs. Without that program they go at
+# the end of its bundle, after a line of their own. Either happens when the
+# certificates changed, and is undone when the host gives none. A store
+# that holds them is made again from an image that was updated (/init's
+# note), whose own certificates it would hide otherwise.
+src=/run/kw-lower/kw/certificates
+mark='# kw: the certificates of the host'
+distro=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+want=$(cat $src/*.crt 2>/dev/null | md5sum)
+none=$(md5sum < /dev/null)
+updated=
+! grep -q ' image updated: ' /run/kw-overlay.note 2>/dev/null || updated=1
+dir= update=
+if [ -d /etc/pki/ca-trust/source/anchors ]; then
+	dir=/etc/pki/ca-trust/source/anchors update=update-ca-trust
+elif [ -d /etc/ca-certificates/trust-source/anchors ]; then
+	dir=/etc/ca-certificates/trust-source/anchors update=update-ca-trust
+elif [ -d /etc/pki/trust/anchors ]; then
+	dir=/etc/pki/trust/anchors update=update-ca-certificates
+elif [ -d /usr/local/share/ca-certificates ] || [ -e /etc/debian_version ] || [ -e /etc/alpine-release ]; then
+	dir=/usr/local/share/ca-certificates update=update-ca-certificates
+fi
+if [ -n "$dir" ] && (PATH=$distro && command -v $update) > /dev/null; then
+	if [ "$(cat $dir/roomette-*.crt 2>/dev/null | md5sum)" != "$want" ] || { [ -n "$updated" ] && [ "$want" != "$none" ]; }; then
+		rm -f $dir/roomette-*.crt
+		[ "$want" = "$none" ] || mkdir -p $dir
+		for f in $src/*.crt; do [ ! -f "$f" ] || cp "$f" "$dir/roomette-${f##*/}"; done
+		(PATH=$distro && $update) > /dev/null 2>&1 || echo "kw-rc: $update failed" >&2
+	fi
+else
+	# Without the program, where it would find them once it is installed.
+	if [ -n "$dir" ] && [ "$(cat $dir/roomette-*.crt 2>/dev/null | md5sum)" != "$want" ]; then
+		rm -f $dir/roomette-*.crt
+		[ "$want" = "$none" ] || mkdir -p $dir
+		for f in $src/*.crt; do [ ! -f "$f" ] || cp "$f" "$dir/roomette-${f##*/}"; done
+	fi
+	bundle=
+	for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; do
+		if [ -f "$b" ]; then
+			bundle=$(readlink -f $b)
+			break
+		fi
+	done
+	if [ -n "$bundle" ]; then
+		if [ "$(sed -n "/^$mark\$/,\$p" "$bundle" | sed 1d | md5sum)" != "$want" ] || { [ -n "$updated" ] && [ "$want" != "$none" ]; }; then
+			base=$bundle
+			[ -z "$updated" ] || [ ! -f "/run/kw-lower/kw/distro$bundle" ] || base=/run/kw-lower/kw/distro$bundle
+			{
+				sed "/^$mark\$/,\$d" "$base"
+				[ "$want" = "$none" ] || { echo "$mark" && cat $src/*.crt; }
+			} > "$bundle.kw" && mv "$bundle.kw" "$bundle"
+		fi
+	elif [ -z "$dir" ] && [ "$want" != "$none" ]; then
+		echo "kw-rc: the distribution has no store of certificates for those of the host" >&2
+	fi
+fi
 exit 0

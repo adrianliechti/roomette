@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"runtime"
 	"slices"
@@ -260,6 +261,18 @@ func Run(parent context.Context, c Config) error {
 	}) {
 		return errors.New("kernel is missing the host CPU import")
 	}
+	initFiles := c.InitFiles
+	if len(c.Certificates) > 0 {
+		certs, err := certificateFiles(c.Certificates)
+		if err != nil {
+			return fmt.Errorf("roomette: %w", err)
+		}
+		initFiles = maps.Clone(initFiles)
+		if initFiles == nil {
+			initFiles = map[string][]byte{}
+		}
+		maps.Copy(initFiles, certs)
+	}
 	initrd, err := Section(c.Kernel, "roomette.initrd")
 	if err != nil {
 		return err
@@ -329,7 +342,7 @@ func Run(parent context.Context, c Config) error {
 			" ip=" + GuestIP + "::" + GatewayIP + ":" + netMask + ":roomette:eth0:off:" + GatewayIP
 	}
 	w := &wasi{mem: mem, console: cons.out, args: []string{"vmlinux", cmdline},
-		initrd: append(bytes.Clone(initrd), initArchive(c.InitFiles)...), open: map[uint32]int{}, next: 4}
+		initrd: append(bytes.Clone(initrd), initArchive(initFiles)...), open: map[uint32]int{}, next: 4}
 
 	// ROOMETTE_NATIVE_STATS also says how long the kernel's calls of the
 	// host took, by name: the idle loop is poll_oneoff, a device's requests
