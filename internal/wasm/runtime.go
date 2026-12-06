@@ -8,7 +8,7 @@ package wasm
 //	run(cpu, regs i32) i32    cpu_run as far as translated code goes: an
 //	                          event of kw_run, or for the host to go on
 //	                          from the pc in the registers (JIT.Miss) one
-//	                          of runMiss, runStep and runShort
+//	                          of runMiss, runStep, runShort and runPage
 //	fill(va i64, size, access i32) i32
 //	                          puts the page of an access (Load, Store or
 //	                          Modify) in the table, if the page tables allow
@@ -95,6 +95,7 @@ const (
 	wbHost     = 1
 	wbSyscall  = 2
 	wbShort    = 3
+	wbPage     = 4 // at the block's start: the page after its own is not known (onto)
 )
 
 const (
@@ -102,10 +103,10 @@ const (
 	wjPhys   = 8  // i64: struct kw_cpu's physical base that the tables are for
 	wjPGD    = 16 // i64: and its page tables
 	wjExcl   = 24 // i64: the exclusive monitor (exclKey), or all ones
-	// What run leaves for the host when it returns runMiss: the page of
-	// the kernel's memory that has the code at the pc, or -1 if the page
-	// tables give none (i32); and how often the address space changed
-	// (i32).
+	// What run leaves for the host when it returns runMiss or runPage:
+	// the page of the kernel's memory that has the code at the pc, or -1
+	// if the page tables give none (i32); and how often the address
+	// space changed (i32).
 	wjMissHP = 32
 	wjSpaces = 36
 	// The architecture's constants (ISA.Data), up to 2 KiB.
@@ -158,10 +159,13 @@ const (
 
 	// What run returns for the host to go on: no block in the jump
 	// cache, a block's instruction that translated code could not run,
-	// and a block that is longer than what is left of the budget.
+	// a block that is longer than what is left of the budget, and one
+	// that goes on into a page that the runtime does not have after its
+	// own.
 	runMiss  = -1
 	runStep  = -1 - wbHost
 	runShort = -1 - wbShort
+	runPage  = -1 - wbPage
 
 	// Pages is the size of the runtime's memory in pages of 64 KiB.
 	Pages = (wjBytes + 0xffff) >> 16
@@ -1025,7 +1029,7 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, fWalk, fPCheck, regPC ui
 	f.Br(2)
 	f.End()
 	// A page fault that fill found is the event; otherwise wbSyscall is
-	// the event, wbHost runStep and wbShort runShort.
+	// the event, wbHost runStep, wbShort runShort and wbPage runPage.
 	f.LocalGet(r)
 	f.I32Const(wbHost)
 	f.Op(I32Eq)

@@ -28,8 +28,8 @@ func (a *ISA) Takes(page []byte, off uint64) bool { return false }
 func (a *ISA) ExecPage(pc uint64) []byte          { return a.cpu.ExecPage(pc) }
 func (a *ISA) SetFeatures(f wasm.Features)        { a.feat = f }
 
-func (a *ISA) Translate(page []byte, off uint64) (wasm.Func, int, []uint64) {
-	return translate(a.cpu, page, off, a.feat)
+func (a *ISA) Translate(page []byte, off uint64, more func() []byte) (wasm.Func, int, []uint64) {
+	return translate(a.cpu, page, off, more, a.feat)
 }
 
 func (a *ISA) Interpret(cpu, regs, limit uint64, stop func(pc uint64) bool, monitor *uint64) int {

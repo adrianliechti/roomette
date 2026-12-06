@@ -316,11 +316,12 @@ func (b *Block) Exit(done int, pc func(), code int32) { b.leave(pc, code, done) 
 func (b *Block) ExitEnd(pc func(), code int32) { b.leave(pc, code, -1) }
 
 // ExitIn leaves the block with done of its instructions run, or at its end
-// if done is less than zero, at offset off of the page, with result code:
-// as an i32 that unpack makes the exit of, which is less code than one.
+// if done is less than zero, at offset off of the page (or past it, in the
+// page after), with result code: as an i32 that unpack makes the exit of,
+// which is less code than one.
 func (b *Block) ExitIn(done int, off int64, code int32) {
 	c := &b.C
-	if off < 0 || off > 4096 || code < 0 || code > 7 || done > 255 || c.Depth() < 2 {
+	if off < 0 || off > 0x1fff || code < 0 || code > 7 || done > 255 || c.Depth() < 2 {
 		b.leave(func() { c.LocalGet(LPage); c.I64Const(off); c.Op(I64Add) }, code, done)
 		return
 	}

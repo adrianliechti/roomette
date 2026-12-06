@@ -961,7 +961,7 @@ func TestWasmValidAnyBytes(t *testing.T) {
 		r.Read(page)
 		var funcs []wasm.Func
 		for off := range uint64(4096) {
-			if f, n, _ := translate(cpu, page, off, xtFeatures); n > 0 {
+			if f, n, _ := translate(cpu, page, off, nil, xtFeatures); n > 0 {
 				funcs = append(funcs, f)
 			}
 			if len(funcs) == 64 || off == 4095 && len(funcs) > 0 {

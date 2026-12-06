@@ -38,7 +38,8 @@ func (a *ISA) ExecPage(pc uint64) []byte { return a.ref.UserPage(pc, a64.AccExec
 
 func (a *ISA) SetFeatures(f wasm.Features) { a.feat = f }
 
-func (a *ISA) Translate(page []byte, off uint64) (wasm.Func, int, []uint64) {
+// Translate makes blocks that end in their page.
+func (a *ISA) Translate(page []byte, off uint64, _ func() []byte) (wasm.Func, int, []uint64) {
 	return translate(page, off, a.ref.ISA(), 0, a.feat)
 }
 

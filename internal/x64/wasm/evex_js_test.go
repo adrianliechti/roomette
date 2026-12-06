@@ -334,7 +334,7 @@ func TestWasmRandomVEXLoopsv4(t *testing.T) {
 					a.evexInst(r.Intn(2) == 0, false)
 					clear(page)
 					copy(page, a.b[from:])
-					if _, took, _ := translate(cpu, page, 0, xtFeatures); took > 0 {
+					if _, took, _ := translate(cpu, page, 0, nil, xtFeatures); took > 0 {
 						break
 					}
 					a.b = a.b[:from]
