@@ -32,12 +32,14 @@ import (
 // reaches into the next page, if the table gets both (sveStraddle); one
 // that it cannot is the reference's, which knows what faults (fillSVE). A
 // load reads them all and clears the inactive elements; a store writes the
-// active ones alone, the whole vector at once if all of them are, else as
+// active ones alone: with AVX-512 as one store of the bytes that a K
+// register has, else the whole vector at once if all of them are, or as
 // stores of their own size.
 
 var (
 	hostPOPCNT = cpu.X86.HasPOPCNT
-	hostBMI2   = cpu.X86.HasBMI2 // PDEP
+	hostBMI2   = cpu.X86.HasBMI2                            // PDEP
+	hostAVX512 = cpu.X86.HasAVX512BW && cpu.X86.HasAVX512VL // VMOVDQU8 of XMM registers, masked
 )
 
 // Constants of SVE in vconst, after AdvSIMD's: 16 bytes each, those that

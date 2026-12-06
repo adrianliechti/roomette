@@ -237,7 +237,17 @@ func TestSVEWithoutBMI2(t *testing.T) {
 // bases at the ends of pages that may be read and written, read or
 // neither, with small indexes: in one page, across two, partly or wholly
 // in one that faults, with any predicate.
-func TestSVEMemory(t *testing.T) {
+func TestSVEMemory(t *testing.T) { sveMemory(t) }
+
+// TestSVEMemoryWithoutAVX512 is TestSVEMemory where the host has no masked
+// loads and stores.
+func TestSVEMemoryWithoutAVX512(t *testing.T) {
+	defer func(was bool) { hostAVX512 = was }(hostAVX512)
+	hostAVX512 = false
+	sveMemory(t)
+}
+
+func sveMemory(t *testing.T) {
 	p := newTiers(t)
 	r := rand.New(rand.NewPCG(7, 8))
 	forms := []struct {

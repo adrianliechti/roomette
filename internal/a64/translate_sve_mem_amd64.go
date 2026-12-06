@@ -77,9 +77,7 @@ func (t *translator) sveLoad(i uint32) bool {
 		}
 		t.ins(0x66, true, 1, xr(rcx), 0x0f, 0x6e) // movq
 		t.splat(1, esz)
-		t.constants()
-		t.pmask(0, preg(pg), esz)
-		t.p(0xdb, 1, 0)
+		t.zActive(pg, esz)
 		t.zLoaded(zt, none)
 		return true
 	}
@@ -97,20 +95,50 @@ func (t *translator) sveLoad(i uint32) bool {
 		t.zaddr(i, false, 0, int32(Sextend(uint64(i>>16&15), 4))*int32(n))
 	}
 	t.zcheck(n, false, i, resume)
-	if mb == eb {
+	switch {
+	case mb == eb && hostAVX512:
+		t.kmask(esz)
+		t.raw(0x62, 0xf1, 0x7f, 0x89, 0x6f, 0x08) // vmovdqu8 xmm1{k1}{z}, [rax]
+		t.zLoaded(zt, none)
+		return true
+	case mb == eb:
 		t.sse(0xf3, false, 1, xm(rax, 0), 0x6f)
-	} else {
+	default:
 		x := pmovx(msz, esz)
 		if signed {
 			x -= 0x10
 		}
 		t.ins(0x66, false, 1, xm(rax, 0), 0x0f, 0x38, x)
 	}
+	t.zActive(pg, esz)
+	t.zLoaded(zt, none)
+	return true
+}
+
+// kmask leaves in K1 the bytes of the elements of 8<<esz bits whose bits
+// of the predicate zNone left in esi: each bit spread over its element.
+// It uses ecx.
+func (t *translator) kmask(esz uint32) {
+	r := byte(rsi)
+	if esz != 0 {
+		t.ins(0, false, rcx, xr(rsi), 0x69) // imul ecx, esi, spread
+		t.imm32([4]int32{1, 3, 0xf, 0xff}[esz])
+		r = rcx
+	}
+	t.raw(0xc5, 0xf8, 0x92, 0xc8|r) // kmovw k1, r
+}
+
+// zActive clears the elements of XMM1 that predicate pg, whose bits zNone
+// left in esi, does not have. It uses rcx and XMM0.
+func (t *translator) zActive(pg, esz uint32) {
+	if hostAVX512 {
+		t.kmask(esz)
+		t.raw(0x62, 0xf1, 0x7f, 0x89, 0x6f, 0xc9) // vmovdqu8 xmm1{k1}{z}, xmm1
+		return
+	}
 	t.constants()
 	t.pmask(0, preg(pg), esz)
 	t.p(0xdb, 1, 0)
-	t.zLoaded(zt, none)
-	return true
 }
 
 // zNone leaves in esi the bits of predicate pg that elements of 8<<esz bits
@@ -173,10 +201,17 @@ func (t *translator) sveStore(i uint32) bool {
 
 // zput stores at the host address in rax the active elements of Z register
 // zt, of 8<<esz bits, the low 8<<msz bits of each, whose bits of the
-// predicate zNone left in esi. All of them are one store; those from the
-// first on are stores of 8, 4, 2 or 1 bytes from both ends, which may
-// overlap; any others are a store for each.
+// predicate zNone left in esi. With AVX-512, elements of their own size
+// are one store of the bytes of those. Otherwise all of them are one store;
+// those from the first on are stores of 8, 4, 2 or 1 bytes from both ends,
+// which may overlap; any others are a store for each.
 func (t *translator) zput(zt uint8, msz, esz uint32) {
+	if hostAVX512 && msz == esz {
+		t.vload(1, zt)
+		t.kmask(esz)
+		t.raw(0x62, 0xf1, 0x7f, 0x09, 0x7f, 0x08) // vmovdqu8 [rax]{k1}, xmm1
+		return
+	}
 	n, size := int32(16>>(esz-msz)), uint8(1)<<msz
 	src := vreg(zt, 0)
 	if msz != esz { // the low bytes of each element, together
