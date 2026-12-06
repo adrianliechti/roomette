@@ -156,23 +156,23 @@ func (t *wtr) structures(inst uint32) bool {
 	total := rpt * selem * regBytes
 	reg := func(k int) uint32 { return (a64.Rd(inst) + uint32(k)) % 32 }
 	if selem > 1 {
-		return t.structAccess(inst, total, load, func(h uint32) { t.interleaved(h, reg, selem, 1<<size, q, load) })
+		return t.structAccess(inst, total, load, func(a where) { t.interleaved(a, reg, selem, 1<<size, q, load) })
 	}
-	return t.structAccess(inst, total, load, func(h uint32) {
+	return t.structAccess(inst, total, load, func(a where) {
 		for r := range rpt {
 			v := vOff(reg(r))
 			at := uint32(r * regBytes)
 			for half := uint32(0); half < uint32(regBytes); half += 8 {
 				if load {
 					c.LocalGet(lRegs)
-					c.LocalGet(h)
-					c.Mem(w.I64Load, 0, 0, at+half)
+					a.push(c)
+					a.mem(c, w.I64Load, 0, at+half)
 					c.Mem(w.I64Store, 0, 3, v+half)
 				} else {
-					c.LocalGet(h)
+					a.push(c)
 					c.LocalGet(lRegs)
 					c.Mem(w.I64Load, 0, 3, v+half)
-					c.Mem(w.I64Store, 0, 0, at+half)
+					a.mem(c, w.I64Store, 0, at+half)
 				}
 			}
 			if load && q == 0 {
@@ -185,11 +185,11 @@ func (t *wtr) structures(inst uint32) bool {
 }
 
 // interleaved moves the structures of selem elements of eb bytes between
-// memory at h and the registers reg(0) to reg(selem-1), 8<<q bytes each:
+// memory at a and the registers reg(0) to reg(selem-1), 8<<q bytes each:
 // element e of register k is at (e*selem + k)*eb. Memory is in chunks of 16
 // bytes, the last perhaps of 8, and a register or a chunk is made of the
 // others with a shuffle of each one it takes bytes from.
-func (t *wtr) interleaved(h uint32, reg func(int) uint32, selem, eb int, q uint32, load bool) {
+func (t *wtr) interleaved(a where, reg func(int) uint32, selem, eb int, q uint32, load bool) {
 	c := &t.C
 	regBytes := 8 << q
 	total := selem * regBytes
@@ -257,11 +257,11 @@ func (t *wtr) interleaved(h uint32, reg func(int) uint32, selem, eb int, q uint3
 		var ins []func()
 		for k := range chunks {
 			l := t.TmpV(4 + k)
-			c.LocalGet(h)
+			a.push(c)
 			if 16*(k+1) <= total {
-				c.V128Load(0, uint32(16*k))
+				a.simd(c, v128Load, 0, uint32(16*k))
 			} else {
-				c.Mem(w.I64Load, 0, 0, uint32(16*k))
+				a.mem(c, w.I64Load, 0, uint32(16*k))
 				c.SIMD(0x12) // i64x2.splat
 			}
 			c.LocalSet(l)
@@ -295,13 +295,13 @@ func (t *wtr) interleaved(h uint32, reg func(int) uint32, selem, eb int, q uint3
 		})
 		l := t.TmpV(4)
 		c.LocalSet(l)
-		c.LocalGet(h)
+		a.push(c)
 		c.LocalGet(l)
 		if 16*(ch+1) <= total {
-			c.V128Store(0, uint32(16*ch))
+			a.simd(c, v128Store, 0, uint32(16*ch))
 		} else {
 			c.SIMDLane(0x1d, 0) // i64x2.extract_lane
-			c.Mem(w.I64Store, 0, 0, uint32(16*ch))
+			a.mem(c, w.I64Store, 0, uint32(16*ch))
 		}
 	}
 }
@@ -341,37 +341,37 @@ func (t *wtr) structure(inst uint32) bool {
 		scale, replicate = size, true
 	}
 	ebytes := 1 << scale
-	return t.structAccess(inst, selem*ebytes, load, func(h uint32) {
+	return t.structAccess(inst, selem*ebytes, load, func(a where) {
 		for k := range selem {
 			r := (a64.Rd(inst) + uint32(k)) % 32
 			v := vOff(r)
 			at := uint32(k * ebytes)
 			switch {
 			case replicate:
-				c.LocalGet(h)
-				c.Mem(loadOp(ebytes, extZero), 0, 0, at)
+				a.push(c)
+				a.mem(c, loadOp(ebytes, extZero), 0, at)
 				t.splat(scale)
 				c.LocalSet(t.t0)
 				t.putV(r, q, func() { c.LocalGet(t.t0) }, func() { c.LocalGet(t.t0) })
 			case load:
 				c.LocalGet(lRegs)
-				c.LocalGet(h)
-				c.Mem(loadOp(ebytes, extZero), 0, 0, at)
+				a.push(c)
+				a.mem(c, loadOp(ebytes, extZero), 0, at)
 				c.Mem(storeOp(ebytes), 0, 0, v+index*uint32(ebytes))
 			default:
-				c.LocalGet(h)
+				a.push(c)
 				c.LocalGet(lRegs)
 				c.Mem(loadOp(ebytes, extZero), 0, 0, v+index*uint32(ebytes))
-				c.Mem(storeOp(ebytes), 0, 0, at)
+				a.mem(c, storeOp(ebytes), 0, at)
 			}
 		}
 	})
 }
 
-// structAccess looks up the total bytes at the base register of a load or
-// store of structures, has move move them with their address in a local,
-// and adds to the base after, if the instruction says.
-func (t *wtr) structAccess(inst uint32, total int, load bool, move func(h uint32)) bool {
+// structAccess makes the access of the total bytes at the base register
+// of a load or store of structures, which move moves (access), and adds to
+// the base after, if the instruction says.
+func (t *wtr) structAccess(inst uint32, total int, load bool, move func(where)) bool {
 	c := &t.C
 	post := inst>>23&1 != 0
 	if !post && inst>>16&31 != 0 {
@@ -381,9 +381,7 @@ func (t *wtr) structAccess(inst uint32, total int, load bool, move func(h uint32
 	t.gsp(n)
 	c.LocalTee(t.base)
 	c.LocalSet(t.va)
-	t.host(total, !load)
-	c.LocalSet(t.h)
-	move(t.h)
+	t.access(total, !load, true, move)
 	if post {
 		c.LocalGet(t.base)
 		if m := a64.Rm(inst); m != 31 {
