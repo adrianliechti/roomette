@@ -61,7 +61,6 @@ enum {
 	SYS_listen = 201,
 	SYS_accept = 202,
 	SYS_connect = 203,
-	SYS_setsockopt = 208,
 	SYS_shutdown = 210,
 	SYS_clone = 220,
 	SYS_execve = 221,
@@ -229,8 +228,6 @@ static int same(const char *a, const char *b)
 #define AF_VSOCK 40
 #define SOCK_STREAM 1
 #define SOCK_CLOEXEC 02000000
-#define SOL_SOCKET 1
-#define SO_REUSEADDR 2
 #define SHUT_WR 1
 #define SIGCHLD 17
 #define VMADDR_CID_ANY 0xffffffffu
