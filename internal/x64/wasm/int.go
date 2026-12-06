@@ -1201,7 +1201,7 @@ func (t *xwtr) bitTestMem(op x.Op, m x.Mem, r x.Reg, n int, access int) bool {
 	c.Op(w.I64ShrS)
 	c.I64Const(int64(n))
 	c.Op(w.I64Mul, w.I64Add)
-	t.lookup(n, access)
+	t.lookupSplit(n, access, true)
 	c.LocalGet(bit)
 	c.I64Const(int64(8*n - 1))
 	c.Op(w.I64And)
@@ -2007,7 +2007,7 @@ func (t *xwtr) cmpxchg8b() bool {
 		c.LocalSet(regs[k])
 	}
 	c.LocalGet(t.va)
-	t.lookup(8, w.Modify)
+	t.lookupSplit(8, w.Modify, t.splits(m, 8))
 	v, match := t.t0, t.newI64()
 	t.loadH(8)
 	c.LocalSet(v)

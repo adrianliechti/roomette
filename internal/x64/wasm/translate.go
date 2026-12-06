@@ -112,7 +112,26 @@ type xwtr struct {
 	// block; end is the end of the bytes that the block was made from.
 	follow int64
 	end    uint64
+
+	// crossing says what the instruction being translated has of an
+	// access that crosses into the next page (lookup): xcWrite, one that
+	// writes, whose copy goes to both pages after the instruction where
+	// the i32 local cross - 1 is not zero.
+	crossing uint8
+	cross    uint32
 }
+
+// Of an instruction, its access that crosses into the next page.
+const (
+	xcNone = iota
+	xcRead
+	xcWrite
+)
+
+// xrScratch is where struct kw_x64_regs has the bytes of an access that
+// crosses into the next page (w.CrossFill): the x87 registers, which the
+// interpreter alone uses.
+const xrScratch = 320
 
 // xArch is x86-64 for a w.Block: its registers are RAX to R15, and the
 // opmask registers K0 to K7 from xrK on.
@@ -140,6 +159,7 @@ func newXwtr(cpu *x64.CPU, code []byte, off uint64, more func() []byte, feat w.F
 	t.zclean, t.zsince, t.zround, t.zloop, t.zagain = 0, 0, ^uint32(0), 0, 0
 	t.cpu, t.code, t.more, t.off, t.at, t.k, t.fill = cpu, code, more, off, t.at[:0], 0, 0
 	t.follow, t.end = 0, 0
+	t.crossing, t.cross = xcNone, 0
 	if t.em == nil {
 		t.em = &w.Emitter{C: &t.C, Temp: t.Tmp, Bail: t.bail, Inexact: t.precision, Denormal: true, Sticky: t.sticky}
 	}
@@ -168,16 +188,18 @@ type xsnap struct {
 	fdirty                 bool
 	k512                   bool
 	zclean, zsince, zround uint32
+	crossing               uint8
 }
 
 func (t *xwtr) save() xsnap {
-	return xsnap{t.Save(), t.fk, t.fn, t.fdirty, t.k512, t.zclean, t.zsince, t.zround}
+	return xsnap{t.Save(), t.fk, t.fn, t.fdirty, t.k512, t.zclean, t.zsince, t.zround, t.crossing}
 }
 
 func (t *xwtr) restore(s xsnap) {
 	t.Restore(s.Snap)
 	t.fk, t.fn, t.fdirty, t.k512 = s.fk, s.fn, s.fdirty, s.k512
 	t.zclean, t.zsince, t.zround = s.zclean, s.zsince, s.zround
+	t.crossing = s.crossing
 }
 
 func (t *xwtr) mask(n int) {
@@ -544,6 +566,30 @@ func (t *xwtr) EnterLoop(c *w.Code) {
 // exitHere leaves for the host to run the instruction being translated.
 func (t *xwtr) exitHere() { t.ExitIn(t.k, int64(t.at[t.k]), w.ResultHost) }
 
+// ExitIn and ExitEnd are the block's, after an exit past the instruction
+// being translated has its access that crossed into the next page, if it
+// wrote, copied to both pages (uncross).
+func (t *xwtr) ExitIn(done int, off int64, code int32) {
+	if done != t.k {
+		t.uncross()
+	}
+	t.Block.ExitIn(done, off, code)
+}
+
+func (t *xwtr) ExitEnd(pc func(), code int32) {
+	t.uncross()
+	t.Block.ExitEnd(pc, code)
+}
+
+// uncross has the copy of the bytes of the instruction's access that
+// crossed into the next page, of one that writes, go to both pages
+// (w.Uncross), where it did cross.
+func (t *xwtr) uncross() {
+	if t.crossing == xcWrite {
+		w.Uncross(&t.C, t.fill, t.cross-1)
+	}
+}
+
 // target notes a branch to offset at of the page.
 func (t *xwtr) target(at uint64) { t.Target(int64(at)) }
 
@@ -594,10 +640,42 @@ func (t *xwtr) address(m x.Mem, seg bool) bool {
 
 // lookup leaves in h the kernel's address of n bytes at the guest address
 // on the stack, or leaves the block for the interpreter.
-func (t *xwtr) lookup(n int, access int) {
-	t.C.LocalSet(t.va)
-	w.Lookup(&t.C, t.va, t.E, n, access, t.fill, t.exitHere)
-	t.C.LocalSet(t.h)
+func (t *xwtr) lookup(n int, access int) { t.lookupSplit(n, access, false) }
+
+// lookupSplit is lookup, and with split, of bytes that may cross into the
+// next page, which fill copies where they do (w.LookupCross): h is the
+// copy's address then, which the instruction reads and writes as it would
+// the bytes, and one that writes them has the copy go to both pages after
+// it (uncross). An instruction has one such access, its first.
+func (t *xwtr) lookupSplit(n int, access int, split bool) {
+	c := &t.C
+	c.LocalSet(t.va)
+	if !split || n < 2 || n > w.CrossMax || t.crossing != xcNone {
+		w.Lookup(c, t.va, t.E, n, access, t.fill, t.exitHere)
+		c.LocalSet(t.h)
+		return
+	}
+	got := t.E
+	t.crossing = xcRead
+	if access == w.Store || access == w.Modify {
+		if t.cross == 0 {
+			t.cross = t.Local(w.I32) + 1
+		}
+		got, t.crossing = t.cross-1, xcWrite
+	}
+	w.LookupCross(c, t.va, t.E, got, n, access, xrScratch, t.fill, t.exitHere)
+	c.LocalSet(t.h)
+}
+
+// splits says whether the n bytes of memory operand m may cross into the
+// next page, for lookupSplit: those of an address relative to the
+// instruction's own do or do not, as the translator finds.
+func (t *xwtr) splits(m x.Mem, n int) bool {
+	if (m.Base == x.RIP || m.Base == x.EIP) && m.Index == 0 && t.inst.AddrSize == 64 && m.Segment != x.FS && m.Segment != x.GS {
+		at := (t.next() + uint64(m.Disp)) & 0xfff
+		return at+uint64(n) > 4096
+	}
+	return true
 }
 
 // xload and xstore are the instructions that load and store n bytes of an
@@ -711,7 +789,7 @@ func (t *xwtr) operand(a x.Arg, n int, access int) (o xopnd, ok bool) {
 		if !t.address(v, true) {
 			return o, false
 		}
-		t.lookup(n, access)
+		t.lookupSplit(n, access, t.splits(v, n))
 		h := t.Tmp(w.I32)
 		c.LocalGet(t.h)
 		c.LocalSet(h)
@@ -743,6 +821,7 @@ func (t *xwtr) again(to int64) bool {
 		t.C.I32Const(1)
 		t.C.LocalSet(t.zagain - 1)
 	}
+	t.uncross()
 	t.Again()
 	return true
 }
@@ -792,6 +871,8 @@ func (t *xwtr) body() int {
 			t.ExitIn(-1, int64(at), w.ResultHost)
 			return k
 		}
+		t.uncross()
+		t.crossing = xcNone
 		t.end = max(t.end, at+uint64(inst.Len))
 		if end {
 			return k + 1

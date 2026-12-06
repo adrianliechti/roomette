@@ -62,7 +62,7 @@ func (t *xwtr) opmask() bool {
 			if !t.address(v, true) {
 				return nil, false
 			}
-			t.lookup(width/8, w.Load)
+			t.lookupSplit(width/8, w.Load, t.splits(v, width/8))
 			h := t.Tmp(w.I32)
 			c.LocalGet(t.h)
 			c.LocalSet(h)
@@ -88,7 +88,7 @@ func (t *xwtr) opmask() bool {
 			if !t.address(v, true) {
 				return false
 			}
-			t.lookup(width/8, w.Store)
+			t.lookupSplit(width/8, w.Store, t.splits(v, width/8))
 			t.storeH(width/8, func() { t.Get(xrK + s) })
 			return true
 		case x.Reg:

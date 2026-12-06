@@ -23,14 +23,14 @@ func (t *xwtr) mxcsr() bool {
 		return false
 	}
 	if op == x.STMXCSR || op == x.VSTMXCSR {
-		t.lookup(4, w.Store)
+		t.lookupSplit(4, w.Store, t.splits(m, 4))
 		c.LocalGet(t.h)
 		c.LocalGet(xlRegs)
 		c.Mem(w.I32Load, 0, 2, xrMXCSR)
 		c.Mem(w.I32Store, 0, 0, 0)
 		return true
 	}
-	t.lookup(4, w.Load)
+	t.lookupSplit(4, w.Load, t.splits(m, 4))
 	v := t.Tmp(w.I32)
 	c.LocalGet(t.h)
 	c.Mem(w.I32Load, 0, 0, 0)
@@ -119,7 +119,7 @@ func (t *xwtr) vmem(m x.Mem, size int, access int, aligned bool) (uint32, bool) 
 		c.End()
 		c.LocalGet(t.va)
 	}
-	t.lookup(size, access)
+	t.lookupSplit(size, access, !aligned && t.splits(m, size))
 	h := t.Tmp(w.I32)
 	c.LocalGet(t.h)
 	c.LocalSet(h)
