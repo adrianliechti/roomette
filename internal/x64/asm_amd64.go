@@ -29,13 +29,16 @@ var home = [16]uint8{
 	homed, homed, 10, homed, 8, 9, homed, homed,
 }
 
-// An opnd is a register, or memory at base + index<<scale + disp.
+// An opnd is a register, or memory at base + index<<scale + disp, or
+// memory relative to the end of the instruction, whose displacement the
+// translator fills in when the instruction is whole (translator.vc).
 type opnd struct {
 	mem   bool
 	reg   uint8 // the register, or the base
 	index uint8
 	scale uint8
 	disp  int32
+	rip   bool
 }
 
 const noReg = 0xfe
@@ -93,6 +96,11 @@ func (a *asm) modrmScaled(reg uint8, rm opnd, n int32) {
 	reg &= 7
 	if !rm.mem {
 		a.b = append(a.b, 0xc0|reg<<3|rm.reg&7)
+		return
+	}
+	if rm.rip {
+		a.b = append(a.b, reg<<3|5)
+		a.imm32(rm.disp)
 		return
 	}
 	if rm.reg == noReg {

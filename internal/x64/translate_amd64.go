@@ -18,6 +18,7 @@ type tinst struct {
 	// itself included, before anything sets them: code that the
 	// translator adds in front of the instruction keeps those.
 	live uint8
+	idx  int // in the block
 }
 
 // A late stub is code that the block's straight path jumps to: it is
@@ -40,7 +41,8 @@ type late struct {
 	// address xored with the tag.
 	lookup, rcxSlot bool
 	wrapped         bool // RAX holds the flags, and hC holds RAX
-	linked          bool // lateChain: the jump already goes to the target's block
+	linked          bool // lateChain, lateSelf: the jump already goes to the target's block
+	mapped          bool // translator.mapped
 	// Where the guest's flags are on the way here: translator.valid and
 	// translator.whole.
 	valid uint8
@@ -55,6 +57,8 @@ const (
 	lateStep          // the instruction is the interpreter's after all
 	lateRun           // a run of pushes or pops is not in one page of the table
 	lateGroup         // the bytes of a group are not in one page of the table
+	lateSelf          // a branch to the start of the block, which it has in registers (zplan)
+	lateUpper         // upper halves of ZMM registers are not zeros where the block needs them
 )
 
 type translator struct {
@@ -81,6 +85,23 @@ type translator struct {
 	// has all the guest's: it has those that the host's do not.
 	valid uint8
 	whole bool
+
+	// AVX-512 on a host without it (translate_evex_amd64.go): the block's
+	// plan of registers, and whether its registers have their halves
+	// now; the upper halves' states before the instruction being
+	// translated, its place in the block and the temporaries it has
+	// taken; where a branch to the block's start goes; a block that was
+	// cut short, at this offset of its page, for want of registers.
+	z        zplan
+	consts   uintptr // the host's address of zmmConsts
+	planning bool    // nothing is emitted for good: z says what is needed
+	mapped   bool
+	zs       uint64
+	zi       int
+	ztemp    int
+	start    int
+	loop     int
+	split    int
 }
 
 // The guest's flags are the host's while translated code runs, except
@@ -163,7 +184,10 @@ func sometimes(ti *tinst) bool {
 // addLate records a way off the block's path, with where the guest's flags
 // are on it.
 func (t *translator) addLate(l late) {
-	l.valid, l.whole = t.valid, t.whole
+	if t.planning {
+		return
+	}
+	l.valid, l.whole, l.mapped = t.valid, t.whole, t.mapped
 	t.late = append(t.late, l)
 }
 
@@ -203,6 +227,11 @@ func groupAccess(ti *tinst) access {
 	p, info := &ti.p, ti.info
 	switch info.kind {
 	case kInt, kSSE, kXG, kXGw, kGX, kAVX:
+	case kEVEX:
+		// Where the host has AVX-512, avx512 looks for itself.
+		if !lowZMM() {
+			return access{}
+		}
 	default:
 		return access{}
 	}
@@ -219,6 +248,9 @@ func groupAccess(ti *tinst) access {
 
 // exit emits the way out to the engine through exit d.
 func (t *translator) exit(d exitDesc) int {
+	if t.mapped {
+		t.unmap()
+	}
 	d.kept, d.valid = t.valid != fAll, t.valid
 	id := t.e.exits.add(d)
 	t.exits = append(t.exits, id)
@@ -406,6 +438,10 @@ func (t *translator) fromLookup(l *late, va bool) {
 // that leave the flags alone (jcIndex), a match is a sum of zero, and the
 // branch on it is JRCXZ.
 func (t *translator) probe() {
+	if t.mapped {
+		t.unmap()
+		t.mapped = false
+	}
 	t.mov(true, hC, xr(hRCX))
 	t.rorx(hB, hA, jcBits)
 	t.lea(true, hB, xmi(hB, hA, 0, 0))
@@ -425,6 +461,17 @@ func (t *translator) probe() {
 // jump continues at a guest pc that is known now: target is from the start
 // of the block's page.
 func (t *translator) jump(target int64) {
+	if t.mapped {
+		if target == int64(t.start) && t.loop != 0 {
+			// The block again, with its registers as they are.
+			at := t.jmp()
+			le.PutUint32(t.b[at:], uint32(t.loop-at-4))
+			t.addLate(late{kind: lateSelf, at: at, target: target, linked: true})
+			return
+		}
+		t.unmap()
+		t.mapped = false
+	}
 	if target < 0 || target >= 1<<12 {
 		// Another page may be mapped differently by the time this runs,
 		// so the cache of the current mappings decides.
@@ -1059,6 +1106,9 @@ func (t *translator) translateOne(ti *tinst) (ok, end bool) {
 	p, info := &ti.p, ti.info
 	t.resume = len(t.b)
 	next := int64(ti.off + ti.inst.Len)
+	if ti.idx < len(t.z.state) {
+		t.zs, t.zi, t.ztemp = t.z.state[ti.idx], ti.idx, 0
+	}
 	switch info.kind {
 	case kNop:
 	case kSame:
@@ -1068,8 +1118,14 @@ func (t *translator) translateOne(ti *tinst) (ok, end bool) {
 	case kVex:
 		return t.vex(ti), false
 	case kAVX:
+		if lowZMM() {
+			return t.avxLow(ti), false
+		}
 		return t.avx(ti), false
 	case kEVEX:
+		if lowZMM() {
+			return t.lowerEVEX(ti), false
+		}
 		return t.avx512(ti), false
 	case kDiv:
 		return t.div(ti), false
@@ -1273,6 +1329,9 @@ func (t *translator) body(insts []tinst, from int, mem []byte, joined bool) (end
 	t.n = from
 	ended := false
 	for i := from; i < len(insts) && !ended; {
+		if i == t.z.first && t.z.on() && !t.mapped {
+			t.mapIn(hB)
+		}
 		if t.plain {
 			t.at[i] = len(t.b)
 		}
@@ -1296,7 +1355,7 @@ func (t *translator) body(insts []tinst, from int, mem []byte, joined bool) (end
 	next := last.off + last.inst.Len
 	end = next
 	if !ended {
-		if joined {
+		if joined || next == t.split {
 			t.jump(int64(next))
 		} else if len(insts) < maxBlock && next < 1<<12 {
 			// The next instruction is the interpreter's, and those
@@ -1327,11 +1386,20 @@ func (e *engine) place(t *translator) uintptr {
 // emit translates the instructions of a block. If one of them fails, the
 // translator's n says which.
 func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*translator, bool) {
+	if joined && lowZMM() {
+		return e.emitPast(b, insts, mem)
+	}
+	return e.emitBlock(b, insts, mem, joined)
+}
+
+// emitBlock is emit of just the instructions that it is given.
+func (e *engine) emitBlock(b *block, insts []tinst, mem []byte, joined bool) (*translator, bool) {
 	liveness(insts)
 	pg := b.page
 	t := &e.t
 	*t = translator{e: e, valid: fAll, base: e.codeBase + uintptr(e.pos), pg: pg, late: t.late[:0], exits: t.exits[:0],
-		groups: t.groups, in: slices.Grow(t.in[:0], len(insts))[:len(insts)], at: t.at[:0]}
+		groups: t.groups, in: slices.Grow(t.in[:0], len(insts))[:len(insts)], at: t.at[:0],
+		z: zplan{state: t.z.state[:0]}, consts: t.consts, start: int(b.off), split: t.split}
 	t.b = e.bytes[:0]
 	t.groups = planGroups(len(insts), func(i int) *x.Inst { return &insts[i].inst },
 		func(i int) access { return groupAccess(&insts[i]) }, t.in, t.groups)
@@ -1345,10 +1413,20 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 		return t, false
 	}
 
+	if !t.plan(insts) {
+		return fail()
+	}
+
 	// From another page: the pc is in hA.
 	t.lea(true, hB, xm(hA, -int32(b.off)))
 	t.movTo(true, slot(slotPage), hB)
 	direct := len(t.b)
+	if t.z.on() && t.z.first == 0 {
+		t.mapIn(hB)
+		if insts[len(insts)-1].tail == nil && !pg.loose {
+			t.loop = len(t.b)
+		}
+	}
 	wrap := insts[0].live != 0
 	if wrap {
 		t.wrap()
@@ -1366,6 +1444,7 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 		t.aluImm(aluCmp, false, xm(hB, 0), 0)
 		t.addLate(late{kind: lateBudget, at: t.jcc(ccNE), off: int(b.off), wrapped: wrap})
 	}
+	t.upperCheck(int(b.off), wrap)
 	if wrap {
 		t.unwrap()
 	}
@@ -1376,10 +1455,11 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 	}
 	b.span = uint16(min(end, 1<<12) - int(b.off))
 	t.b[charge] = byte(t.n)
+	t.split = 0
 
 	for i := 0; i < len(t.late); i++ {
 		l := t.late[i]
-		t.valid, t.whole = l.valid, l.whole
+		t.valid, t.whole, t.mapped = l.valid, l.whole, l.mapped
 		if !l.linked {
 			t.bind(l.at)
 		}
@@ -1406,8 +1486,15 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 			if l.wrapped {
 				t.unwrap()
 			}
-			t.exit(exitDesc{kind: xMiss, pc: int64(l.off), resume: t.base + uintptr(l.resume), k: l.k,
+			id := t.exit(exitDesc{kind: xMiss, pc: int64(l.off), resume: t.base + uintptr(l.resume), k: l.k,
 				size: l.size, write: l.write, align: l.align})
+			if l.mapped {
+				// Back by way of the registers' halves again.
+				e.exits.at(uint64(id)).resume = t.base + uintptr(len(t.b))
+				t.mapIn(hB)
+				at := t.jmp()
+				le.PutUint32(t.b[at:], uint32(l.resume-at-4))
+			}
 		case lateRun:
 			// Each instruction of the run by itself, and then on with
 			// the block's path, unless the run ends the block.
@@ -1449,6 +1536,19 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 				t.unwrap()
 			}
 			t.exit(exitDesc{kind: xStep, pc: int64(l.off), k: l.k, steps: 1})
+		case lateUpper:
+			// The interpreter, until the block has made zeros of the
+			// upper halves that it needs to be.
+			if l.wrapped {
+				t.unwrap()
+			}
+			t.exit(exitDesc{kind: xStep, pc: int64(l.off), k: 0, steps: t.z.steps})
+		case lateSelf:
+			// The jump goes here when the block may be another.
+			stub := t.base + uintptr(len(t.b))
+			t.pcConst(hA, l.target)
+			id := t.exit(exitDesc{kind: xJump, site: t.base + uintptr(l.at-1), stub: stub, k: t.n})
+			pg.links = append(pg.links, uint64(id))
 		case lateBudget:
 			t.aluImm(aluAdd, true, slot(slotBudget), int32(t.n))
 			if l.wrapped {
