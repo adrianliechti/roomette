@@ -10,13 +10,17 @@ import (
 var le = binary.LittleEndian
 
 // registers is struct kw_regs: the A64 state of a task, which Linux keeps in
-// guest memory.
+// guest memory. With vectors of 128 bits the Z registers of SVE are the V
+// registers; its predicates P0 to P15 and FFR have a bit for each byte of
+// a vector.
 type registers struct {
 	x                         [31]uint64
 	sp, pc                    uint64
 	flags, fpcr, fpsr, pstate uint32
 	tpidr                     uint64
 	v                         [32]vec
+	p                         [16]uint16
+	ffr                       uint16
 }
 
 // What an instruction ends with: retired, or an event of kw_run that the
@@ -220,7 +224,7 @@ const (
 	cpuEvAcc   = 44
 	cpuEvAddr  = 48
 	cpuEvInsn  = 56
-	regsFrame  = RegV + 32*16
+	regsFrame  = RegFFR + 2
 	cpuEvBytes = 24
 )
 

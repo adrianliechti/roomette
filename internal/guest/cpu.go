@@ -91,6 +91,6 @@ func (c *CPU) Clear() { c.ref.ClearReservation() }
 
 // SetISA is cpu_set_isa, X64ISA cpu_x64_isa_supported and SetX64ISA
 // cpu_x64_set_isa.
-func (c *CPU) SetISA(mask uint64) uint64    { return c.ref.SetISA(mask) }
+func (c *CPU) SetISA(mask uint64) uint64    { return c.ref.SetISA(a64.Offered(mask)) }
 func (c *CPU) X64ISA() uint64               { return x64.SupportedISA }
 func (c *CPU) SetX64ISA(mask uint64) uint64 { return c.x86.SetISA(mask) }

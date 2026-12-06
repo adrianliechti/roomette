@@ -811,7 +811,7 @@ func reportX64(s *x64.Stats) {
 
 func (n *native) setISA(mask uint64) uint64 {
 	n.enter(0)
-	mask = n.ref.SetISA(mask)
+	mask = n.ref.SetISA(a64.Offered(mask))
 	n.fullISA = a64.Translates(mask)
 	n.leave()
 	return mask
