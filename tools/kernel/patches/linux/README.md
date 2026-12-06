@@ -2,7 +2,7 @@
 
 Linux 7.3.7 with the 22 patches of [`series`](series), which the build applies in that order with `git am`. This page says what each one does, why Roomette needs it and what could take its place, and then what the port itself consists of. The scripts and the helper that run in the guest, and the build's own files, are in [the build's README](../../README.md).
 
-Ten patches are the port and Roomette's changes to it; twelve touch the rest of the kernel. Outside `arch/wasm` the series adds two files, the virtio transport `kwvirtio.c` and `mm/vmalloc-flat.c`, and 552 lines to 22 files that Linux has.
+Ten patches are the port and Roomette's changes to it; twelve touch the rest of the kernel. Outside `arch/wasm` the series adds two files, the virtio transport `kwvirtio.c` and `mm/vmalloc-flat.c`, and 527 lines to 22 files that Linux has.
 
 ## Patches
 
@@ -20,7 +20,7 @@ Ten patches are the port and Roomette's changes to it; twelve touch the rest of 
 | --- | --- | --- | --- | --- |
 | `mm: add VMALLOC_FLAT` | +334 | `vmalloc` returns memory that is contiguous and mapped already. | The kernel's memory is one linear memory, which it cannot remap. | Nothing. A kernel without an MMU would take `fork` and `mmap` from its programs. |
 | `mm: allow percpu-km on SMP with a flat vmalloc` | +4 | The per-CPU areas are one contiguous block. | The usual allocator maps scattered pages. | Nothing, with several CPUs. |
-| `fuse: read directories into pages that follow each other with flat vmalloc` | +32 | The buffer of a directory read is one run of pages. | FUSE maps the pages of the buffer with `vmap`, which a flat vmalloc does only for pages that follow each other. | A buffer of one page, as this series had before: 7 lines, and more requests for a large directory. Listing 50,000 files of a share takes 9 ms either way. |
+| `fuse: limit readdir replies to one page with flat vmalloc` | +7, −2 | A directory read takes one page at a time: the next continues where the last ended. | FUSE maps the pages of the buffer with `vm_map_ram`, which a flat vmalloc does only for pages that follow each other, and the page allocator gives scattered ones on several CPUs. | A buffer of pages that follow each other: 32 lines, which a Roomette patch had for a while, and no faster (listing 50,000 files of a share takes 9 ms either way). Or the host's `max_pages` at 1, with no patch, which makes every FUSE request one page: reading a large file takes three and a half times as long. |
 
 ### Tasks and CPUs
 
@@ -65,7 +65,6 @@ The series had 33 patches when Roomette took over the port, and 25 before the ro
 | `kernel: Allow arch-specific panic handling` | A panic notifier in the port. |
 | `kthread: add park points`, `mm: add drop_caches()`, `random: reseed` | Nothing: they were for snapshots. |
 | `erofs: work with a vmalloc that cannot map pages` | No compression in erofs (`EROFS_FS_ZIP` is off). A host keeps an image compressed and decompresses what the guest reads: package [`zdisk`](../../../../zdisk). |
-| `fuse: limit readdir replies to one page` | The buffer of pages that follow each other, above. |
 | `wasm: export only what the host reads` | The list of exports in the build's [linker wrapper](../../llvm-wrapper.py), and a reference to `__start_init_stack` in the [CPU adapter](../../cpu.c), which the kernel's linker script needs defined. |
 
 ## What the port consists of

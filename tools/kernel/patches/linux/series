@@ -16,7 +16,7 @@ wasm-no-flush-for-a-PTE-that-only-gains-access.patch
 wasm-let-the-host-keep-the-translations-of-recent-ad.patch
 wasm-kwvirtio-a-virtio-transport-to-the-JavaScript-h.patch
 wasm-kwvirtio-let-every-CPU-call-a-host-that-answers.patch
-fuse-read-directories-into-pages-that-follow-each-ot.patch
+fuse-limit-readdir-replies-to-one-page-with-flat-vma.patch
 wasm-no-snapshots-profiler-or-host-requested-sync.patch
 wasm-tell-the-host-of-a-panic-from-a-panic-notifier.patch
 wasm-the-console-is-virtio-console.patch
