@@ -163,7 +163,7 @@ type machine struct {
 
 func knownDevice(n string) bool {
 	switch n {
-	case "wasm_switch_to", "wasm_snapshot_point", "wasm_dump_stacktrace":
+	case "wasm_switch_to", "wasm_dump_stacktrace":
 		return true
 	}
 	for _, d := range []string{"console_", "virtio_"} {

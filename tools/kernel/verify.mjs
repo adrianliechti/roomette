@@ -54,6 +54,12 @@ const unused = imports.find(i => /^wasm_driver_(block|net|fb|input|sound|vsock|s
 if (unused) {
     throw new Error(`unexpected import ${unused.name}: the kernel has no such driver`);
 }
+// Nor does it take snapshots of itself, sample its tasks for a profile or
+// write its filesystems back when the host says so.
+const gone = imports.find(i => /^wasm_(snapshot|prof|sync)/.test(i.name));
+if (gone) {
+    throw new Error(`unexpected import ${gone.name}: the port has no such service`);
+}
 if (WebAssembly.Module.customSections(wasm, ".modinfo").length) {
     throw new Error("unstripped built-in module metadata in the boot image");
 }

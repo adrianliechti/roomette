@@ -98,6 +98,24 @@ func TestKernelPoweroff(t *testing.T) {
 // The guest has the memory that Config.Memory asks for, from the least to
 // the most that its kernel reaches, and Run refuses a size that it cannot
 // give.
+// A kernel that panics ends the run with an error, and says why on the
+// console: here its init exits.
+func TestKernelPanic(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var output bytes.Buffer
+	err := Run(ctx, Config{Kernel: Bundle, Console: &output, InitFiles: map[string][]byte{"init": []byte("#!/bin/busybox sh\nexit 3\n")}})
+	if err == nil || ctx.Err() != nil || !strings.Contains(err.Error(), "guest exited with code") {
+		t.Fatalf("a panic ended the run with %v\n%s", err, output.String())
+	}
+	if !strings.Contains(output.String(), "Attempted to kill init") {
+		t.Fatalf("the console does not say why:\n%s", output.String())
+	}
+}
+
 func TestGuestMemory(t *testing.T) {
 	for _, size := range []int64{-1, MinMemory - 64<<10, MaxMemory + 64<<10, 100<<20 + 4096} {
 		if err := Run(t.Context(), Config{Kernel: Bundle, Memory: size}); err == nil {

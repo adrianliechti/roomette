@@ -53,6 +53,9 @@ CONFIG_NET=y
 CONFIG_PACKET=y
 CONFIG_UNIX=y
 CONFIG_INET=y
+# No CONFIG_IP_PNP: the host puts eth0's address, route and name server on
+# the command line (ip=), and the guest's rc sets them in a few milliseconds.
+# The kernel's own configuration sleeps four ticks for a link that is up.
 CONFIG_IP_MULTICAST=y
 # IPv4 Docker bridge and Debian's iptables-nft rules
 CONFIG_BRIDGE=y
@@ -146,19 +149,16 @@ CONFIG_PROC_FS=y
 CONFIG_SYSFS=y
 CONFIG_TMPFS=y
 CONFIG_TMPFS_POSIX_ACL=y
-# erofs: a distro's read-only root image on a disk, compressed with zstd;
-# xattrs with ACLs and security.* (file capabilities). lz4, which
-# EROFS_FS_ZIP always brings, fails here: it maps scattered pages with
-# vmap/vm_map_ram, which VMALLOC_FLAT cannot (ENOMEM). microLZMA is off.
+# erofs: a distro's read-only root image on a disk; xattrs with ACLs and
+# security.* (file capabilities). The image is not compressed: a host that
+# keeps it compressed decompresses what the guest reads (package zdisk).
 CONFIG_MISC_FILESYSTEMS=y
 CONFIG_EROFS_FS=y
 CONFIG_EROFS_FS_XATTR=y
 CONFIG_EROFS_FS_POSIX_ACL=y
 CONFIG_EROFS_FS_SECURITY=y
 CONFIG_EROFS_FS_BACKED_BY_FILE=y
-CONFIG_EROFS_FS_ZIP=y
-# CONFIG_EROFS_FS_ZIP_LZMA is not set
-CONFIG_EROFS_FS_ZIP_ZSTD=y
+# CONFIG_EROFS_FS_ZIP is not set
 # the host's directories are virtio-fs: no NFS, SMB or 9p
 # CONFIG_NETWORK_FILESYSTEMS is not set
 CONFIG_PRINTK_TIME=y

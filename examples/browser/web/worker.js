@@ -326,7 +326,6 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
   const zero = { i32: () => 0, i64: () => 0n, void: () => {} };
   const roomette = {
     wasm_switch_to: switchTo,
-    wasm_snapshot_point: zero.i32,
     wasm_dump_stacktrace: (buf) => { bytes()[num(buf)] = 0; },
     wasm_driver_console_size: () => (24 << 16) | 80,
     // No virtio devices: the kernel asks for the first and makes none of

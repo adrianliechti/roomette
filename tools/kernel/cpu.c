@@ -17,6 +17,12 @@ _Static_assert(offsetof(struct kw_x64_regs, rip) == 128 &&
                offsetof(struct kw_x64_regs, ymm) == 448 &&
                sizeof(struct kw_x64_regs) == 992, "incompatible x86 frame");
 
+/* The kernel's linker script ends the initial stack at __start_init_stack +
+ * THREAD_SIZE (INIT_TASK_DATA), and wasm-ld defines a symbol of the script
+ * only if an object refers to it. Nothing in the kernel does. */
+extern char __start_init_stack[];
+__attribute__((used)) static char *const init_stack_start = __start_init_stack;
+
 #define IMPORT(name) __attribute__((import_module("roomette"), import_name(#name)))
 IMPORT(cpu_run) uint32_t cpu_run(struct kw_cpu *, struct kw_regs *);
 IMPORT(cpu_flush) void cpu_flush(struct kw_cpu *, uint64_t, uint64_t);

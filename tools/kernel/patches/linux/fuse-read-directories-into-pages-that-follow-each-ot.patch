@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sun, 6 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fuse: read directories into pages that follow each other with
+ flat vmalloc
+
+FUSE maps the pages of a READDIR or READDIRPLUS reply with vm_map_ram().
+The bulk page allocator may return scattered pages, which VMALLOC_FLAT
+cannot map: the directory read then fails with ENOMEM despite free
+memory.
+
+With VMALLOC_FLAT take the pages as one allocation and split it, so that
+they follow each other and are still freed one by one. Memory that is too
+fragmented for the whole reply gives a shorter one, down to a page; the
+next getdents call goes on from the last entry that fit.
+
+This replaces unkernel's "fuse: limit readdir replies to one page with
+flat vmalloc" (bba44ebc06bb), which read a page at a time: a directory of
+many files then took a request to the server for every hundred of them.
+
+diff --git a/fs/fuse/readdir.c b/fs/fuse/readdir.c
+--- a/fs/fuse/readdir.c
++++ b/fs/fuse/readdir.c
+@@ -333,6 +333,34 @@ static int parse_dirplusfile(char *buf, size_t nbytes, struct file *file,
+ 	return 0;
+ }
+ 
++/*
++ * A flat vmalloc (CONFIG_VMALLOC_FLAT) maps only pages that follow each
++ * other in memory already, which those of the bulk allocator need not: take
++ * the pages as one allocation, of fewer if memory is that fragmented, and
++ * split it into pages that are freed one by one like the others.
++ */
++static unsigned int fuse_readdir_alloc_run(struct page **pages, unsigned int nr_pages)
++{
++	unsigned int i, order = ilog2(nr_pages);
++	struct page *page;
++
++	for (;; order--) {
++		gfp_t gfp = GFP_KERNEL;
++
++		if (order)
++			gfp |= __GFP_NOWARN | __GFP_NORETRY;
++		page = alloc_pages(gfp, order);
++		if (page || !order)
++			break;
++	}
++	if (!page)
++		return 0;
++	split_page(page, order);
++	for (i = 0; i < 1U << order; i++)
++		pages[i] = page + i;
++	return 1U << order;
++}
++
+ static struct page **fuse_readdir_alloc_buf(struct fuse_args_pages *ap, size_t *bufsize)
+ {
+ 	unsigned int i, nr_alloc, nr_pages = DIV_ROUND_UP(*bufsize, PAGE_SIZE);
+@@ -341,7 +369,10 @@ static struct page **fuse_readdir_alloc_buf(struct fuse_args_pages *ap, size_t *
+ 	if (!pages)
+ 		return NULL;
+ 
+-	nr_alloc = alloc_pages_bulk(GFP_KERNEL, nr_pages, pages);
++	if (IS_ENABLED(CONFIG_VMALLOC_FLAT))
++		nr_alloc = fuse_readdir_alloc_run(pages, nr_pages);
++	else
++		nr_alloc = alloc_pages_bulk(GFP_KERNEL, nr_pages, pages);
+ 	if (!nr_alloc)
+ 		goto free_array;
+ 

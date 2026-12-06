@@ -116,6 +116,8 @@ Run `file ./app` on the host to see a program's format and target. A static ELF 
 
 `NewNetwork` gives the guest a user-mode network with DHCP, DNS and outbound access through the host. The guest is `192.168.127.2` (`GuestIP`) and the host side is the gateway `192.168.127.1` (`GatewayIP`).
 
+The guest's address, its route and its name server are on the kernel's command line, in the kernel's own form (`ip=`), and the boot layer's `/usr/lib/kw/rc` sets them in a few milliseconds: there is no DHCP at a start. A guest with an init of its own sets them itself, or asks: the network answers DHCP with the same address.
+
 - `Listen(port)` opens a TCP listener on the gateway that only this guest can reach.
 - `ListenAt("192.0.2.1", 80)` opens one at any address outside the guest's subnet, which the guest reaches through the gateway. Several addresses can serve the same port.
 - `Publish("tcp", "127.0.0.1:8080", 80)` forwards a host TCP or UDP address to a guest port.
@@ -202,7 +204,16 @@ A request is served on the guest CPU that makes it, in the guest's memory: a rea
 
 ## Disks
 
-The Debian example uses the `debian.erofs` image that [mola](https://github.com/adrianliechti/mola) builds ([examples/debian/main.go](examples/debian/main.go)). It downloads the image from mola's main branch on first use and attaches it read-only as the first disk.
+A read-only image can stay compressed on the host. Package [`zdisk`](zdisk) gives the guest the image's bytes and decompresses the parts that it reads, so the guest's kernel needs no compression of its own, and what is compressed takes none of the guest's memory:
+
+```go
+image, err := zdisk.Open(file, size) // an io.ReaderAt and the size of the compressed image
+disk := roomette.Disk{Image: image, Size: image.Size()}
+```
+
+`go run github.com/adrianliechti/roomette/cmd/zdisk IMAGE COMPRESSED` compresses an image, as `zdisk.Compress` does. The result is a Zstandard stream in the [seekable format](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md), frames of 256 KiB that decompress on their own and a table of them, so `zstd -d` gives the image back. Larger frames (`-frame`) make it smaller, and reads that are far apart slower.
+
+The Debian example uses the `debian.erofs.zst` image that [mola](https://github.com/adrianliechti/mola) builds ([examples/debian/main.go](examples/debian/main.go)): an erofs image without compression of its own, compressed this way. It downloads the image from mola's main branch on first use and attaches it as the first disk.
 
 The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskTemplate(kernel)` extracts it, and `Seed` makes a file that disk: a sparse file of 4 GiB, or as long as the file was if that is longer, which on Windows `Seed` marks sparse. With that disk attached, changes to the Debian root survive a reboot. Only one guest may use a data disk at a time.
 
@@ -236,6 +247,7 @@ A disk is a standard virtio-blk device with a queue for each guest CPU. Each dis
 roomette            Run and its configuration; the disks (blk.go), the network (net.go), the balloon
 vsock/              the guest's AF_VSOCK sockets: the virtio-vsock device, listeners and streams
 virtiofs/           shares: the virtio-fs device, its FUSE server, and a directory of the host
+zdisk/              a disk image kept compressed on the host; cmd/zdisk compresses one
 internal/
   virtio/           the virtio transport's host side: the bus and the queues
   kernel/           the kernel on a native host: its module read, compiled to host code, run

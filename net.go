@@ -40,6 +40,7 @@ const HostIP = "192.168.127.254"
 
 const (
 	netSubnet     = "192.168.127.0/24"
+	netMask       = "255.255.255.0"
 	netGatewayMAC = "5a:94:ef:e4:0c:dd"
 	netGuestMAC   = "5a:94:ef:e4:0c:ee"
 	netMTU        = 1500

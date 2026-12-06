@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 # Kbuild toolchain shim for the Wasm kernel, adapted from Joel Severin's
-# linux-wasm (tools/fake-llvm/llvm-wrapper.py). Differences: one instance and
-# JSPI, so no shared memory or atomics; quiet unless LLVM_WRAPPER_VERBOSE is set.
+# linux-wasm (tools/fake-llvm/llvm-wrapper.py). Differences: the kernel's
+# exports are listed here; quiet unless LLVM_WRAPPER_VERBOSE is set.
 import sys
 import os
 from pathlib import Path
@@ -66,6 +66,28 @@ def get_linker_flags(max_memory, shared):
         f"--max-memory={max_memory}",
         "--import-undefined",
     ] + (["--import-table"] if shared else [])
+
+
+# What the kernel's module exports, which is all that its hosts read: the
+# entry points, the address of the host's word of pending interrupts and the
+# CPU adapter's ABI version. With no more than these, wasm-opt drops the code
+# that nothing calls. A kernel for several CPUs has three more: where the
+# CPUs after the first begin, the flag that says whether the shared memory
+# has its data, and the global of each instance that has the address of its
+# CPU's word of pending interrupts.
+KERNEL_EXPORTS = ["_start", "ret_from_fork", "wasm_host_irqs", "kw_abi_version"]
+KERNEL_EXPORTS_SMP = ["kw_secondary_entry", "kw_irq_word", "__wasm_init_memory_flag"]
+
+
+def get_kernel_flags(args):
+    # Only the kernel itself: vmlinux, and what link-vmlinux.sh links on the
+    # way to it.
+    output = Path(args[args.index("-o") + 1]).name if "-o" in args else ""
+    if not output.startswith(("vmlinux", ".tmp_vmlinux")):
+        return []
+    exports = KERNEL_EXPORTS + (KERNEL_EXPORTS_SMP if "--shared-memory" in args else [])
+    # The host may compute crc32c in the kernel's place.
+    return [f"--export={name}" for name in exports] + ["--export-if-defined=crc32c"]
 
 
 def rewrite_clang(original_args):
@@ -183,6 +205,7 @@ def rewrite_lld(original_args):
     # Only add these for the final link, i.e. not at relocatable pre-link stages.
     if not "-r" in args:
         args.extend(get_linker_flags(max_memory, "-shared" in args))
+        args.extend(get_kernel_flags(args))
 
     return args
 

@@ -1,8 +1,8 @@
 #!/run/kw-lower/bin/busybox sh
 # What a distro's services expect before its init starts them: cgroups,
-# ptys, shared memory, the /dev/fd links, /run/lock, binfmt_misc and the
-# hostname (roomette, unless /etc/hostname names another). /init has mounted
-# /dev, /proc, /sys, /run, /tmp and /data.
+# ptys, shared memory, the /dev/fd links, /run/lock, binfmt_misc, the
+# hostname (roomette, unless /etc/hostname names another) and the network.
+# /init has mounted /dev, /proc, /sys, /run, /tmp and /data.
 PATH=/run/kw-lower/bin
 need() { mountpoint -q "$2" || mount -t "$1" -o "$3" "$1" "$2"; }
 need cgroup2 /sys/fs/cgroup nosuid,nodev,noexec
@@ -20,6 +20,30 @@ host=
 IFS= read -r host 2>/dev/null < /etc/hostname
 case $host in '' | localhost | localhost.*) host=roomette ;; esac
 hostname "$host"
+# The network: lo, and the host's network when it attached one. The host
+# puts the guest's address, route and name server on the kernel's command
+# line, as the kernel's own configuration reads them:
+# ip=ADDRESS::GATEWAY:NETMASK:HOSTNAME:DEVICE:off:DNS. /etc/resolv.conf is
+# written only when it changes.
+ip link set lo up
+line=
+read -r line < /proc/cmdline
+for arg in $line; do
+	case $arg in
+	ip=*)
+		IFS=:
+		set -- ${arg#ip=}
+		unset IFS
+		ip addr add "$1/$4" dev "$6" && ip link set "$6" up && ip route add default via "$3" dev "$6"
+		have=
+		IFS= read -r have 2>/dev/null < /etc/resolv.conf
+		if [ "$have" != "nameserver $8" ]; then
+			rm -f /etc/resolv.conf
+			echo "nameserver $8" > /etc/resolv.conf
+		fi
+		;;
+	esac
+done
 echo '0 2147483647' > /proc/sys/net/ipv4/ping_group_range
 [ ! -e /dev/fuse ] || chmod 666 /dev/fuse
 exit 0

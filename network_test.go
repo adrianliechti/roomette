@@ -74,15 +74,19 @@ func guestNetwork(t *testing.T, cpus int) {
 		fromGuest <- ctx.Err().Error()
 	}()
 	var output bytes.Buffer
-	init := `#!/bin/busybox sh
-set -e
+	// The base's own start (sysinit, which runs rc) gives eth0 what the
+	// host put on the kernel's command line: the address, the route and
+	// the name server.
+	script := `set -e
 trap '/bin/busybox halt -f' EXIT
-/bin/busybox mount -t proc proc /proc
-/bin/busybox ip link set eth0 up
-/bin/busybox udhcpc -f -q -n -t 3 -T 1 -i eth0 -s /configure
+/bin/busybox ip -o -4 addr show dev eth0
+/bin/busybox ip route
+echo "hostname $(/bin/busybox hostname)"
 /bin/busybox wget -qO- http://192.168.127.1:8080/test
 /bin/busybox wget -qO- http://` + HostIP + ":" + port + `/
-/bin/busybox nslookup host.containers.internal ` + GatewayIP + `
+/bin/busybox nslookup host.containers.internal
+# A guest that asks for a lease gets the same address.
+/bin/busybox udhcpc -f -q -n -t 3 -T 1 -i eth0 -s /configure
 /bin/busybox wget -qO- http://192.0.2.1:8080/
 /bin/busybox wget -qO- http://192.0.2.2:8080/
 echo GUEST-PORT-OK | /bin/busybox nc -l -p 7000
@@ -91,13 +95,16 @@ exec /bin/busybox poweroff -f
 	configure := `#!/bin/busybox sh
 case "$1" in
   bound|renew)
-    /bin/busybox ip addr add "$ip/24" dev eth0
-    /bin/busybox ip route add default via "$router"
+    echo "lease $ip via $router dns $dns"
     ;;
 esac
 `
-	err = Run(ctx, Config{Kernel: Bundle, CPUs: cpus, Network: n, Console: &output, InitFiles: map[string][]byte{"init": []byte(init), "configure": []byte(configure)}})
-	for _, want := range []string{"GUEST-NETWORK-OK", "HOST-LOOPBACK-OK", "Address: " + HostIP, "SERVICE-AT-192.0.2.1", "SERVICE-AT-192.0.2.2"} {
+	err = Run(ctx, Config{Kernel: Bundle, CPUs: cpus, Network: n, Console: &output, InitFiles: map[string][]byte{
+		"etc/inittab": []byte("::sysinit:/kw/lib/sysinit\n::sysinit:/bin/sh /test\n"),
+		"test":        []byte(script), "configure": []byte(configure)}})
+	for _, want := range []string{"inet " + GuestIP + "/24", "default via " + GatewayIP + " dev eth0", "hostname roomette",
+		"GUEST-NETWORK-OK", "HOST-LOOPBACK-OK", "Address: " + HostIP, "lease " + GuestIP + " via " + GatewayIP + " dns " + GatewayIP,
+		"SERVICE-AT-192.0.2.1", "SERVICE-AT-192.0.2.2"} {
 		if err != nil || !strings.Contains(output.String(), want) {
 			t.Fatalf("guest network without %s: %v\n%s", want, err, output.String())
 		}

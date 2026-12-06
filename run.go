@@ -287,7 +287,15 @@ func Run(parent context.Context, c Config) error {
 	if own, err := Section(c.Kernel, "roomette.cmdline"); err == nil {
 		cmdline = string(own)
 	}
-	w := &wasi{mem: mem, console: c.Console, args: []string{"vmlinux", cmdline + " quiet"},
+	cmdline += " quiet"
+	// With a network, the command line has eth0's configuration, in the
+	// form that the kernel's own (CONFIG_IP_PNP) reads: the guest's address,
+	// and the gateway as its route and as its name server. The guest's rc
+	// sets them; the kernel passes what it does not know on to /init.
+	if c.Network != nil {
+		cmdline += " ip=" + GuestIP + "::" + GatewayIP + ":" + netMask + ":roomette:eth0:off:" + GatewayIP
+	}
+	w := &wasi{mem: mem, console: c.Console, args: []string{"vmlinux", cmdline},
 		initrd: append(bytes.Clone(initrd), initArchive(c.InitFiles)...), open: map[uint32]int{}, next: 4}
 
 	// ROOMETTE_NATIVE_STATS also says how long the kernel's calls of the
