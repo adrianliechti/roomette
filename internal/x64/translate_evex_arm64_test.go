@@ -213,6 +213,13 @@ func TestEVEXSnippetMaskedMemory(t *testing.T) {
 		ff 4c 6f a2 f0 2f 00 00`, fault)
 }
 
+// Moves that have to be aligned among the accesses of a group (lookup):
+// one that is, and one that is not, which faults with the flags that the
+// comparison before it left.
+func TestEVEXSnippetAlignedInGroup(t *testing.T) {
+	evexSnippet(t, `48 39 c8  62 f1 fe 48 6f 0a  62 f1 fd 48 6f 5a 01  62 f1 fd 48 6f 92 20 00 00 00`, gpf)
+}
+
 // Permutes by vectors of indexes, with one table and two, and by a
 // constant; conversions between integers and floating point; comparisons
 // of floating point into opmask registers; blends by an opmask; and the

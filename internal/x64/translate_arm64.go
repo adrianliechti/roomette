@@ -324,10 +324,17 @@ func (t *translator) lookup(va uint32, size int, write, align bool) {
 	if g := t.grouped; g != noReg {
 		t.grouped = noReg
 		gr := &t.groups[t.in[t.n]]
-		if g == va && !align && (!write || gr.write) && size <= int(t.sizes[t.n]) {
+		if g == va && (!align || alignedMove(&t.ti.inst)) && (!write || gr.write) && size <= int(t.sizes[t.n]) {
 			// The leader has found the page: its host address less the
 			// guest's is in hG or the state, and the guest's address is
-			// the offset to that.
+			// the offset to that. A move that has to be aligned may
+			// fault still, and keeps the flags for that (liveness).
+			if align {
+				t.looked = true
+				t.logic(opANDi, opAND, true, hC, va, uint64(max(size, 16)-1), hB)
+				t.late = append(t.late, late{kind: lateMiss, at: t.cbnz(true, hC), k: t.n, off: t.ti.off, resume: t.resume,
+					va: va, size: uint8(size), write: write, align: align, carry: t.carry})
+			}
 			t.sp = false
 			t.page = hG
 			if gr.slot != 0 {
@@ -2767,7 +2774,8 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups bo
 	}
 	liveness(insts, func(i int) bool {
 		g := t.in[i]
-		return g >= 0 && t.groups[g].first != i && insts[i].inst.Op != x.DIV && insts[i].inst.Op != x.IDIV
+		in := &insts[i].inst
+		return g >= 0 && t.groups[g].first != i && in.Op != x.DIV && in.Op != x.IDIV && !alignedMove(in)
 	})
 	mark := e.exits.n
 	links := len(pg.links)

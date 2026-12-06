@@ -340,6 +340,32 @@ func (t *translator) evexStore(i *x.Inst, m x.Mem, rs []uint32, e int, align boo
 	return true
 }
 
+// alignedMove reports whether i is a move of AVX or AVX-512 with memory
+// that has to be aligned to its size, which faults where it is not: as an
+// access of a group too (lookup), which keeps the flags for that.
+func alignedMove(i *x.Inst) bool {
+	switch {
+	case IsEVEX(i):
+		if evexOf(i).flags&efAligned == 0 {
+			return false
+		}
+	case IsVEX(i):
+		switch i.Op {
+		case x.VMOVDQA, x.VMOVAPS, x.VMOVAPD, x.VMOVNTDQ, x.VMOVNTPS, x.VMOVNTPD, x.VMOVNTDQA:
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+	for _, a := range i.Args {
+		if _, ok := a.(x.Mem); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // evexOffered reports whether the guest CPU that translated code runs for,
 // which is offered SupportedISA, has the EVEX instruction i: as
 // CPU.evexEnabled, whose test of XCR0 hostUsable makes.
@@ -605,18 +631,26 @@ func (t *translator) evexWord(i *x.Inst, word uint32, swap bool) bool {
 	direct := evexMask(i) == 0 || evexElem(i) == 0
 	var rs [4]uint32
 	for c := range nc {
-		first := t.zget(uint32(h), c, vE0)
-		second := t.chunk(w, c, vE1)
-		if swap {
-			first, second = second, first
-		}
 		r := vRes + uint32(c)
 		if direct && d < 16 && c == 0 {
 			// Nothing reads the chunk after this.
 			r = d
 		}
-		t.v3(word, r, first, second)
 		rs[c] = r
+		if w.reg && w.n == uint32(h) && word == vEOR {
+			t.emit(0x6f00e400 | r) // MOVI: zeros, of a register with itself
+			continue
+		}
+		first, second := t.zget(uint32(h), c, vE0), uint32(0)
+		if w.reg && w.n == uint32(h) {
+			second = first
+		} else {
+			second = t.chunk(w, c, vE1)
+		}
+		if swap {
+			first, second = second, first
+		}
+		t.v3(word, r, first, second)
 	}
 	t.evexCommit(i, d, rs[:nc], evexElem(i))
 	return true
@@ -831,16 +865,21 @@ func (t *translator) evexCompare(i *x.Inst) bool {
 		}
 	}
 	r := uint32(hT0)
+	t.frame()
 	if p == 3 || p == 7 {
 		t.movImm(r, 0)
 		if p == 7 {
 			t.movImm(r, 1<<n-1)
 		}
 	} else {
-		t.frame()
 		var rs [4]uint32
 		for c := range nc {
-			first, second := t.zget(uint32(h), c, vE0), t.chunk(w, c, vE1)
+			first, second := t.zget(uint32(h), c, vE0), uint32(0)
+			if w.reg && w.n == uint32(h) {
+				second = first
+			} else {
+				second = t.chunk(w, c, vE1)
+			}
 			if swap {
 				first, second = second, first
 			}
@@ -853,11 +892,9 @@ func (t *translator) evexCompare(i *x.Inst) bool {
 		}
 	}
 	if m := evexMask(i); m != 0 {
-		t.frame()
 		t.load(8, hT1, hT2, kAt(uint32(m)))
 		t.rrr(opAND, true, r, r, hT1)
 	}
-	t.frame()
 	t.store(8, r, hT2, kAt(k))
 	t.kOut = kHold{ok: true, at: t.n + 1, k: k, reg: r}
 	return true
