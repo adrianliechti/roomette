@@ -22,9 +22,9 @@ import (
 // vconst is where translated code finds its constants, 16-byte aligned for
 // SSE's operands in memory. The heap does not move it.
 var vconst = func() []byte {
-	b := make([]byte, cTotal+15)
+	b := make([]byte, cAll+15)
 	off := int(-uintptr(unsafe.Pointer(&b[0])) & 15)
-	b = b[off : off+cTotal]
+	b = b[off : off+cAll]
 	fill := func(at int, v uint64, bytes int) {
 		for i := 0; i < 16; i += bytes {
 			if bytes == 4 {
@@ -50,6 +50,7 @@ var vconst = func() []byte {
 		fill(c.at, c.s, 4)
 		fill(c.at+16, c.d, 8)
 	}
+	sveConstants(b)
 	return b
 }()
 
