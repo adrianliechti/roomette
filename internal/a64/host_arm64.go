@@ -176,13 +176,6 @@ func (e *Engine) syncIn(regs []byte) {
 		e.st.pre[slotMem0-i] = binary.LittleEndian.Uint64(regs[8*int(g):])
 	}
 	e.st.pre[slotTPIDR] = binary.LittleEndian.Uint64(regs[RegTPIDR:])
-	// An access that wraps from the last page to page 0 looks for the tag
-	// of page 0 in the last entry of the table of pages, and finds it in
-	// the zero of an entry that nothing was put in yet: that one is empty
-	// with noPage, as the first is.
-	if t := &e.st.tlb[tlbSize-1]; t.rtag == 0 && t.wtag == 0 {
-		*t = tlbEntry{rtag: noPage, wtag: noPage}
-	}
 	// SVE's predicates and FFR, which follows them, past the part of
 	// struct kw_regs that regs has.
 	regs = regs[:regsFrame]
