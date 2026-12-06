@@ -24,8 +24,9 @@ import (
 // the guest's registers again. A branch to the block's own start keeps
 // them as they are (lateSelf), and a block that would end where another
 // starts goes on past it (emitPast), as loops are made of one block where
-// they can be. The same registers are the temporaries of the instructions
-// that need some.
+// they can be; else a block that takes the same halves in the same
+// registers gets them as they are (translate_carry_amd64.go). The same
+// registers are the temporaries of the instructions that need some.
 //
 // An EVEX instruction of 128 or 256 bits clears the upper half of its
 // destination, and so does a VEX instruction: slotUpper has a byte for each
@@ -46,9 +47,10 @@ import (
 // other CPU shares the guest's memory, all of the operand again: the
 // translator checks that all of the operand may be read or written, as
 // where the host has AVX-512, and the interpreter has the access where it
-// may not. Floating point with an opmask, EVEX.b with registers (no
-// exception, a rounding) and the instructions that AVX2 has nothing close
-// to are the interpreter's.
+// may not. Floating point with an opmask computes with 1.0 in the elements
+// that it does not select, which raises no exception (sanitized). EVEX.b
+// with registers (no exception, a rounding) and the instructions that AVX2
+// has nothing close to are the interpreter's.
 
 // A zplan is what a block needs of the host's registers for the halves of
 // the guest's ZMM registers that the host does not have: of halves, 0 to 31
@@ -69,7 +71,8 @@ type zplan struct {
 	steps int
 	state []uint64 // zs before each instruction
 	// The first instruction that needs the registers, before which they
-	// get them (mapIn): the block's start where a branch goes back to it.
+	// get them (mapIn): the block's start where a branch goes back to it,
+	// or where none before it may leave the block.
 	first int
 }
 
@@ -109,6 +112,7 @@ func (t *translator) plan(insts []tinst) bool {
 	ok := true
 	var zs uint64
 	z.first = -1
+	carry := t.carried()
 	for i := range insts {
 		ti := &insts[i]
 		z.state = append(z.state, zs)
@@ -119,6 +123,14 @@ func (t *translator) plan(insts []tinst) bool {
 			break
 		}
 		t.b = t.b[:0]
+		if carry != 0 && !fits(carry, z.halves, t.ztemp, uses) {
+			if i > 0 {
+				// The rest in another block.
+				t.n, t.split, ok = i, ti.off, false
+				break
+			}
+			carry = 0
+		}
 		temps := max(z.nTemps, t.ztemp)
 		if bits.OnesCount64(z.halves)+temps > 15-bits.OnesCount16(uses&^1) {
 			t.n, t.split, ok = i, ti.off, false
@@ -134,7 +146,11 @@ func (t *translator) plan(insts []tinst) bool {
 	if !ok {
 		return false
 	}
-	if z.first > 0 && t.selfLoop(insts) {
+	if carry != 0 {
+		z.adopt(carry)
+		return true
+	}
+	if z.first > 0 && (t.selfLoop(insts) || !slices.ContainsFunc(insts[:z.first], leaves)) {
 		z.first = 0
 	}
 	// XMM0 is what some instructions name without saying so.
@@ -150,6 +166,11 @@ func (t *translator) plan(insts []tinst) bool {
 	}
 	for k := range z.nTemps {
 		z.temps[k] = take()
+	}
+	if z.first == 0 {
+		// Whatever wrote them before it, where it takes them in
+		// registers (carry).
+		z.written = z.halves
 	}
 	return true
 }
@@ -286,8 +307,7 @@ func (t *translator) upperCheck(off int, wrap bool) {
 		if m == 0 {
 			continue
 		}
-		t.raw(0x49, 0xb8|hB&7) // mov hB, imm64
-		t.b = le.AppendUint64(t.b, m)
+		t.movImm64(hB, m)
 		t.ins(0, true, hB, slot(slotUpper+q), 0x85) // test
 		t.addLate(late{kind: lateUpper, at: t.jcc(ccNE), off: off, wrapped: wrap})
 	}
@@ -490,6 +510,7 @@ var evexTwins = sync.OnceValue(func() []twin {
 		x.VINSERTI32X4: x.VINSERTI128, x.VINSERTI64X2: x.VINSERTI128,
 		x.VBROADCASTF32X4: x.VBROADCASTF128, x.VBROADCASTF64X2: x.VBROADCASTF128,
 		x.VBROADCASTI32X4: x.VBROADCASTI128, x.VBROADCASTI64X2: x.VBROADCASTI128,
+		x.VRNDSCALEPS: x.VROUNDPS, x.VRNDSCALEPD: x.VROUNDPD, x.VRNDSCALESS: x.VROUNDSS, x.VRNDSCALESD: x.VROUNDSD,
 	}
 	kinds := map[uint8][]uint8{eV: {oV, oVx}, eH: {oH, oHx}, eW: {oW, oWx, oU, oUx}, eU: {oU, oUx}, eM: {oM},
 		eE: {oE}, eEq: {oEq}, eR: {oR}, eRq: {oRq}, eG: {oG}, eGq: {oGq}, eI: {oI}}
@@ -618,7 +639,7 @@ func (e *eopnd) vector() bool {
 // reports that it has no translation.
 func (t *translator) lowerEVEX(ti *tinst) bool {
 	i := &ti.inst
-	if i.SAE || evexMask(i) != 0 && evexFloats[i.Op] {
+	if i.SAE {
 		return false
 	}
 	switch i.Op {
@@ -655,6 +676,39 @@ func (t *translator) lowerEVEX(ti *tinst) bool {
 		return t.lowerBroadcast(ti)
 	case x.VCVTUSI2SS, x.VCVTUSI2SD:
 		return t.lowerFromUnsigned(ti)
+	case x.VCVTSS2USI, x.VCVTTSS2USI, x.VCVTSD2USI, x.VCVTTSD2USI:
+		return t.lowerToUnsigned(ti)
+	case x.VCVTPS2UDQ, x.VCVTTPS2UDQ:
+		return t.lowerToUnsignedPacked(ti)
+	case x.VCVTPD2QQ, x.VCVTTPD2QQ:
+		return t.lowerToQuads(ti)
+	case x.VCVTUDQ2PD:
+		return t.lowerFromUnsignedDwords(ti)
+	case x.VPCOMPRESSD, x.VPCOMPRESSQ, x.VCOMPRESSPS, x.VCOMPRESSPD,
+		x.VPEXPANDD, x.VPEXPANDQ, x.VEXPANDPS, x.VEXPANDPD:
+		return t.lowerCompress(ti)
+	case x.VPMULLQ, x.VPSRAQ, x.VPSRAVQ, x.VPABSQ, x.VPMAXSQ, x.VPMAXUQ, x.VPMINSQ, x.VPMINUQ,
+		x.VPROLD, x.VPROLQ, x.VPRORD, x.VPRORQ, x.VPROLVD, x.VPROLVQ, x.VPRORVD, x.VPRORVQ:
+		return t.lowerInts(ti)
+	case x.VSHUFF32X4, x.VSHUFF64X2, x.VSHUFI32X4, x.VSHUFI64X2:
+		return t.lowerShuffle(ti)
+	case x.VPMOVWB, x.VPMOVSWB, x.VPMOVUSWB, x.VPMOVDB, x.VPMOVSDB, x.VPMOVUSDB, x.VPMOVQB, x.VPMOVSQB, x.VPMOVUSQB,
+		x.VPMOVDW, x.VPMOVSDW, x.VPMOVUSDW, x.VPMOVQW, x.VPMOVSQW, x.VPMOVUSQW, x.VPMOVQD, x.VPMOVSQD, x.VPMOVUSQD:
+		return t.lowerNarrow(ti)
+	case x.VCVTQQ2PD, x.VCVTUQQ2PD, x.VCVTUDQ2PS:
+		return t.lowerFromInt(ti)
+	case x.VPSLLVW, x.VPSRLVW, x.VPSRAVW:
+		return t.lowerShiftW(ti)
+	case x.VPERMW, x.VPERMT2W, x.VPERMI2W:
+		return t.lowerPermW(ti)
+	case x.VPLZCNTD, x.VPLZCNTQ:
+		return t.lowerLzcnt(ti)
+	case x.VPBROADCASTMB2Q, x.VPBROADCASTMW2D:
+		return t.lowerBroadcastK(ti)
+	case x.VRNDSCALEPS, x.VRNDSCALEPD, x.VRNDSCALESS, x.VRNDSCALESD:
+		if operandsOf(ti).imm >= 16 {
+			return false // of a scale: VROUND's are the rest
+		}
 	case x.VPERMD, x.VPERMPS:
 		if evexVL(i) == 64 {
 			return t.lowerPerm(ti)
@@ -670,6 +724,9 @@ func (t *translator) lowerEVEX(ti *tinst) bool {
 		if evexVL(i) == 64 {
 			return t.lowerWiden(ti)
 		}
+	}
+	if c, ok := evexConversions[i.Op]; ok && c.from != c.to && evexVL(i) == 64 {
+		return t.lowerConvert(ti)
 	}
 	return t.lowerTwin(ti)
 }
@@ -693,7 +750,7 @@ func (t *translator) lowerTwin(ti *tinst) bool {
 	i, p := &ti.inst, &ti.p
 	f := evexOf(i)
 	tw := twinOf(i)
-	if !tw.usable() || tw.regs && ti.p.mod != 3 {
+	if !tw.usable() {
 		return false
 	}
 	l, halves := evexLength(i)
@@ -706,6 +763,14 @@ func (t *translator) lowerTwin(ti *tinst) bool {
 	if masked && (o.dst == nil || !o.dst.vector() || !tw.scalar && o.dst.kind&0xf0 != zFull) {
 		return false
 	}
+	// Floating point with an opmask computes 1.0 in the elements that the
+	// opmask leaves out, which raises no exception, and the instructions
+	// of FMA start from the destination's elements.
+	float := masked && evexFloats[i.Op]
+	if float && !sanitized(i.Op) {
+		return false
+	}
+	fma := slices.Contains(fmaOps, i.Op)
 	if halves == 2 {
 		if i.Op == x.VPERMD || i.Op == x.VPERMPS {
 			return false
@@ -753,6 +818,21 @@ func (t *translator) lowerTwin(ti *tinst) bool {
 	if masked {
 		res, v = t.temp(), t.temp()
 	}
+	// A twin of registers only takes memory in a register, and so does a
+	// scalar operand that floating point with an opmask blends.
+	var load uint8
+	if o.rm.mem && !i.Broadcast && (tw.regs || float && tw.scalar) {
+		load = t.temp()
+	}
+	var one, s1, s2 uint8
+	if float {
+		one, s1, s2 = t.temp(), t.temp(), t.temp()
+		c := cF1
+		if f.elem == 8 {
+			c = cD1
+		}
+		t.vc(1, ppNone, l, false, 0, one, c, 0x10) // vmovups
+	}
 	operand := func(e *eopnd, h int, isDst bool) opnd {
 		switch {
 		case e.mem && i.Broadcast:
@@ -775,6 +855,9 @@ func (t *translator) lowerTwin(ti *tinst) bool {
 		return xr(t.part(e.reg, h))
 	}
 	for h := range halves {
+		if masked {
+			t.expand(v, mask, int(f.elem), l, h, tw.scalar)
+		}
 		reg := p.reg // a digit of the opcode
 		if f.digit < 0 {
 			if regGPR {
@@ -794,6 +877,34 @@ func (t *translator) lowerTwin(ti *tinst) bool {
 		case o.rm.kind != 0:
 			rm = operand(&o.rm, h, o.dst == &o.rm)
 		}
+		if load != 0 {
+			switch {
+			case !tw.scalar:
+				t.vload(l, load, rm)
+			case f.elem == 8:
+				t.vx(1, ppF2, 0, false, 0, load, rm, 0x10) // vmovsd
+			default:
+				t.vx(1, ppF3, 0, false, 0, load, rm, 0x10) // vmovss
+			}
+			rm = xr(load)
+		}
+		if float {
+			if o.vvvv.kind != 0 && o.dst != &o.vvvv {
+				t.vblend(l, s1, one, xr(vvvv), v)
+				vvvv = s1
+			}
+			if o.rm.kind != 0 && o.dst != &o.rm {
+				t.vblend(l, s2, one, rm, v)
+				rm = xr(s2)
+			}
+			if fma {
+				d := t.lo(o.dst.reg)
+				if halves == 2 {
+					d = t.part(o.dst.reg, h)
+				}
+				t.vblend(l, res, one, xr(d), v)
+			}
+		}
 		t.vx(tw.m, tw.pp, l, tw.w, vvvv, reg, rm, p.op)
 		if imm := o.imm; imm >= 0 {
 			if h == 1 && (i.Op == x.VSHUFPD || i.Op == x.VPERMILPD) {
@@ -802,7 +913,6 @@ func (t *translator) lowerTwin(ti *tinst) bool {
 			t.raw(byte(imm))
 		}
 		if masked {
-			t.expand(v, mask, int(f.elem), l, h, tw.scalar)
 			t.merge(l, t.dstPart(o.dst.reg, h), res, v, i.Zeroing)
 		}
 	}

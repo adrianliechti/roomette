@@ -436,26 +436,34 @@ func (t *translator) fromLookup(l *late, va bool) {
 // reads and changes no flag: the guest's may be on their way to the block.
 // So the entry's place comes from the pc by a rotation, a sum and shifts
 // that leave the flags alone (jcIndex), a match is a sum of zero, and the
-// branch on it is JRCXZ.
+// branch on it is JRCXZ. A block that has halves in registers goes by way
+// of carry.
 func (t *translator) probe() {
 	if t.mapped {
-		t.unmap()
+		t.carry()
 		t.mapped = false
+		return
 	}
 	t.mov(true, hC, xr(hRCX))
-	t.rorx(hB, hA, jcBits)
-	t.lea(true, hB, xmi(hB, hA, 0, 0))
-	t.movImm32(hRCX, 64-jcBits)
-	t.shiftx(1, hB, hB, hRCX)
-	t.rorx(hB, hB, 64-jcBits-4) // the entry's place in the cache
-	t.mov(true, hRCX, xmi(hSt, hB, 0, jcOff))
-	t.lea(true, hRCX, xmi(hRCX, hA, 0, 0))
+	t.jcFind()
 	hit := t.jrcxz()
 	t.mov(true, hRCX, xr(hC))
 	t.exit(exitDesc{kind: xJump, k: t.n})
 	t.bind8(hit)
 	t.mov(true, hRCX, xr(hC))
 	t.jmpMem(xmi(hSt, hB, 0, jcOff+8))
+}
+
+// jcFind puts the place of the jump cache's entry for the pc in hA in hB,
+// and in RCX what is zero if the entry is the pc's.
+func (t *translator) jcFind() {
+	t.rorx(hB, hA, jcBits)
+	t.lea(true, hB, xmi(hB, hA, 0, 0))
+	t.movImm32(hRCX, 64-jcBits)
+	t.shiftx(1, hB, hB, hRCX)
+	t.rorx(hB, hB, 64-jcBits-4)
+	t.mov(true, hRCX, xmi(hSt, hB, 0, jcOff))
+	t.lea(true, hRCX, xmi(hRCX, hA, 0, 0))
 }
 
 // jump continues at a guest pc that is known now: target is from the start
@@ -467,6 +475,9 @@ func (t *translator) jump(target int64) {
 			at := t.jmp()
 			le.PutUint32(t.b[at:], uint32(t.loop-at-4))
 			t.addLate(late{kind: lateSelf, at: at, target: target, linked: true})
+			return
+		}
+		if t.carryTo(target) {
 			return
 		}
 		t.unmap()
@@ -1417,12 +1428,21 @@ func (e *engine) emitBlock(b *block, insts []tinst, mem []byte, joined bool) (*t
 		return fail()
 	}
 
+	accept := 0
+	if lowZMM() {
+		var sig uint64
+		if t.z.on() && t.z.first == 0 {
+			sig = t.z.sig()
+		}
+		t.header(sig)
+	}
 	// From another page: the pc is in hA.
 	t.lea(true, hB, xm(hA, -int32(b.off)))
 	t.movTo(true, slot(slotPage), hB)
 	direct := len(t.b)
 	if t.z.on() && t.z.first == 0 {
 		t.mapIn(hB)
+		accept = len(t.b)
 		if insts[len(insts)-1].tail == nil && !pg.loose {
 			t.loop = len(t.b)
 		}
@@ -1564,6 +1584,15 @@ func (e *engine) emitBlock(b *block, insts []tinst, mem []byte, joined bool) (*t
 			}
 			t.jump(l.target)
 		}
+	}
+	if accept != 0 {
+		// Where a block that has the halves in the same registers comes
+		// in (carry): from another page, as at the start.
+		le.PutUint64(t.b[headAccept:], uint64(t.base)+uint64(len(t.b)))
+		t.lea(true, hB, xm(hA, -int32(b.off)))
+		t.movTo(true, slot(slotPage), hB)
+		at := t.jmp()
+		le.PutUint32(t.b[at:], uint32(accept-at-4))
 	}
 	for _, id := range t.exits {
 		d := e.exits.at(uint64(id))
