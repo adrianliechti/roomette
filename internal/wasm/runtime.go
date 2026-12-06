@@ -10,9 +10,12 @@ package wasm
 //	                          from the pc in the registers (JIT.Miss) one
 //	                          of runMiss, runStep, runShort and runPage
 //	fill(va i64, size, access i32) i32
-//	                          puts the page of an access (Load, Store or
-//	                          Modify) in the table, if the page tables allow
-//	                          it and it is in one page
+//	                          puts the page of an access (Load, Store,
+//	                          Modify or Peek) in the table, if the page
+//	                          tables allow it and it is in one page; with
+//	                          Cross, of one that may cross into the next,
+//	                          and gives the kernel's address of its bytes,
+//	                          or of a copy of them (LookupCross)
 //	jcput(lo, hi, index i32)  the block of pc lo|hi<<32 is at index
 //	xput(lo, hi, page i32)    code may run from guest page lo|hi<<32, which
 //	                          is page of the kernel's memory, whose blocks
@@ -116,6 +119,20 @@ const (
 	wjFaultVA  = 40
 	wjFaultAcc = 48
 	wjFault    = 52
+	// The registers that run was given (i32), and of an access that
+	// crosses into the next page (LookupCross): the kernel's address of
+	// its copy in them, 0 while they have none; then the kernel's
+	// addresses of its parts and their sizes, and whether the copy is
+	// to go to them (Uncross) (i32 each); and what the copy took the
+	// place of, which run puts back before it returns.
+	wjRegs      = 56
+	wjCrossAt   = 60
+	wjCrossH1   = 64
+	wjCrossH2   = 68
+	wjCrossK    = 72
+	wjCrossN    = 76
+	wjCrossOut  = 80
+	wjCrossSave = 128
 
 	// A page's entry: the guest page for reads (i64) and for writes
 	// (i64), and what to add to a guest address of it for the kernel's
@@ -222,6 +239,7 @@ func Runtime(pc uint32, guard int32, align uint64, data []byte) []byte {
 		fPCheck
 		fPHash
 		fPHClear
+		fCross
 	)
 
 	clearFn := func(at, n int32) *rfn {
@@ -243,7 +261,7 @@ func Runtime(pc uint32, guard int32, align uint64, data []byte) []byte {
 	add(tVoid, clearFn(wjJC, wjJCN*16), "jcclear")
 	add(tVoid, clearFn(wjX, wjXN*16), "xclear")
 	add(m.Type([]byte{I64, I64}, []byte{I64}), rtWalk(), "")
-	add(tFill, rtFill(fWalk), "fill")
+	add(tFill, rtFill(fWalk, fCross), "fill")
 	add(tRun, rtRun(tBlock, fTLBClear, fJCClear, fXClear, fWalk, fPCheck, pc, guard, align), "run")
 	add(tJC, rtJCPut(), "jcput")
 	add(tFlush, rtFlush(fTLBClear, fJCClear, fXClear), "flush")
@@ -287,6 +305,7 @@ func Runtime(pc uint32, guard int32, align uint64, data []byte) []byte {
 	add(m.Type([]byte{I32}, []byte{I32}), rtPCheck(fPageHash), "")
 	add(m.Type([]byte{I32, I32, I32, I32}, nil), rtPHash(), "phash")
 	add(tVoid, clearFn(wjPH, wjPHN*16), "phclear")
+	add(tFill, rtCross(fFill), "")
 	if len(data) > 2048 {
 		panic("wasm: more than 2 KiB of constants")
 	}
@@ -647,11 +666,22 @@ func rtWalk() *rfn {
 	return f
 }
 
-func rtFill(fWalk uint32) *rfn {
+func rtFill(fWalk, fCross uint32) *rfn {
 	f := &rfn{params: 3}
 	const va, size, access = 0, 1, 2
 	need, e, host, pva, write := f.local(I64), f.local(I32), f.local(I64), f.local(I64), f.local(I32)
 	fail := func() { f.I32Const(0); f.Return() }
+	// An access that crosses into the next page is cross's.
+	f.LocalGet(access)
+	f.I32Const(Cross)
+	f.Op(I32GeU)
+	f.If(Void)
+	f.LocalGet(va)
+	f.LocalGet(size)
+	f.LocalGet(access)
+	f.Call(fCross)
+	f.Return()
+	f.End()
 	// write: the access is a Store or a Modify.
 	f.LocalGet(access)
 	f.I32Const(Store)
@@ -768,6 +798,156 @@ func rtFill(fWalk uint32) *rfn {
 	return f
 }
 
+// rtCross is fill of an access that may cross into the next page
+// (LookupCross), and of the end of one that writes (Uncross).
+func rtCross(fFill uint32) *rfn {
+	f := &rfn{params: 3}
+	const va, off, access = 0, 1, 2
+	n, kind, write, k, e := f.local(I32), f.local(I32), f.local(I32), f.local(I32), f.local(I32)
+	h1, h, at, p := f.local(I32), f.local(I32), f.local(I32), f.local(I64)
+	get := func(at uint32) { f.I32Const(0); f.Mem(I32Load, 1, 2, at) }
+	put := func(at uint32, v func()) { f.I32Const(0); v(); f.Mem(I32Store, 1, 2, at) }
+	// The end of one that writes: the copy to both pages, if it crossed.
+	f.LocalGet(access)
+	f.I32Const(uncross)
+	f.Op(I32Eq)
+	f.If(Void)
+	get(wjCrossOut)
+	f.If(Void)
+	get(wjCrossH1)
+	get(wjCrossAt)
+	get(wjCrossK)
+	f.MemoryCopy(0, 0)
+	get(wjCrossH2)
+	get(wjCrossAt)
+	get(wjCrossK)
+	f.Op(I32Add)
+	get(wjCrossN)
+	get(wjCrossK)
+	f.Op(I32Sub)
+	f.MemoryCopy(0, 0)
+	put(wjCrossOut, func() { f.I32Const(0) })
+	f.End()
+	f.I32Const(0)
+	f.Return()
+	f.End()
+	f.LocalGet(access)
+	f.I32Const(4)
+	f.Op(I32ShrU)
+	f.LocalSet(n)
+	f.LocalGet(access)
+	f.I32Const(3)
+	f.Op(I32And)
+	f.LocalTee(kind)
+	f.I32Const(Store)
+	f.Op(I32Sub)
+	f.I32Const(Modify - Store + 1)
+	f.Op(I32LtU)
+	f.LocalSet(write)
+	// The page of va, and of an access that crosses into the next, then
+	// that: from the table, or put there by fill, which has the first
+	// fault for run to report, as the interpreter does, where the access
+	// is not one whose faults are the interpreter's.
+	f.LocalGet(va)
+	f.LocalSet(p)
+	f.Loop(Void)
+	f.LocalGet(h)
+	f.LocalSet(h1)
+	f.LocalGet(p)
+	f.I64Const(12)
+	f.Op(I64ShrU, I32WrapI64)
+	f.I32Const(wjTLBN - 1)
+	f.Op(I32And)
+	f.I32Const(5)
+	f.Op(I32Shl)
+	f.LocalTee(e)
+	f.LocalGet(write)
+	f.I32Const(3)
+	f.Op(I32Shl, I32Add)
+	f.Mem(I64Load, 1, 3, wjTLB)
+	f.LocalGet(p)
+	f.I64Const(-4096)
+	f.Op(I64And, I64Ne)
+	f.If(Void)
+	f.LocalGet(p)
+	f.I32Const(1)
+	f.LocalGet(kind)
+	f.Call(fFill)
+	f.Op(I32Eqz)
+	f.If(Void)
+	f.I32Const(0)
+	f.Return()
+	f.End()
+	f.End()
+	f.LocalGet(p)
+	f.Op(I32WrapI64)
+	f.LocalGet(e)
+	f.Mem(I32Load, 1, 2, wjTLB+16)
+	f.Op(I32Add)
+	f.LocalSet(h)
+	// k bytes in the first page: all of them, or the next page too.
+	f.I32Const(4096)
+	f.LocalGet(va)
+	f.Op(I32WrapI64)
+	f.I32Const(0xfff)
+	f.Op(I32And, I32Sub)
+	f.LocalTee(k)
+	f.LocalGet(n)
+	f.Op(I32GeU)
+	f.If(Void)
+	f.LocalGet(h)
+	f.Return()
+	f.End()
+	f.LocalGet(p)
+	f.LocalGet(va)
+	f.Op(I64Eq)
+	f.If(Void)
+	f.LocalGet(va)
+	f.I64Const(-4096)
+	f.Op(I64And)
+	f.I64Const(4096)
+	f.Op(I64Add)
+	f.LocalSet(p)
+	f.Br(1)
+	f.End()
+	f.End()
+	// The copy, in the registers: what it takes the place of is kept,
+	// once in a run.
+	get(wjRegs)
+	f.LocalGet(off)
+	f.Op(I32Add)
+	f.LocalSet(at)
+	get(wjCrossAt)
+	f.Op(I32Eqz)
+	f.If(Void)
+	f.I32Const(wjCrossSave)
+	f.LocalGet(at)
+	f.I32Const(CrossMax)
+	f.MemoryCopy(1, 0)
+	put(wjCrossAt, func() { f.LocalGet(at) })
+	f.End()
+	f.LocalGet(at)
+	f.LocalGet(h1)
+	f.LocalGet(k)
+	f.MemoryCopy(0, 0)
+	f.LocalGet(at)
+	f.LocalGet(k)
+	f.Op(I32Add)
+	f.LocalGet(h)
+	f.LocalGet(n)
+	f.LocalGet(k)
+	f.Op(I32Sub)
+	f.MemoryCopy(0, 0)
+	put(wjCrossH1, func() { f.LocalGet(h1) })
+	put(wjCrossH2, func() { f.LocalGet(h) })
+	put(wjCrossK, func() { f.LocalGet(k) })
+	put(wjCrossN, func() { f.LocalGet(n) })
+	put(wjCrossOut, func() { f.LocalGet(write) })
+	f.LocalGet(at)
+	f.End()
+	return f
+}
+
 func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, fWalk, fPCheck, regPC uint32, guard int32, align uint64) *rfn {
 	f := &rfn{params: 2}
 	const cpu, regs = 0, 1
@@ -775,6 +955,10 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, fWalk, fPCheck, regPC ui
 	b0, s0, used := f.local(I64), f.local(I64), f.local(I64)
 	x, key, at := f.local(I32), f.local(I32), f.local(I32)
 	host := f.local(I64)
+
+	f.I32Const(0)
+	f.LocalGet(regs)
+	f.Mem(I32Store, 1, 2, wjRegs)
 
 	// Another address space: nothing in the tables is good for it.
 	f.LocalGet(cpu)
@@ -1058,6 +1242,24 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, fWalk, fPCheck, regPC ui
 	if guard >= 0 {
 		f.End()
 	}
+
+	// The registers as they were where an access that crossed into the
+	// next page had its copy.
+	f.I32Const(0)
+	f.Mem(I32Load, 1, 2, wjCrossAt)
+	f.LocalTee(at)
+	f.If(Void)
+	f.LocalGet(at)
+	f.I32Const(wjCrossSave)
+	f.I32Const(CrossMax)
+	f.MemoryCopy(0, 1)
+	f.I32Const(0)
+	f.I32Const(0)
+	f.Mem(I32Store, 1, 2, wjCrossAt)
+	f.I32Const(0)
+	f.I32Const(0)
+	f.Mem(I32Store, 1, 2, wjCrossOut)
+	f.End()
 
 	// What the budget lost, the count gained.
 	f.LocalGet(s0)
@@ -1371,6 +1573,60 @@ const (
 	Peek
 )
 
+// Cross, in the access that fill is given, says that the access may cross
+// into the next page (LookupCross); uncross is the end of one that writes
+// (Uncross). CrossMax is the most bytes of one.
+const (
+	Cross    = 4
+	uncross  = 8
+	CrossMax = 64
+)
+
+// LookupCross is Lookup for an access of at most CrossMax bytes that may
+// cross into the next page, which the table always misses: where it does,
+// fill looks up both pages for access as Lookup does each, and copies the
+// bytes of both to the CrossMax bytes at offset scratch of the registers
+// that run was given, whose contents run puts back before it returns; the
+// address that LookupCross leaves is the copy's then, which translated code
+// accesses as it would the bytes. Faults are as Lookup has them, of the
+// first page that faults. After a miss, the address goes through got (an
+// i32 local), which is not zero then: an access that writes has Uncross
+// after it, for the copy to go to both pages, which leaves a store that
+// faults in its second page nothing stored in its first. Of the guest's
+// registers, the bytes at scratch have to be ones that translated code does
+// not use.
+func LookupCross(c *Code, va, e, got uint32, size, access int, scratch, fill uint32, fail func()) {
+	lookupTag(c, va, e, size, access)
+	c.If(I32)
+	c.LocalGet(va)
+	c.I32Const(int32(scratch))
+	c.I32Const(int32(access | Cross | size<<4))
+	c.Call(fill)
+	c.LocalTee(got)
+	c.Op(I32Eqz)
+	c.If(Void)
+	fail()
+	c.End()
+	c.LocalGet(got)
+	c.Else()
+	lookupHit(c, va, e)
+	c.End()
+}
+
+// Uncross emits the end of an access that LookupCross looked up for a
+// write, with its local got: the copy goes to both pages, if the access
+// crossed into the next, and got is zero again.
+func Uncross(c *Code, fill, got uint32) {
+	c.LocalGet(got)
+	c.If(Void)
+	c.I64Const(0)
+	c.I32Const(0)
+	c.I32Const(uncross)
+	c.Call(fill)
+	c.LocalSet(got)
+	c.End()
+}
+
 // Lookup emits the look-up of a guest access of size bytes at the address
 // in local va (i64): it leaves the address in the kernel's memory on the
 // stack (i32), after it put the page in the table with fill if it was not
@@ -1387,26 +1643,7 @@ func Lookup(c *Code, va, e uint32, size int, access int, fill uint32, fail func(
 // what makes the access with the address that Lookup leaves. An access in
 // one page runs the same code as Lookup's.
 func LookupSplit(c *Code, va, e uint32, size int, access int, fill uint32, fail, split func()) {
-	c.LocalGet(va)
-	c.I64Const(12)
-	c.Op(I64ShrU, I32WrapI64)
-	c.I32Const(wjTLBN - 1)
-	c.Op(I32And)
-	c.I32Const(5)
-	c.Op(I32Shl)
-	c.LocalTee(e)
-	tag := uint32(wjTLB)
-	if access == Store || access == Modify {
-		tag += 8
-	}
-	c.Mem(I64Load, 1, 3, tag)
-	c.LocalGet(va)
-	if size > 1 {
-		c.I64Const(int64(size - 1))
-		c.Op(I64Add)
-	}
-	c.I64Const(-4096)
-	c.Op(I64And, I64Ne)
+	lookupTag(c, va, e, size, access)
 	c.If(Void)
 	if split != nil {
 		c.LocalGet(va)
@@ -1431,6 +1668,36 @@ func LookupSplit(c *Code, va, e uint32, size int, access int, fill uint32, fail,
 		c.End()
 	}
 	c.End()
+	lookupHit(c, va, e)
+}
+
+// lookupTag pushes whether the table misses the access of size bytes at
+// va, with the place of its entry in local e.
+func lookupTag(c *Code, va, e uint32, size int, access int) {
+	c.LocalGet(va)
+	c.I64Const(12)
+	c.Op(I64ShrU, I32WrapI64)
+	c.I32Const(wjTLBN - 1)
+	c.Op(I32And)
+	c.I32Const(5)
+	c.Op(I32Shl)
+	c.LocalTee(e)
+	tag := uint32(wjTLB)
+	if access == Store || access == Modify {
+		tag += 8
+	}
+	c.Mem(I64Load, 1, 3, tag)
+	c.LocalGet(va)
+	if size > 1 {
+		c.I64Const(int64(size - 1))
+		c.Op(I64Add)
+	}
+	c.I64Const(-4096)
+	c.Op(I64And, I64Ne)
+}
+
+// lookupHit pushes the kernel's address of va, from its entry at e.
+func lookupHit(c *Code, va, e uint32) {
 	c.LocalGet(va)
 	c.Op(I32WrapI64)
 	c.LocalGet(e)
