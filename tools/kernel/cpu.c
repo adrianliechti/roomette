@@ -14,8 +14,9 @@ _Static_assert(KW_ABI_VERSION == 6 && sizeof(struct kw_regs) == 800 &&
 _Static_assert(offsetof(struct kw_x64_regs, rip) == 128 &&
                offsetof(struct kw_x64_regs, fs_base) == 152 &&
                offsetof(struct kw_x64_regs, mxcsr) == 284 &&
-               offsetof(struct kw_x64_regs, ymm) == 448 &&
-               sizeof(struct kw_x64_regs) == 992, "incompatible x86 frame");
+               offsetof(struct kw_x64_regs, zmm) == 448 &&
+               offsetof(struct kw_x64_regs, k) == 2496 &&
+               sizeof(struct kw_x64_regs) == 2624, "incompatible x86 frame");
 
 /* The kernel's linker script ends the initial stack at __start_init_stack +
  * THREAD_SIZE (INIT_TASK_DATA), and wasm-ld defines a symbol of the script

@@ -47,7 +47,7 @@ The devices are virtio-mmio devices (virtio 1.2, 4.2), the console among them, w
 
 Every CPU reads and writes the registers itself, and the Go host answers on every CPU: it raises the devices' shared interrupt (`WASM_IRQ_VIRTIO`) on the CPU whose notification it answered, so that a request ends on the CPU that made it, and on the CPU that a device last heard from for what it does by itself. For that the interrupt takes the edge flow (`handle_edge_irq()`), with which a CPU that finds another one in the handler leaves the interrupt pending for it instead of dropping it. The devices' DMA mask is 64 bits, for guests above 4 GiB.
 
-The series has 22 patches. It lost thirteen to stock Linux in two steps, and seven more in a third, in which three of Roomette's own came; a fourth made the console virtio's, and a fifth the transport virtio-mmio.
+The series has 23 patches. It lost thirteen to stock Linux in two steps, and seven more in a third, in which three of Roomette's own came; a fourth made the console virtio's, and a fifth the transport virtio-mmio. AVX-512 for x86-64 tasks added one.
 
 Seven went with the first virtio devices, and the configuration the options that they were for. The drivers `kwvsock` (sockets through imports of its own, which virtio-vsock replaces), `kwshm`, `kwinput` with its `sysrq` change, and `kwsnd` had no device in either host, which answered their probes with `-ENODEV`. 9p, with the `metatimeout` patch, was how a guest mounted a directory of the host over TCP before virtio-fs. `NET_DEVMEM` needs a DMA buffer, which nothing selects without DRM, so the patch that let it be turned off changed nothing. The input layer, ALSA and the network file systems menu are off.
 
