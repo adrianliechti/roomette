@@ -50,8 +50,15 @@ const (
 	// upper half of the register may not be zeros, on a host without
 	// AVX-512: the task's frame has those halves.
 	slotUpper = slotK + 8
-	nSlots    = slotUpper + 4 + 4
-	slotNone  = nSlots - 1 // always zero
+	// The registers of the halves that a block had on its way to one that
+	// the jump cache did not have (translate_carry_amd64.go).
+	slotCarry = slotUpper + 4
+	// An opmask that translated code makes for itself (lowerCompress).
+	slotCount = slotUpper + 5
+	// Not zero where slotUpper is what the frame has, since load.
+	slotUpperSet = slotUpper + 6
+	nSlots       = slotUpper + 4 + 4
+	slotNone     = nSlots - 1 // always zero
 
 	tlbOff = nSlots * 8
 	jcOff  = tlbOff + tlbSize*32
@@ -141,6 +148,21 @@ func (e *engine) emitStubs() {
 	a.mxcsr(3, slot(slotHostMX))
 	a.mxcsr(2, slot(slotMX))
 	a.mov(true, hA, slot(slotRegs))
+	if lowZMM() {
+		a.movImm(true, slot(slotCarry), 0)
+		// slotUpper, from the frame's upper halves: VPTEST of each with
+		// ones. Translated code keeps it as it changes them, so once
+		// after load is enough.
+		a.aluImm(aluCmp, false, slot(slotUpperSet), 0)
+		set := a.jcc(ccNE)
+		a.movImm(false, slot(slotUpperSet), 1)
+		a.vones(0)
+		for i := range int32(32) {
+			a.vx(2, pp66, 1, false, 0, 0, xm(hA, frameXMM+64*i+32), 0x17)
+			a.ins(0, false, 0, xm(hSt, 8*slotUpper+i), 0x0f, 0x95) // setnz
+		}
+		a.bind(set)
+	}
 	ymm, zmm := hostYMM(), hostZMM()
 	var dirty, done int
 	switch {
@@ -338,16 +360,7 @@ func (e *engine) load(r *registers) {
 	}
 	if lowZMM() {
 		copy(st.slot[slotK:slotK+8], r.k[:])
-		for i := range 4 {
-			var w uint64
-			for j := range 8 {
-				z := &r.zmm[8*i+j]
-				if le.Uint64(z[32:])|le.Uint64(z[40:])|le.Uint64(z[48:])|le.Uint64(z[56:]) != 0 {
-					w |= 1 << (8 * j)
-				}
-			}
-			st.slot[slotUpper+i] = w
-		}
+		st.slot[slotUpperSet] = 0
 	}
 }
 

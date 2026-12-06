@@ -167,6 +167,17 @@ func (t *translator) lowerCompare(ti *tinst) bool {
 	case unsigned && elem == 8:
 		s = t.temp()
 	}
+	// Floating point compares 1.0 in the elements that the opmask leaves
+	// out, which raises no exception.
+	var v, one, s1 uint8
+	if fp && mask != 0 {
+		v, one, s1 = t.temp(), t.temp(), t.temp()
+		c := cF1
+		if elem == 8 {
+			c = cD1
+		}
+		t.vc(1, ppNone, l, false, 0, one, c, 0x10) // vmovups
+	}
 	constant := !fp && !test && (pred == 3 || pred == 7)
 	for h := range halves {
 		if constant {
@@ -180,11 +191,22 @@ func (t *translator) lowerCompare(ti *tinst) bool {
 			if halves == 1 {
 				bh = t.lo(o.rm.reg)
 			}
-		case !i.Broadcast:
+		case i.Broadcast:
+		case scalar && elem == 8:
+			t.vx(1, ppF2, 0, false, 0, b, xm(hA, 0), 0x10) // vmovsd
+		case scalar:
+			t.vx(1, ppF3, 0, false, 0, b, xm(hA, 0), 0x10) // vmovss
+		default:
 			t.vload(l, b, xm(hA, 32*int32(h)))
 		}
 		if halves == 1 {
 			a = t.lo(o.vvvv.reg)
+		}
+		if v != 0 {
+			t.expand(v, mask, elem, l, h, scalar)
+			t.vblend(l, s1, one, xr(a), v)
+			t.vblend(l, r, one, xr(bh), v)
+			a, bh = s1, r
 		}
 		switch {
 		case fp:
@@ -417,61 +439,68 @@ func (t *translator) gen(g byte, l byte, r, b, c, one uint8) {
 }
 
 // lowerAlign translates VALIGND and VALIGNQ of 128 bits as VPALIGNR, and
-// of 256 as VPERMD of each source and a blend.
+// of more as VPERMD of each of two parts of 256 bits and a blend.
 func (t *translator) lowerAlign(ti *tinst) bool {
 	i := &ti.inst
 	f := evexOf(i)
 	o := operandsOf(ti)
 	l, halves := evexLength(i)
-	if halves == 2 {
-		return false
-	}
 	elem, mask := int(f.elem), evexMask(i)
 	if o.rm.mem {
 		t.evexMem(ti)
 	}
-	var b opnd
-	switch {
-	case i.Broadcast:
-		b = xr(t.temp())
-		t.vbroadcast(broadcastOp[f.bcst], l, b.reg, xm(hA, 0))
-	case o.rm.mem:
-		b = xm(hA, 0)
-	default:
-		b = xr(t.lo(o.rm.reg))
+	// The parts of the second source and then of the first.
+	var c [4]opnd
+	for h := range halves {
+		switch {
+		case i.Broadcast && h == 0:
+			c[0] = xr(t.temp())
+			t.vbroadcast(broadcastOp[f.bcst], l, c[0].reg, xm(hA, 0))
+		case i.Broadcast:
+			c[1] = c[0]
+		case o.rm.mem:
+			c[h] = xm(hA, 32*int32(h))
+		default:
+			c[h] = xr(t.part(o.rm.reg, h))
+		}
+		c[halves+h] = xr(t.part(o.vvvv.reg, h))
 	}
-	a := t.lo(o.vvvv.reg)
-	d := t.dstLo(o.reg.reg)
-	out := d
 	var v uint8
 	if mask != 0 {
-		out, v = t.temp(), t.temp()
+		v = t.temp()
 	}
-	if l == 0 {
-		t.vx(3, pp66, 0, false, a, out, b, 0x0f) // vpalignr
-		t.raw(byte(o.imm & (16/elem - 1) * elem))
-	} else {
-		sd := o.imm & (32/elem - 1) * (elem / 4)
-		idx, r := t.temp(), t.temp()
-		switch {
-		case sd == 0:
-			t.vx(1, ppF3, 1, false, 0, out, b, 0x6f)
-		case !b.mem && b.reg == a:
-			t.vc(1, ppF3, 1, false, 0, idx, cAlign+32*sd, 0x6f)
-			t.vx(2, pp66, 1, false, idx, out, b, 0x36) // vpermd
-		default:
-			t.vc(1, ppF3, 1, false, 0, idx, cAlign+32*sd, 0x6f)
-			t.vx(2, pp66, 1, false, idx, r, b, 0x36)
-			t.vx(2, pp66, 1, false, idx, idx, xr(a), 0x36)
-			t.vx(3, pp66, 1, false, r, out, xr(idx), 0x02) // vpblendd
-			t.raw(byte(0xff << (8 - sd)))
+	var out [2]uint8
+	for h := range halves {
+		out[h] = t.dstLo(o.reg.reg)
+		if mask != 0 || halves == 2 {
+			out[h] = t.temp()
 		}
 	}
-	if mask != 0 {
-		t.expand(v, mask, elem, l, 0, false)
-		t.merge(l, d, out, v, i.Zeroing)
+	if l == 0 {
+		t.vx(3, pp66, 0, false, c[1].reg, out[0], c[0], 0x0f) // vpalignr
+		t.raw(byte(o.imm & (16/elem - 1) * elem))
+	} else {
+		sd := o.imm & (32*halves/elem - 1) * (elem / 4)
+		idx, r := t.temp(), t.temp()
+		if sd%8 != 0 {
+			t.vc(1, ppF3, 1, false, 0, idx, cAlign+32*(sd%8), 0x6f)
+		}
+		for h := range halves {
+			lo, hi := c[sd/8+h], c[sd/8+h+1]
+			switch {
+			case sd%8 == 0:
+				t.vx(1, ppF3, 1, false, 0, out[h], lo, 0x6f)
+			case lo == hi:
+				t.vx(2, pp66, 1, false, idx, out[h], lo, 0x36) // vpermd
+			default:
+				t.vx(2, pp66, 1, false, idx, r, lo, 0x36)
+				t.vx(2, pp66, 1, false, idx, out[h], hi, 0x36)
+				t.vx(3, pp66, 1, false, r, out[h], xr(out[h]), 0x02) // vpblendd
+				t.raw(byte(0xff << (8 - sd%8)))
+			}
+		}
 	}
-	t.upperZero(o.reg.reg)
+	t.put(i, o.reg.reg, out, l, halves, v)
 	return true
 }
 
@@ -1220,7 +1249,7 @@ func (t *translator) lowerFromUnsigned(ti *tinst) bool {
 	i, p := &ti.inst, &ti.p
 	o := operandsOf(ti)
 	if p.rex&8 != 0 {
-		return false // of 64 bits
+		return t.fromUnsigned64(ti)
 	}
 	if o.rm.mem {
 		t.evexMem(ti)

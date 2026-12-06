@@ -1,6 +1,9 @@
 package x64
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math"
+)
 
 // What translated code computes AVX-512 with on a host without it
 // (translate_evex_amd64.go): AVX2, BMI2, and constants that the engine
@@ -102,7 +105,20 @@ const (
 	cSign8 = 544 // quadwords with the top bit set
 	cWords = 576 // the doubleword 0x00ff00ff, for PEXT
 	cPair  = 608 // doublewords 0 and 1, four times
-	cEnd   = 640
+	cF1    = 640 // floats 1.0
+	cD1    = 672 // doubles 1.0
+	cLow16 = 704 // doublewords 0xffff
+	cLow8  = 736 // words 0xff
+	cLow32 = 768 // quadwords 0xffffffff
+	cQ67   = 800 // doubles 3<<67, 3<<67 + 1<<52, 1<<52, 1<<84 and 1<<84 + 1<<52, for VCVTQQ2PD
+	cF16   = 960 // floats 65536.0
+	cLow4  = 992 // doublewords 0xff
+	// For VPSHUFB, of quadwords of the first or second half of a vector,
+	// their low byte, then their low word: those of each lane of 128 bits
+	// after those of the lanes before it, in the lane.
+	cNarrowQ = 1024
+	cLZ      = 1152 // doublewords 158, then 32, then 0xff000000, for VPLZCNTD
+	cEnd     = 1248
 )
 
 // zmmConsts is the constants of translated code on a host without AVX-512.
@@ -132,6 +148,37 @@ func zmmConsts() []byte {
 	le.PutUint32(b[cWords:], 0x00ff00ff)
 	for i := range 8 {
 		le.PutUint32(b[cPair+4*i:], uint32(i&1))
+		le.PutUint32(b[cF1+4*i:], math.Float32bits(1))
+		le.PutUint32(b[cLow16+4*i:], 0xffff)
+		le.PutUint32(b[cF16+4*i:], math.Float32bits(65536))
+		le.PutUint32(b[cLZ+4*i:], 158)
+		le.PutUint32(b[cLZ+32+4*i:], 32)
+		le.PutUint32(b[cLZ+64+4*i:], 0xff000000)
+		le.PutUint32(b[cLow4+4*i:], 0xff)
+	}
+	for i := range 16 {
+		le.PutUint16(b[cLow8+2*i:], 0xff)
+	}
+	for i := range 4 {
+		le.PutUint64(b[cD1+8*i:], math.Float64bits(1))
+		le.PutUint64(b[cLow32+8*i:], 0xffffffff)
+		for k, v := range []float64{0x1.8p68, 0x1.8p68 + 0x1p52, 0x1p52, 0x1p84, 0x1p84 + 0x1p52} {
+			le.PutUint64(b[cQ67+32*k+8*i:], math.Float64bits(v))
+		}
+	}
+	for k := range 4 {
+		to, h := k/2+1, k%2
+		c := b[cNarrowQ+32*k : cNarrowQ+32*k+32]
+		for j := range c {
+			c[j] = 0x80
+		}
+		for jl := range 2 {
+			for q := range 2 {
+				for n := range to {
+					c[16*jl+(2*(2*h+jl)+q)*to+n] = byte(8*q + n)
+				}
+			}
+		}
 	}
 	return b
 }
