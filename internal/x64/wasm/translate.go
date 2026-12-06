@@ -97,15 +97,18 @@ type xwtr struct {
 	fa, fb, fr, fc, fl, fz, va, t0, t1, t2, t3 uint32 // i64
 	h, u0                                      uint32 // i32
 
-	cpu  *x64.CPU
-	page []byte
+	cpu *x64.CPU
+	// code is the block's page, and the page after it once more gave
+	// that (w.ISA.Translate): the block may go on into it.
+	code []byte
+	more func() []byte
 	off  uint64   // where the block starts in its page
 	at   []uint64 // where its instructions start, and the end of the last
 	k    int      // the instruction being translated
 	fill uint32
 	inst x.Inst
 
-	// A jump ahead in the page goes on at its target (follow), in the same
+	// A jump ahead in code goes on at its target (follow), in the same
 	// block; end is the end of the bytes that the block was made from.
 	follow int64
 	end    uint64
@@ -128,14 +131,14 @@ var xArch = func() *w.Arch {
 // translating allocates, which the collector of Go in WebAssembly feels.
 var xwtrs = sync.Pool{New: func() any { return new(xwtr) }}
 
-func newXwtr(cpu *x64.CPU, page []byte, off uint64, feat w.Features) *xwtr {
+func newXwtr(cpu *x64.CPU, code []byte, off uint64, more func() []byte, feat w.Features) *xwtr {
 	t := xwtrs.Get().(*xwtr)
 	t.Arch, t.Flags = xArch, t
 	t.Reset()
 	t.lane, t.fk, t.fn, t.fdirty = nil, 0, 0, false
 	t.ev, t.guard, t.k512 = nil, nil, false
 	t.zclean, t.zsince, t.zround, t.zloop, t.zagain = 0, 0, ^uint32(0), 0, 0
-	t.cpu, t.page, t.off, t.at, t.k, t.fill = cpu, page, off, t.at[:0], 0, 0
+	t.cpu, t.code, t.more, t.off, t.at, t.k, t.fill = cpu, code, more, off, t.at[:0], 0, 0
 	t.follow, t.end = 0, 0
 	if t.em == nil {
 		t.em = &w.Emitter{C: &t.C, Temp: t.Tmp, Bail: t.bail, Inexact: t.precision, Denormal: true, Sticky: t.sticky}
@@ -152,7 +155,7 @@ func newXwtr(cpu *x64.CPU, page []byte, off uint64, feat w.Features) *xwtr {
 
 // free gives the translator back, for another block.
 func (t *xwtr) free() {
-	t.cpu, t.page = nil, nil
+	t.cpu, t.code, t.more = nil, nil, nil
 	xwtrs.Put(t)
 }
 
@@ -756,11 +759,24 @@ func (t *xwtr) body() int {
 		t.k = k
 		t.ResetTmp()
 		t.at = append(t.at[:k], at)
-		if at >= 4096 || k == xMaxBlock || k > 0 && t.C.Len() > xMaxCode {
+		if uint64(len(t.code))-at < 15 && t.more != nil {
+			// Near the end of the page: the page after, if there is one.
+			if c := t.more(); c != nil {
+				t.code = c
+			}
+			t.more = nil
+		}
+		if at >= uint64(len(t.code)) || k == xMaxBlock || k > 0 && t.C.Len() > xMaxCode {
 			t.ExitIn(-1, int64(at), w.ResultContinue)
 			return k
 		}
 		inst, ok := t.decode(at)
+		if !ok && uint64(len(t.code))-at < 15 {
+			// One that code may not have all of: it starts a block of
+			// its own, which may have the page after it.
+			t.ExitIn(-1, int64(at), w.ResultContinue)
+			return k
+		}
 		if ok {
 			t.inst = inst
 			t.at = append(t.at[:k+1], at+uint64(inst.Len))
@@ -786,10 +802,10 @@ func (t *xwtr) body() int {
 	}
 }
 
-// decode decodes the instruction at offset at, if it is all in the page and
-// one that the interpreter would run.
+// decode decodes the instruction at offset at, if it is all in code and one
+// that the interpreter would run.
 func (t *xwtr) decode(at uint64) (x.Inst, bool) {
-	data := t.page[at:]
+	data := t.code[at:]
 	var inst x.Inst
 	var err error
 	if len(data) >= 15 && t.cpu != nil {
@@ -857,20 +873,21 @@ func (t *xwtr) args() (op x.Op, a, b x.Arg, n int) {
 	return i.Op, i.Args[0], i.Args[1], t.width(i.Args[0])
 }
 
-// translate translates the block at offset off of page, for a host whose
+// translate translates the block at offset off of page, which may go on
+// into the page after that more gives (w.ISA.Translate), for a host whose
 // WebAssembly does feat beyond what every block needs.
-func translate(cpu *x64.CPU, page []byte, off uint64, feat w.Features) (f w.Func, n int, targets []uint64) {
-	t := newXwtr(cpu, page, off, feat)
+func translate(cpu *x64.CPU, page []byte, off uint64, more func() []byte, feat w.Features) (f w.Func, n int, targets []uint64) {
+	t := newXwtr(cpu, page, off, more, feat)
 	defer func() { t.free() }()
 	n = t.body()
 	if n == 0 {
 		return f, 0, nil
 	}
 	if t.SelfLoop && optLoops {
-		// Again, as a loop.
-		round := t.zround
+		// Again, as a loop, of the code that the block was made of.
+		code, round := t.code, t.zround
 		t.free()
-		t = newXwtr(cpu, page, off, feat)
+		t = newXwtr(cpu, code, off, nil, feat)
 		t.Loop, t.zloop = true, round
 		if t.body() != n {
 			panic("x64: a block translates to another length as a loop")

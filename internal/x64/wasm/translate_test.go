@@ -27,7 +27,7 @@ func TestWasmTranslateAnyBytes(t *testing.T) {
 	for range 4 {
 		r.Read(page)
 		for off := range uint64(4096) {
-			if f, n, _ := translate(cpu, page, off, xtFeatures); n > 0 {
+			if f, n, _ := translate(cpu, page, off, nil, xtFeatures); n > 0 {
 				blocks++
 				_ = wasm.BlockModule([]wasm.Func{f}, 1)
 			}
@@ -73,10 +73,10 @@ func BenchmarkWasmTranslate(b *testing.B) {
 			cpu := x64.New(nil, nil)
 			page := make([]byte, 4096)
 			copy(page, c.code)
-			translate(cpu, page, 0, xtFeatures) // the decoder's memo
+			translate(cpu, page, 0, nil, xtFeatures) // the decoder's memo
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, n, _ := translate(cpu, page, 0, xtFeatures); n == 0 {
+				if _, n, _ := translate(cpu, page, 0, nil, xtFeatures); n == 0 {
 					b.Fatal("not translated")
 				}
 			}
@@ -109,7 +109,7 @@ func TestWasmCoverage(t *testing.T) {
 	for range 3000000 {
 		n := copy(page, starts[r.Intn(len(starts))])
 		r.Read(page[n:32])
-		inst, ok := (&xwtr{cpu: cpu, page: page}).decode(0)
+		inst, ok := (&xwtr{cpu: cpu, code: page}).decode(0)
 		if !ok {
 			continue
 		}
@@ -119,7 +119,7 @@ func TestWasmCoverage(t *testing.T) {
 			by[inst.Op.String()] = c
 		}
 		c.all++
-		if _, k, _ := translate(cpu, page, 0, xtFeatures); k > 0 {
+		if _, k, _ := translate(cpu, page, 0, nil, xtFeatures); k > 0 {
 			c.took++
 		} else {
 			c.example = append([]byte(nil), page[:inst.Len]...)

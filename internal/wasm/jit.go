@@ -48,8 +48,11 @@ type ISA interface {
 	// Translate makes the function of the block at offset off of page,
 	// and says how many instructions it has, zero if the first is not one
 	// that the translator takes, and the offsets in the page that it
-	// branches to. The function's fill is function 0 (Module).
-	Translate(page []byte, off uint64) (f Func, n int, targets []uint64)
+	// branches to. The block may go on into the page after (Func.Span):
+	// more gives page with that page after it, if the guest has one there
+	// that code may run from, and nil if not. The function's fill is
+	// function 0 (Module).
+	Translate(page []byte, off uint64, more func() []byte) (f Func, n int, targets []uint64)
 	// Takes says whether the translator takes the instruction at off.
 	Takes(page []byte, off uint64) bool
 	// Interpret runs cpu_run on the interpreter, for at most limit
@@ -100,6 +103,15 @@ type Host interface {
 // Whatever else may have written to the page, the kernel or the guest's
 // own address space, comes with a flush; the blocks of a page are compared
 // with its contents the first time that they are reached after one.
+//
+// A block may go on into the page that the guest has after its own: with
+// an instruction that straddles the two, or a loop. That page is one that
+// blocks were made from too, protected as the block's own, and a change
+// of it drops the blocks that go on into it as far as the change (heads).
+// Where the guest has the block's page, it may have another page after
+// it: before it runs, the block checks that the runtime has the page it
+// was made from there (onto), which the JIT puts there once it found it
+// so (onward).
 type JIT struct {
 	ram   []byte
 	touch func(off, n uint64, write bool)
@@ -117,6 +129,8 @@ type JIT struct {
 	// visits counts how often code that is not translated was reached at
 	// a place, by hp<<12 | offset: it is translated the Hot'th time.
 	visits map[uint64]uint32
+	// pair is a page and the one after it, for Translate.
+	pair []byte
 	// Hot is how often a block runs in the interpreter before it is
 	// translated (hotVisits).
 	Hot uint32
@@ -133,7 +147,7 @@ type JIT struct {
 // Stats counts what a JIT did.
 type Stats struct {
 	Misses, Blocks, Insts, Modules, Interpreted, Steps, Compares, Changed, Loosened uint64
-	Why                                                                             [5]uint64 // Misses by why: miss, step, short
+	Why                                                                             [6]uint64 // Misses by why: miss, step, short, page
 	Flushes, FullFlushes, Spaces                                                    uint64
 	// With Timed, milliseconds in Miss; in it in making modules and
 	// having the host compile them, in the interpreter, and in looking at
@@ -151,6 +165,8 @@ type Stats struct {
 type wpage struct {
 	was    []byte // the contents that the blocks were made from
 	blocks map[uint16]*wblock
+	// heads are the pages with blocks that go on into this one.
+	heads []uint64
 	// checked is the epoch the page was last compared in; stale says that
 	// it has to be compared whatever the epoch.
 	checked uint64
@@ -165,6 +181,9 @@ type wblock struct {
 	n     int // instructions translated: zero if not even the first
 	steps int // for none: how many the interpreter runs
 	idx   int // the function's index in the table
+	// next is the page that the block goes on into, the guest's after
+	// the block's, or -1.
+	next int64
 }
 
 // New makes a JIT for a guest whose memory is ram. If ram is a copy of the
@@ -262,15 +281,16 @@ func (j *JIT) u64(at uint64) uint64 {
 	return le.Uint64(j.ram[at:])
 }
 
-// walk translates pc for a fetch: the page of ram that has it.
-func (j *JIT) walk(pc uint64) (hp uint64, ok bool) {
+// walk translates pc for a fetch, with the page tables of struct kw_cpu at
+// cpu: the page of ram that has it.
+func (j *JIT) walk(cpu uint32, pc uint64) (hp uint64, ok bool) {
 	if pc>>48 != 0 || len(j.ram) < 4096 {
 		return 0, false
 	}
-	table := j.pgd
+	phys, table := j.u64(uint64(cpu)+cpuPhysBase), j.u64(uint64(cpu)+cpuPGD)
 	for level := 3; ; level-- {
-		at := j.physBase + table + (pc>>(12+9*uint(level))&511)*8
-		if at < j.physBase || at > uint64(len(j.ram))-8 {
+		at := phys + table + (pc>>(12+9*uint(level))&511)*8
+		if at < phys || at > uint64(len(j.ram))-8 {
 			return 0, false
 		}
 		pte := j.u64(at)
@@ -280,8 +300,8 @@ func (j *JIT) walk(pc uint64) (hp uint64, ok bool) {
 		ppn := pte >> 10 & (1<<44 - 1)
 		if level == 0 {
 			need := accessPerms[accExec]
-			host := j.physBase + ppn<<12
-			if host < j.physBase || host > uint64(len(j.ram))-4096 || pte&need != need {
+			host := phys + ppn<<12
+			if host < phys || host > uint64(len(j.ram))-4096 || pte&need != need {
 				return 0, false
 			}
 			return host >> 12, true
@@ -327,8 +347,8 @@ func (j *JIT) Miss(cpu, regs uint32, why int) int {
 	budget := j.u64(uint64(cpu) + cpuBudget)
 	pc := j.u64(uint64(regs) + uint64(j.isa.PC()))
 	hp := int64(-1)
-	if why == runMiss && pc&(j.isa.Align()-1) == 0 {
-		if h, ok := j.walk(pc); ok {
+	if (why == runMiss || why == runPage) && pc&(j.isa.Align()-1) == 0 {
+		if h, ok := j.walk(cpu, pc); ok {
 			hp = int64(h)
 		}
 	}
@@ -368,7 +388,7 @@ func (j *JIT) newSpace() {
 func (j *JIT) miss(cpu, regs uint32, why int, pc uint64, hp int64, budget uint64) int {
 	defer j.since(j.now(), &j.Stats.MissMS)
 	j.Stats.Misses++
-	j.Stats.Why[min(-why, 4)]++
+	j.Stats.Why[min(-why, 5)]++
 	interp := func(limit uint64, stop func(uint64) bool, first []byte) int {
 		j.Stats.Interpreted++
 		if j.Timed && len(first) >= 4 {
@@ -415,6 +435,9 @@ func (j *JIT) miss(cpu, regs uint32, why int, pc uint64, hp int64, budget uint64
 	}
 	off := pc & 0xfff
 	b := pg.blocks[uint16(off)]
+	if b != nil && b.next >= 0 {
+		b = j.onward(cpu, pg, uint64(hp), pc, b)
+	}
 	if b == nil {
 		key := uint64(hp)<<12 | off
 		if j.visits[key]++; j.visits[key] < j.Hot {
@@ -422,7 +445,7 @@ func (j *JIT) miss(cpu, regs uint32, why int, pc uint64, hp int64, budget uint64
 			// is translated or about to be.
 			return put(interp(min(budget, coldRun), j.stopAt, nil))
 		}
-		j.translate(pg, uint64(hp), off)
+		j.translate(cpu, pg, uint64(hp), pc)
 		b = pg.blocks[uint16(off)]
 	}
 	if b.n == 0 {
@@ -431,7 +454,37 @@ func (j *JIT) miss(cpu, regs uint32, why int, pc uint64, hp int64, budget uint64
 	if budget < uint64(b.n) {
 		return put(interp(budget, nil, nil))
 	}
+	if b.next >= 0 {
+		// The page after is good now, there: the block may run.
+		next := pc&^0xfff + 4096
+		j.host.Call("xput", uint32(next), uint32(next>>32), uint32(b.next))
+	}
 	return missPut - 1 - b.idx
+}
+
+// onward is block b at pc, of page hp, which goes on into the page after:
+// if the guest has that page after the pc's, with what the block was made
+// from. Otherwise the block goes, and onward returns nil.
+func (j *JIT) onward(cpu uint32, pg *wpage, hp, pc uint64, b *wblock) *wblock {
+	off := pc & 0xfff
+	if next, ok := j.walk(cpu, pc&^0xfff+4096); ok && int64(next) == b.next {
+		// Compared, which drops the block if the page has changed.
+		j.page(next)
+		return pg.blocks[uint16(off)]
+	}
+	j.drop(pg, hp, off, b)
+	return nil
+}
+
+// drop forgets block b, at offset off of page hp: the runtime finds it no
+// more. The jump cache may still lead to it: whoever drops a block that is
+// good nowhere has the cache forget it too (forgetCode). One that onward
+// drops is good where its check finds it so.
+func (j *JIT) drop(pg *wpage, hp, off uint64, b *wblock) {
+	delete(pg.blocks, uint16(off))
+	if b.n > 0 {
+		j.host.Call("bput", bkey(hp, off), ^uint32(0))
+	}
 }
 
 // stopAt says whether the interpreter, running cold code, should stop at
@@ -491,7 +544,8 @@ func (j *JIT) page(hp uint64) *wpage {
 
 // revalidate drops the blocks that the page's new contents change: with
 // instructions of many lengths, those that start where something changed or
-// before it.
+// before it; and of the blocks of other pages that go on into it, those
+// that it changes as far as they go.
 func (j *JIT) revalidate(pg *wpage, hp uint64, now []byte) {
 	j.Stats.Changed++
 	for off, b := range pg.blocks {
@@ -501,9 +555,17 @@ func (j *JIT) revalidate(pg *wpage, hp uint64, now []byte) {
 			to = 4096
 		}
 		if !bytes.Equal(now[from:to], pg.was[from:to]) {
-			delete(pg.blocks, off)
-			if b.n > 0 {
-				j.host.Call("bput", bkey(hp, uint64(off)), ^uint32(0))
+			j.drop(pg, hp, uint64(off), b)
+		}
+	}
+	for _, h := range pg.heads {
+		head := j.pages[h]
+		if head == nil {
+			continue
+		}
+		for off, b := range head.blocks {
+			if to := int(off) + b.span - 4096; b.next == int64(hp) && !bytes.Equal(now[:to], pg.was[:to]) {
+				j.drop(head, h, uint64(off), b)
 			}
 		}
 	}
@@ -516,13 +578,31 @@ func (j *JIT) revalidate(pg *wpage, hp uint64, now []byte) {
 // again.
 const maxTable = 1 << 20
 
-// translate makes the block at offset start of page hp, and those of the
-// page that it branches to, as one module.
-func (j *JIT) translate(pg *wpage, hp, start uint64) {
+// translate makes the block at pc, of page hp, and those of the page that
+// it branches to, as one module.
+func (j *JIT) translate(cpu uint32, pg *wpage, hp, pc uint64) {
 	defer j.since(j.now(), &j.Stats.TranslateMS)
-	queue := []uint64{start}
+	// The page after, which the blocks may go on into: looked at when one
+	// gets there.
+	var after *wpage
+	next, looked := int64(-1), false
+	more := func() []byte {
+		if !looked {
+			looked = true
+			if h, ok := j.walk(cpu, pc&^0xfff+4096); ok {
+				after, next = j.page(h), int64(h)
+				j.pair = append(append(j.pair[:0], pg.was...), after.was...)
+			}
+		}
+		if after == nil {
+			return nil
+		}
+		return j.pair
+	}
+	queue := []uint64{pc & 0xfff}
 	var funcs []Func
 	var made []*wblock
+	onward := false
 	for len(queue) > 0 && len(funcs) < 32 {
 		off := queue[0]
 		queue = queue[1:]
@@ -530,13 +610,17 @@ func (j *JIT) translate(pg *wpage, hp, start uint64) {
 			continue
 		}
 		began := j.now()
-		f, n, targets := j.isa.Translate(pg.was, off)
+		f, n, targets := j.isa.Translate(pg.was, off, more)
 		j.since(began, &j.Stats.BlocksMS)
-		b := &wblock{n: n, span: f.Span}
+		b := &wblock{n: n, span: f.Span, next: -1}
 		pg.blocks[uint16(off)] = b
 		if n == 0 {
 			b.steps = j.untranslated(pg.was, off)
 			continue
+		}
+		if int(off)+f.Span > 4096 {
+			b.next, onward = next, true
+			f = onto(f, hp, uint64(next))
 		}
 		funcs = append(funcs, f)
 		made = append(made, b)
@@ -552,15 +636,11 @@ func (j *JIT) translate(pg *wpage, hp, start uint64) {
 	}
 	if j.next+len(funcs) > maxTable || j.hashed+len(funcs) > wjBHN*3/4 {
 		// Start again, with what was just made.
-		old := pg.blocks
 		j.Reset()
-		pg.blocks, pg.code, pg.hashed = map[uint16]*wblock{}, false, false
-		for off, b := range old {
-			if b.n == 0 || slices.Contains(made, b) {
-				pg.blocks[off] = b
-			}
+		j.keep(hp, pg, made)
+		if after != nil && next != int64(hp) {
+			j.keep(uint64(next), after, made)
 		}
-		j.pages[hp] = pg
 	}
 	base := j.next
 	j.next += len(funcs)
@@ -587,6 +667,72 @@ func (j *JIT) translate(pg *wpage, hp, start uint64) {
 		pg.code = true
 		j.host.Call("protect", uint32(hp))
 	}
+	if onward {
+		if !slices.Contains(after.heads, hp) {
+			after.heads = append(after.heads, hp)
+		}
+		if !after.code {
+			after.code = true
+			j.host.Call("protect", uint32(next))
+		}
+	}
+}
+
+// keep has page hp known again after Reset, with those of its blocks that
+// are not translated and those in made.
+func (j *JIT) keep(hp uint64, pg *wpage, made []*wblock) {
+	old := pg.blocks
+	pg.blocks, pg.heads, pg.code, pg.hashed = map[uint16]*wblock{}, nil, false, false
+	for off, b := range old {
+		if b.n == 0 || slices.Contains(made, b) {
+			pg.blocks[off] = b
+		}
+	}
+	j.pages[hp] = pg
+}
+
+// onto has the function of a block that goes on into the page after its
+// own, next, check first that the runtime has next as the guest's page
+// after the block's, among the pages that code may run from (xput). If
+// not, it returns wbPage at once, and leaves hp, the block's page, where
+// run leaves the page of a miss: the host looks at the page after
+// (onward).
+func onto(f Func, hp, next uint64) Func {
+	c := new(Code)
+	c.Grow(64 + f.Code.Len())
+	// The place of the page after among those that code may run from.
+	place := func() {
+		c.LocalGet(LPage)
+		c.I64Const(12)
+		c.Op(I64ShrU, I32WrapI64)
+		c.I32Const(1)
+		c.Op(I32Add)
+		c.I32Const(wjXN - 1)
+		c.Op(I32And)
+		c.I32Const(4)
+		c.Op(I32Shl)
+	}
+	place()
+	c.Mem(I64Load, 1, 3, wjX)
+	c.LocalGet(LPage)
+	c.I64Const(12)
+	c.Op(I64ShrU)
+	c.I64Const(1)
+	c.Op(I64Add, I64Ne)
+	place()
+	c.Mem(I32Load, 1, 2, wjX+8)
+	c.I32Const(int32(next))
+	c.Op(I32Ne, I32Or)
+	c.If(Void)
+	c.I32Const(0)
+	c.I32Const(int32(hp))
+	c.Mem(I32Store, 1, 2, wjMissHP)
+	c.I32Const(wbPage)
+	c.Return()
+	c.End()
+	c.Append(f.Code)
+	f.Code = c
+	return f
 }
 
 // untranslated counts the instructions from offset off of the page that the
