@@ -402,6 +402,8 @@ const (
 	ekFCompare
 	ekBlend
 	ekMaskVector
+	ekNarrow
+	ekVarShift
 )
 
 // evexWords is the host's instruction on each chunk for the EVEX
@@ -489,6 +491,11 @@ func evexKindsOf() map[x.Op]int {
 	set(ekFCompare, x.VCMPPS, x.VCMPPD)
 	set(ekBlend, x.VPBLENDMB, x.VPBLENDMW, x.VPBLENDMD, x.VPBLENDMQ, x.VBLENDMPS, x.VBLENDMPD)
 	set(ekMaskVector, x.VPMOVM2B, x.VPMOVM2W, x.VPMOVM2D, x.VPMOVM2Q, x.VPMOVB2M, x.VPMOVW2M, x.VPMOVD2M, x.VPMOVQ2M)
+	for op := range evexNarrowing {
+		m[op] = ekNarrow
+	}
+	set(ekVarShift, x.VPSLLVW, x.VPSLLVD, x.VPSLLVQ, x.VPSRLVW, x.VPSRLVD, x.VPSRLVQ, x.VPSRAVW, x.VPSRAVD, x.VPSRAVQ,
+		x.VPROLVD, x.VPROLVQ, x.VPRORVD, x.VPRORVQ)
 	return m
 }
 
@@ -508,6 +515,12 @@ func evexArm64(i *x.Inst) bool {
 		// interpreter's.
 		_, constant := i.Args[2].(x.Imm)
 		return constant
+	case ekNarrow:
+		// With an opmask, a result of less than a chunk is the
+		// interpreter's: evexCommit and evexStore select in whole chunks.
+		if evexMask(i) != 0 && evexVL(i)*evexElem(i)/evexNarrowing[i.Op].from < 16 {
+			return false
+		}
 	case ekLanes:
 		if evexOf(i).flags&efScalar != 0 && evexMask(i) != 0 {
 			// An opmask that leaves out the one element of a scalar
@@ -567,6 +580,10 @@ func (t *translator) evex(i *x.Inst) bool {
 		return t.evexBlend(i)
 	case ekMaskVector:
 		return t.evexMaskVector(i)
+	case ekNarrow:
+		return t.evexNarrow(i)
+	case ekVarShift:
+		return t.evexVarShift(i)
 	}
 	return false
 }
@@ -2233,5 +2250,139 @@ func (t *translator) evexMaskVector(i *x.Inst) bool {
 	k := uint32(kr - x.K0)
 	t.store(8, r, hT2, kAt(k))
 	t.kOut = kHold{ok: true, at: t.n + 1, k: k, reg: r}
+	return true
+}
+
+// evexNarrow translates the narrowing VPMOVs, which keep the low half,
+// quarter or eighth of each element (VPMOVQD and its kin) or saturate it
+// as a signed number (VPMOVS) or an unsigned one (VPMOVUS): XTN, SQXTN or
+// UQXTN once for each halving, and their second forms, which put a second
+// vector's narrowed elements in the upper half. Saturating each time is
+// saturating once. With an opmask, the result is a chunk or more
+// (evexArm64).
+func (t *translator) evexNarrow(i *x.Inst) bool {
+	a := i.Args
+	s, size, ok := VectorReg(a[1])
+	if !ok {
+		return false
+	}
+	n := evexNarrowing[i.Op]
+	to := evexElem(i)
+	word := map[byte]uint32{0: 0x0e212800, 's': 0x0e214800, 'u': 0x2e214800}[n.sat] // XTN, SQXTN, UQXTN
+	out := size * to / n.from
+	t.frame()
+	var rs []uint32
+	for c := range size / 16 {
+		rs = append(rs, t.zget(uint32(s), c, vMem+uint32(c)))
+	}
+	for e := n.from; e > to; e /= 2 {
+		sz := uint32(bits.TrailingZeros(uint(e/2))) << 22
+		var next []uint32
+		for j := 0; j < len(rs); j += 2 {
+			r := vRes + uint32(j/2)
+			t.emit(word | sz | rs[j]<<5 | r)
+			if j+1 < len(rs) {
+				t.emit(word | 1<<30 | sz | rs[j+1]<<5 | r)
+			}
+			next = append(next, r)
+		}
+		rs = next
+	}
+	if m, ok := a[0].(x.Mem); ok {
+		if out >= 16 {
+			return t.evexStore(i, m, rs, to, false)
+		}
+		va, ok := t.ea(m)
+		if !ok {
+			return false
+		}
+		t.lookup(va, out, true, false)
+		t.storefx(out, rs[0], t.page, hOff)
+		return true
+	}
+	d, _, ok := VectorReg(a[0])
+	if !ok {
+		return false
+	}
+	t.evexCommit(i, uint32(d), rs, to)
+	return true
+}
+
+// evexVarShift translates the shifts and rotates of each element by the
+// count in the same element of the second source: USHL, or SSHL for
+// VPSRAV, which shift left by a count of the low byte of each element and
+// right by its negation. Counts of all the element's bits or more become
+// that many first, which leave zeros or the sign; a rotate's count is the
+// rest modulo that many, and the bits that go out at one end come in at
+// the other by a second shift, right by the count less the bits.
+func (t *translator) evexVarShift(i *x.Inst) bool {
+	a := i.Args
+	d, nc, ok := evexDest(i)
+	h, _, ok2 := VectorReg(a[1])
+	if !ok || !ok2 {
+		return false
+	}
+	e := evexElem(i)
+	w, ok := t.evexSource(i, a[2], evexMemBytes(i), vMem, false)
+	if !ok {
+		return false
+	}
+	t.frame()
+	var right, arithmetic, rotate bool
+	switch i.Op {
+	case x.VPSRLVW, x.VPSRLVD, x.VPSRLVQ:
+		right = true
+	case x.VPSRAVW, x.VPSRAVD, x.VPSRAVQ:
+		right, arithmetic = true, true
+	case x.VPROLVD, x.VPROLVQ:
+		rotate = true
+	case x.VPRORVD, x.VPRORVQ:
+		rotate, right = true, true
+	}
+	size := uint32(bits.TrailingZeros(uint(e)))
+	esize := uint64(8 * e)
+	shl := 0x6e204400 | size<<22 // USHL
+	if arithmetic {
+		shl = 0x4e204400 | size<<22 // SSHL
+	}
+	neg := func(d, n uint32) { t.emit(0x6e20b800 | size<<22 | n<<5 | d) }
+	if rotate {
+		t.dupConst(vE3, esize-1, size)
+		t.dupConst(vT0, esize, size)
+	} else {
+		t.dupConst(vE3, esize, size)
+	}
+	var rs [4]uint32
+	for c := range nc {
+		k := t.chunk(w, c, vE1)
+		switch {
+		case rotate:
+			if right {
+				neg(vE0, k) // left by the rest
+				k = vE0
+			}
+			t.v3(vAND, vE0, k, vE3)
+		case e == 8:
+			t.v3(0x6ee03400, vE0, k, vE3) // CMHI: more than the bits
+			t.v3(0x6e601c00, vE0, vE3, k) // BSL: those, or the count
+		default:
+			t.v3(0x6e206c00|size<<22, vE0, k, vE3) // UMIN
+		}
+		src := t.zget(uint32(h), c, vE2)
+		r := vRes + uint32(c)
+		rs[c] = r
+		if rotate {
+			t.v3(0x6e208400|size<<22, vE4, vE0, vT0) // SUB: the count less the bits
+			t.v3(shl, r, src, vE0)
+			t.v3(shl, vE4, src, vE4)
+			t.v3(vORR, r, r, vE4)
+			continue
+		}
+		if right {
+			neg(vE0, vE0)
+		}
+		t.v3(shl, r, src, vE0)
+	}
+	t.evexCommit(i, d, rs[:nc], e)
 	return true
 }

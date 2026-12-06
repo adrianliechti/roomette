@@ -234,3 +234,18 @@ func TestEVEXSnippetPermutes(t *testing.T) {
 		d5 48 65 c4 62 72 7e 48 28 c9 62 72 7e 28 38 d2 62 d2 7e 48 29 eb c4 61 fb 93 c5 62 d2 fe 48 39 f4
 		62 d2 fe 08 29 fd`, 0)
 }
+
+// Narrowing moves into registers and memory, of each size and saturation,
+// with opmasks and without; and shifts and rotates by the counts in a
+// vector, of all the bits and fewer.
+func TestEVEXSnippetNarrowAndShift(t *testing.T) {
+	evexSnippet(t, `
+		62 f2 7e 48 35 ca 62 b2 7e 49 25 dc 62 f2 7e ca 15 e5 62 f2 7e 48 32 f7 62 52 7e 48 22 c1 62 52 7e
+		48 14 d3 62 52 7e 4b 31 e5 62 52 7e 4c 23 f7 62 a2 7e cd 10 c1 62 a2 7e 28 30 d3 62 a2 7e 08 21 ee
+		62 b2 7e 49 32 f7 62 f2 7e 48 35 0a 62 f2 7e 49 31 5a 04 62 f2 7e 28 34 62 0c 62 f2 7e 08 32 6a 38
+		62 f2 7e 4e 20 72 04 62 f1 8d 40 73 d1 3a 62 f1 95 40 73 d4 39 62 f1 1d 40 72 d7 1b 62 d1 25 40 71
+		d2 0c 62 d1 2d 40 71 d5 0b 62 b1 35 40 72 d0 1a 62 92 6d 48 47 dc 62 92 d5 49 45 f6 62 12 bd ca 11
+		cb 62 12 ad 48 46 dd 62 72 ad 48 46 22 62 72 9d 58 47 6a 01 62 82 85 28 10 c2 62 82 ed 00 12 db 62
+		82 55 40 46 f1 62 82 55 40 45 f9 62 02 f5 48 47 c5 62 02 3d 40 15 cc 62 02 a5 43 14 e5 62 f2 ed 48
+		15 42 01 62 92 6d 08 14 d9 62 92 dd 48 15 ee 62 72 3d cc 14 f7`, 0)
+}
