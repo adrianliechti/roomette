@@ -31,6 +31,7 @@ import (
 const (
 	IDNet     = 1  // virtio-net
 	IDBlock   = 2  // virtio-blk
+	IDConsole = 3  // virtio-console
 	IDBalloon = 5  // virtio-balloon
 	IDSocket  = 19 // virtio-vsock
 	IDFS      = 26 // virtio-fs

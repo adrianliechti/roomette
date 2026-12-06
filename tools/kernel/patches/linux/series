@@ -19,3 +19,4 @@ wasm-kwvirtio-let-every-CPU-call-a-host-that-answers.patch
 fuse-read-directories-into-pages-that-follow-each-ot.patch
 wasm-no-snapshots-profiler-or-host-requested-sync.patch
 wasm-tell-the-host-of-a-panic-from-a-panic-notifier.patch
+wasm-the-console-is-virtio-console.patch

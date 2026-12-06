@@ -3,9 +3,13 @@
 // compiled to WebAssembly, runs the guest's code for it (../cpu).
 //
 // The kernel switches between Linux tasks by switching stacks
-// (wasm_switch_to), and waits for time or input when it is idle
+// (wasm_switch_to), and waits for time or its devices when it is idle
 // (poll_oneoff). JSPI does both: every task runs on a stack of its own
 // that WebAssembly.promising makes, and those imports suspend it.
+//
+// The console is a virtio-console device, which the kernel's stock driver
+// serves through the port's virtio transport (kwvirtio): hvc0. Until the
+// driver has it, the kernel writes its messages to standard output.
 //
 // AArch64 and x86-64 code runs translated to WebAssembly where it can:
 // cpu_run and cpu_x64_run call the translators' runtimes, and the guest CPU
@@ -23,6 +27,7 @@ const MISS_HP = 8;
 const SPACES = 9;
 
 const WASI = { ok: 0, again: 6, badf: 8, fault: 21, inval: 28, io: 29, noent: 44 };
+const EINVAL = -22;
 
 // The guest's memory in MiB, at least and at most. The kernel's addresses
 // reach 4 GiB, and the guest CPU keeps a copy of the memory in its own,
@@ -42,7 +47,8 @@ const data = () => new DataView(memory.buffer);
 const num = (v) => Number(v) >>> 0;
 const unsigned = (f) => (...a) => f(...a.map((v) => (typeof v === "number" ? v >>> 0 : v)));
 
-// The console: output goes to the page in batches, input waits here.
+// The console: output goes to the page in batches, input waits here for
+// the buffers of the virtio console's driver.
 let pending = [];
 let flushQueued = false;
 function print(chunk) {
@@ -60,16 +66,58 @@ function print(chunk) {
   }
 }
 let input = new Uint8Array(0);
-let inputWaiter = null;
+let deliver = () => {}; // the virtio console's, once the kernel runs
+let idleWaiter = null; // ends the idle kernel's wait (poll_oneoff)
 function addInput(chunk) {
   const next = new Uint8Array(input.length + chunk.length);
   next.set(input);
   next.set(chunk, input.length);
   input = next;
-  if (inputWaiter) {
-    const w = inputWaiter;
-    inputWaiter = null;
-    w();
+  deliver();
+}
+
+// The guest's virtio devices (virtio 1.2): split virtqueues in the guest's
+// memory, which the host reads and fills in place, as the Go host's
+// internal/virtio does. A queue's addresses are offsets into the memory.
+const VIRTIO_F_VERSION_1 = 1n << 32n;
+const VIRTIO_STATUS_DRIVER_OK = 4;
+const VIRTIO_INT_RING = 1;
+const WASM_IRQ_VIRTIO = 1 << 10;
+
+class Queue {
+  constructor(n, desc, avail, used) {
+    Object.assign(this, { n, desc, avail, used, next: 0, idx: 0 });
+  }
+  // The next chain that the driver made available, or null: its head and
+  // its buffers, those that the device reads (out) and writes (in).
+  pop() {
+    const d = data();
+    if (this.next === d.getUint16(this.avail + 2, true)) return null;
+    const head = d.getUint16(this.avail + 4 + 2 * (this.next % this.n), true);
+    this.next = (this.next + 1) & 0xffff;
+    const chain = { head, out: [], in: [] };
+    for (let i = head, k = 0; k < this.n; k++) {
+      const at = this.desc + 16 * i;
+      const addr = Number(d.getBigUint64(at, true)), len = d.getUint32(at + 8, true);
+      const flags = d.getUint16(at + 12, true);
+      (flags & 2 ? chain.in : chain.out).push(bytes().subarray(addr, addr + len));
+      if (!(flags & 1)) break;
+      i = d.getUint16(at + 14, true);
+    }
+    return chain;
+  }
+  // Returns a chain to the driver, with how much the device wrote to it.
+  push(head, len) {
+    const d = data();
+    const at = this.used + 4 + 8 * (this.idx % this.n);
+    d.setUint32(at, head, true);
+    d.setUint32(at + 4, len, true);
+    this.idx = (this.idx + 1) & 0xffff;
+    d.setUint16(this.used + 2, this.idx, true);
+  }
+  // The driver asked for no interrupt (VRING_AVAIL_F_NO_INTERRUPT).
+  quiet() {
+    return data().getUint16(this.avail, true) & 1;
   }
 }
 
@@ -202,16 +250,7 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
     fd_read(fd, iovs, n, read) {
       const d = data();
       let total = 0;
-      if (fd === 0) {
-        if (input.length === 0) return WASI.again;
-        for (let i = 0; i < n && input.length > 0; i++) {
-          const buf = d.getUint32(iovs + 8 * i, true), len = d.getUint32(iovs + 8 * i + 4, true);
-          const take = input.subarray(0, len);
-          bytes().set(take, buf);
-          total += take.length;
-          input = input.slice(take.length);
-        }
-      } else if (files.has(fd)) {
+      if (files.has(fd)) {
         let pos = files.get(fd);
         for (let i = 0; i < n; i++) {
           const buf = d.getUint32(iovs + 8 * i, true), len = d.getUint32(iovs + 8 * i + 4, true);
@@ -240,49 +279,47 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
       data().setBigUint64(out, ns, true);
       return WASI.ok;
     },
-    // The idle loop: a clock to wait for, and the console's input to wait
-    // for too. Waiting suspends the task (JSPI) and lets the worker take
-    // the page's messages.
+    // The idle loop: a clock to wait for, or a device that raised an
+    // interrupt (wake). Waiting suspends the task (JSPI) and lets the
+    // worker take the page's messages.
     poll_oneoff: new WebAssembly.Suspending(unsigned((subs, events, n, count) => {
       const d = data();
-      let clock = null, wait = Infinity, stdin = null;
+      let clock = null, wait = Infinity;
       for (let i = 0; i < n; i++) {
         const s = subs + 48 * i;
-        const tag = d.getUint8(s + 8);
-        if (tag === 0) {
-          let ns = d.getBigUint64(s + 24, true);
-          if (d.getUint16(s + 40, true) & 1) {
-            const now = d.getUint32(s + 16, true) === 0 ? BigInt(Date.now()) * 1000000n
-              : BigInt(Math.round((performance.now() - boot) * 1e6));
-            ns = ns > now ? ns - now : 0n;
-          }
-          const ms = Number(ns) / 1e6;
-          if (ms <= wait) [wait, clock] = [ms, s];
-        } else if (tag === 1 && d.getUint32(s + 16, true) === 0) stdin = s;
+        if (d.getUint8(s + 8) !== 0) continue;
+        let ns = d.getBigUint64(s + 24, true);
+        if (d.getUint16(s + 40, true) & 1) {
+          const now = d.getUint32(s + 16, true) === 0 ? BigInt(Date.now()) * 1000000n
+            : BigInt(Math.round((performance.now() - boot) * 1e6));
+          ns = ns > now ? ns - now : 0n;
+        }
+        const ms = Number(ns) / 1e6;
+        if (ms <= wait) [wait, clock] = [ms, s];
       }
+      // The clock's event, also where a device came first: the kernel
+      // looks for its interrupts either way.
       const answer = () => {
         const d = data();
         let k = 0;
-        const event = (s, type) => {
-          const e = events + 32 * k++;
+        if (clock !== null) {
+          const e = events;
           bytes().fill(0, e, e + 32);
-          d.setBigUint64(e, d.getBigUint64(s, true), true); // userdata
-          d.setUint8(e + 10, type);
-        };
-        if (stdin !== null && input.length > 0) event(stdin, 1);
-        else if (clock !== null) event(clock, 0);
+          d.setBigUint64(e, d.getBigUint64(clock, true), true); // userdata
+          k = 1;
+        }
         d.setUint32(count, k, true);
         return WASI.ok;
       };
-      if ((stdin !== null && input.length > 0) || wait <= 0) return answer();
+      if (wait <= 0 || pendingIRQ()) return answer();
       return new Promise((resolve) => {
         let timer = null;
         const done = () => {
           clearTimeout(timer);
-          inputWaiter = null;
+          idleWaiter = null;
           resolve(answer());
         };
-        if (stdin !== null) inputWaiter = done;
+        idleWaiter = done;
         if (wait !== Infinity) timer = setTimeout(done, wait);
       });
     })),
@@ -323,22 +360,101 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
     return resumed || new Promise(() => {}); // a dead task's stack is not run again
   });
 
-  const zero = { i32: () => 0, i64: () => 0n, void: () => {} };
+  // The kernel's word of pending interrupts, once it runs: a device sets
+  // WASM_IRQ_VIRTIO there and wakes an idle kernel.
+  let irqWord = 0;
+  const pendingIRQ = () => irqWord !== 0 && data().getUint32(irqWord, true) !== 0;
+  const interrupt = (dev) => {
+    dev.pending |= VIRTIO_INT_RING;
+    if (irqWord !== 0) data().setUint32(irqWord, data().getUint32(irqWord, true) | WASM_IRQ_VIRTIO, true);
+    if (idleWaiter) idleWaiter();
+  };
+
+  // The console, port 0 of a virtio-console device (virtio 1.2, 5.3): a
+  // window of 80 columns and 24 rows (VIRTIO_CONSOLE_F_SIZE). The guest
+  // writes to the second queue; input goes to the buffers that the driver
+  // keeps ready on the first.
+  const consoleDevice = {
+    id: 3,
+    features: 1n,
+    config: new Uint8Array([80, 0, 24, 0]),
+    sizes: [16, 16],
+    kick(q) {
+      const [rx, tx] = this.queues;
+      if (q === 1 && tx) {
+        let chain, written = false;
+        while ((chain = tx.pop())) {
+          for (const b of chain.out) print(b.slice());
+          tx.push(chain.head, 0);
+          written = true;
+        }
+        if (written && !tx.quiet()) interrupt(this);
+      }
+      if (q === 0 && rx) deliver();
+    },
+  };
+  deliver = () => {
+    const rx = consoleDevice.live && consoleDevice.queues[0];
+    let delivered = false, chain;
+    while (rx && input.length > 0 && (chain = rx.pop())) {
+      let n = 0;
+      for (const b of chain.in) {
+        const take = input.subarray(0, b.length);
+        b.set(take);
+        n += take.length;
+        input = input.subarray(take.length);
+      }
+      rx.push(chain.head, n);
+      delivered = true;
+    }
+    if (delivered && !rx.quiet()) interrupt(consoleDevice);
+  };
+  const devices = [consoleDevice];
+  for (const dev of devices) Object.assign(dev, { queues: [], live: false, pending: 0, accepted: 0n });
+
   const roomette = {
     wasm_switch_to: switchTo,
     wasm_dump_stacktrace: (buf) => { bytes()[num(buf)] = 0; },
-    wasm_driver_console_size: () => (24 << 16) | 80,
-    // No virtio devices: the kernel asks for the first and makes none of
-    // the transport's other calls.
-    wasm_driver_virtio_init: () => ENODEV,
-    wasm_driver_virtio_features: zero.i64,
-    wasm_driver_virtio_set_features: zero.i32,
-    wasm_driver_virtio_config: zero.void,
-    wasm_driver_virtio_status: zero.void,
-    wasm_driver_virtio_queue_max: zero.i32,
-    wasm_driver_virtio_queue_set: zero.i32,
-    wasm_driver_virtio_notify: zero.void,
-    wasm_driver_virtio_interrupt: zero.i32,
+    // The virtio transport (kwvirtio.c), for the devices above.
+    wasm_driver_virtio_init: (i) => (devices[i] ? devices[i].id : ENODEV),
+    wasm_driver_virtio_features: (i) => (devices[i] ? devices[i].features | VIRTIO_F_VERSION_1 : 0n),
+    wasm_driver_virtio_set_features: (i, f) => {
+      const dev = devices[i];
+      if (!dev || f & ~(dev.features | VIRTIO_F_VERSION_1) || !(f & VIRTIO_F_VERSION_1)) return EINVAL;
+      dev.accepted = f;
+      return 0;
+    },
+    wasm_driver_virtio_config: (i, offset, buf, len, write) => {
+      const at = num(buf);
+      bytes().fill(0, at, at + len);
+      if (devices[i] && !write) bytes().set(devices[i].config.subarray(offset, offset + len), at);
+    },
+    wasm_driver_virtio_status: (i, status) => {
+      const dev = devices[i];
+      if (!dev) return;
+      if (status === 0) Object.assign(dev, { queues: [], live: false, pending: 0, accepted: 0n });
+      else if (status & VIRTIO_STATUS_DRIVER_OK) {
+        dev.live = true;
+        if (dev === consoleDevice) deliver();
+      }
+    },
+    wasm_driver_virtio_queue_max: (i, q) => devices[i]?.sizes[q] ?? 0,
+    wasm_driver_virtio_queue_set: (i, q, n, desc, avail, used) => {
+      const dev = devices[i];
+      if (!dev || q >= dev.sizes.length || n > dev.sizes[q] || n & (n - 1)) return EINVAL;
+      dev.queues[q] = n ? new Queue(n, num(desc), num(avail), num(used)) : undefined;
+      return 0;
+    },
+    wasm_driver_virtio_notify: (i, q) => {
+      if (devices[i]?.live) devices[i].kick(q);
+    },
+    wasm_driver_virtio_interrupt: (i) => {
+      const dev = devices[i];
+      if (!dev) return 0;
+      const status = dev.pending;
+      dev.pending = 0;
+      return status;
+    },
     // The guest CPU: cpu.wasm. Addresses fit in a Number; what may not
     // travels as a decimal string.
     cpu_run: (c, regs) => (jit ? jitRun(0, num(c), num(regs)) : cpu.run(num(c), num(regs))),
@@ -368,6 +484,7 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
     roomette,
   });
   const ex = instance.exports;
+  irqWord = num(ex.wasm_host_irqs.value);
   const abi = ex.kw_abi_version();
   if (abi !== 4 && abi !== 6 && abi !== 4n && abi !== 6n) throw new Error(`unsupported guest CPU ABI ${abi}`);
   fork = WebAssembly.promising(ex.ret_from_fork);

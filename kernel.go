@@ -159,21 +159,14 @@ func knownDevice(n string) bool {
 	case "wasm_switch_to", "wasm_dump_stacktrace":
 		return true
 	}
-	for _, d := range []string{"console_", "virtio_"} {
-		if strings.HasPrefix(n, "wasm_driver_"+d) {
-			return true
-		}
-	}
-	return false
+	return strings.HasPrefix(n, "wasm_driver_virtio_")
 }
 func (m *machine) device(name string, s []uint64) {
 	switch name {
 	case "wasm_dump_stacktrace":
 		m.mem.WriteUint8(s[0], 0)
-	case "wasm_driver_console_size":
-		s[0] = 80 | 24<<16
 	default:
-		// Remaining imports query inactive devices.
+		// The virtio transport's imports where the machine has no bus.
 		if len(s) > 0 {
 			s[0] = 0
 		}

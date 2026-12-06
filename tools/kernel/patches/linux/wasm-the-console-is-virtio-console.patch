@@ -1,0 +1,555 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sun, 6 Dec 2026 13:00:00 +0000
+Subject: [PATCH] wasm: the console is virtio-console
+
+The port's console was a driver of its own, hvc_wasm: output through
+WASI's standard output, input polled from standard input in the idle
+loop and at every yield, a window size the host was asked for, and an
+interrupt of the console's to say that input or a new size had come.
+virtio-console does all of that with the stock driver on the port's
+virtio transport, input and resizes included (VIRTIO_CONSOLE_F_SIZE),
+and is hvc0 as hvc_wasm was.
+
+What stays is a boot console, the kernel's messages through standard
+output from the first line on, until hvc0 registers and takes over. A
+host without virtio-console keeps it, with output and no input. The
+port loses hvc_wasm, the reading and polling of standard input, the
+console's interrupt and the window size's import.
+
+diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
+--- a/arch/wasm/include/asm/irq.h
++++ b/arch/wasm/include/asm/irq.h
+@@ -8,7 +8,6 @@
+ /* The host's interrupts keep the numbers that they had among those of the
+  * drivers and services that are gone. */
+ #define WASM_IRQ_TIMER			0	/* kernel-internal clockevent */
+-#define WASM_IRQ_CONSOLE		1	/* host: console input pending */
+ #define WASM_IRQ_VIRTIO			10	/* host: kwvirtio used buffers or a config change */
+ 
+ /*
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -15,8 +15,8 @@
+  *    The wrappers below are in arch/wasm/kernel/wasi.c.
+  *  - Everything else is imported from module "roomette" (__roomette_import),
+  *    which only the Roomette host provides (run.go and kernel.go):
+- *    task switching, kwblk, kwnet, the console window size and a host stack
+- *    trace.
++ *    task switching, the virtio transport (kwvirtio.c), the guest CPU and a
++ *    host stack trace. The console is a virtio device (virtio-console).
+  *  - When kwemu is built with its JIT tier (unkernel's default), the kwemu
+  *    library itself also imports kw_host_jit_caps, kw_host_jit_compile and
+  *    kw_host_jit_free from module "roomette" (contract in asm/kw_emu.h).
+@@ -40,11 +40,10 @@ void __noreturn wasm_halt(int code);
+ void __noreturn wasm_panic(const char *msg);
+ /* (JSPI) Sleep until @timeout_ns passes (-1: forever) or a host event. */
+ void wasm_idle(long long timeout_ns);
+-/* (JSPI) Let the host event loop run (input, timers) and come back. */
++/* (JSPI) Let the host event loop run (its devices, timers) and come back. */
+ void wasm_yield(void);
+-/* Console (fds 1 and 0). wasm_console_read() never blocks. */
++/* Standard output (fd 1): the boot console (setup.c). */
+ ssize_t wasm_console_write(const u8 *buf, size_t count);
+-ssize_t wasm_console_read(u8 *buf, size_t count);
+ /* Fill boot_command_line from the WASI arguments (argv[1..], joined). */
+ void __init wasm_setup_cmdline(void);
+ /* Read the file "initrd" of a preopened directory, if any (CONFIG_BLK_DEV_INITRD). */
+@@ -53,14 +52,6 @@ void __init wasm_load_initrd(void);
+ void wasm_dump_stacktrace(char *buffer, unsigned long max_size)
+ 	__roomette_import(wasm_dump_stacktrace);
+ 
+-/*
+- * Console window size, rows << 16 | cols, or 0 if unknown. hvc_wasm reads it
+- * when the tty is opened and on each input poll; the host raises
+- * WASM_IRQ_CONSOLE after a change.
+- */
+-u32 wasm_driver_console_size(void)
+-	__roomette_import(wasm_driver_console_size);
+-
+ /*
+  * (JSPI) Suspend @prev, then run @next: resume it, or if @next has never run,
+  * start it on a fresh Wasm stack via the ret_from_fork export. Returns the
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -1,7 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Interrupts. There is no asynchronous delivery: pending "interrupts" (the
+- * clockevent expiring, host events such as console input) are polled when
++ * clockevent expiring, the host's virtio devices) are polled when
+  * user mode traps back into the kernel, in the idle loop and in
+  * cond_resched(). On SMP each CPU has a word of pending bits (CPU 0's is
+  * wasm_host_irqs, which also gets the host's device bits), IPIs among them,
+diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
+--- a/arch/wasm/kernel/setup.c
++++ b/arch/wasm/kernel/setup.c
+@@ -31,6 +31,27 @@ __visible unsigned long wasm_memory_grow(unsigned long delta_pages)
+ 	return __builtin_wasm_memory_grow(0, delta_pages);
+ }
+ 
++/*
++ * The boot console: the kernel's messages through standard output, which
++ * every WASI host has, from the first line on. When the console proper
++ * registers, hvc0 of the host's virtio-console, it takes over (CON_BOOT),
++ * unless keep_bootcon is on the command line; a host without one keeps
++ * this. It is not in an init section, so that it stays where nothing
++ * takes over.
++ */
++static void wasm_boot_console_write(struct console *con, const char *s,
++				    unsigned int n)
++{
++	wasm_console_write(s, n);
++}
++
++static struct console wasm_boot_console = {
++	.name	= "wasi",
++	.write	= wasm_boot_console_write,
++	.flags	= CON_PRINTBUFFER | CON_BOOT | CON_ANYTIME,
++	.index	= -1,
++};
++
+ /*
+  * A panic ends the machine and tells the host why: the last of the panic
+  * notifiers, once the console has what the kernel had to say.
+@@ -57,6 +78,8 @@ void __init setup_arch(char **cmdline_p)
+ 	wasm_setup_cmdline();
+ 	*cmdline_p = boot_command_line;
+ 	parse_early_param();
++	/* After quiet, loglevel= and keep_bootcon, which it heeds. */
++	register_console(&wasm_boot_console);
+ 
+ 	memblock_add(memory_start, memory_end - memory_start);
+ 	memblock_reserve(memory_start, kernel_end - memory_start);
+diff --git a/arch/wasm/kernel/wasi.c b/arch/wasm/kernel/wasi.c
+--- a/arch/wasm/kernel/wasi.c
++++ b/arch/wasm/kernel/wasi.c
+@@ -1,16 +1,19 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Host services through WASI preview 1: clocks, the console (fds 0-2), idle
+- * and yield (poll_oneoff, sched_yield), exit (proc_exit), the command line
+- * (the program arguments) and the initrd (a file in a preopened directory).
++ * Host services through WASI preview 1: clocks, standard output and error
++ * (the boot console and a panic's message), idle and yield (poll_oneoff,
++ * sched_yield), exit (proc_exit), the command line (the program arguments)
++ * and the initrd (a file in a preopened directory). The console proper is
++ * a virtio device, whose input wakes an idle CPU as the host's other
++ * devices do.
+  *
+  * A CPU runs nothing else while a host call is in progress (a suspended
+  * call only lets the host event loop run), so the static argument buffers
+  * below are never used by two calls at once: the clock and write ones are
+- * per CPU, and the rest (console input, idle, yield) is used by CPU 0
+- * alone on SMP. They are in the kernel image, below 4 GiB, as the wasm32
+- * ABI of preview 1 requires; console data that may be anywhere in RAM is
+- * copied through the bounce buffer when it is not.
++ * per CPU, and the rest (idle) is used by one CPU at a time. They are in
++ * the kernel image, below 4 GiB, as the wasm32 ABI of preview 1 requires;
++ * output that may be anywhere in RAM is copied through the bounce buffer
++ * when it is not.
+  */
+ 
+ #include <linux/init.h>
+@@ -22,9 +25,7 @@
+ #include <linux/sizes.h>
+ #include <linux/smp.h>
+ #include <linux/string.h>
+-#include <linux/atomic.h>
+ #include <linux/time64.h>
+-#include <asm/irq.h>
+ #include <asm/page.h>
+ #include <asm/setup.h>
+ #include <asm/wasi.h>
+@@ -32,9 +33,8 @@
+ 
+ #define WASI_EXIT_PANIC		253
+ 
+-/* Subscription userdata, and the bits wasi_poll() returns. */
++/* Subscription userdata. */
+ #define WASI_POLL_CLOCK		BIT(0)
+-#define WASI_POLL_STDIN		BIT(1)
+ 
+ static struct wasi_cpu_buf {
+ 	u8 bounce[512];
+@@ -48,22 +48,10 @@ static struct wasi_cpu_buf {
+ #define wasi_iov	(wasi_buf->iov)
+ #define wasi_nbytes	(wasi_buf->nbytes)
+ #define wasi_time	(wasi_buf->time)
+-static struct wasi_subscription wasi_subs[2];
+-static struct wasi_event wasi_events[2];
++static struct wasi_subscription wasi_sub;
++static struct wasi_event wasi_event;
+ static u32 wasi_nevents;
+ 
+-/* stdin is closed, at end of file or not pollable: stop polling it. */
+-static bool wasi_stdin_gone;
+-
+-/*
+- * A poll reported stdin readable and nothing has read it since, so one
+- * fd_read will not block. Needed because some hosts (uvwasi in node:wasi)
+- * answer a zero-timeout poll_oneoff with the clock event alone, without
+- * looking at ready descriptors, so re-probing before the read would never
+- * see the input the idle poll just reported.
+- */
+-static bool wasi_stdin_readable;
+-
+ void __noreturn wasi_bad_ptr(const void *p)
+ {
+ 	panic("wasi: argument at %px is above 4 GiB\n", p);
+@@ -133,128 +121,29 @@ ssize_t wasm_console_write(const u8 *buf, size_t count)
+ }
+ 
+ /*
+- * poll_oneoff on the first @n entries of wasi_subs (stdin and/or a clock,
+- * tagged with WASI_POLL_* in userdata). Returns the WASI_POLL_* bits that
+- * fired. A host may also return no event at all (a spurious wakeup).
++ * (JSPI) Sleep until @timeout_ns passes (-1: a minute, as poll_oneoff needs
++ * a subscription) or the host has an event for the kernel: an interrupt it
++ * raised, which the caller looks for. A host may also come back early with
++ * no event at all.
+  */
+-static unsigned int wasi_poll(unsigned int n)
+-{
+-	unsigned int fired = 0;
+-	u32 i;
+-
+-	if (wasi_poll_oneoff(wasi_ptr(wasi_subs), wasi_ptr(wasi_events), n,
+-			     wasi_ptr(&wasi_nevents))) {
+-		/* E.g. a host that cannot poll stdin: stop asking. */
+-		for (i = 0; i < n; i++)
+-			if (wasi_subs[i].userdata == WASI_POLL_STDIN)
+-				wasi_stdin_gone = true;
+-		return 0;
+-	}
+-	for (i = 0; i < min_t(u32, wasi_nevents, ARRAY_SIZE(wasi_events)); i++) {
+-		struct wasi_event *ev = &wasi_events[i];
+-
+-		if (ev->userdata == WASI_POLL_STDIN && ev->error) {
+-			wasi_stdin_gone = true;
+-			continue;
+-		}
+-		fired |= ev->userdata;
+-	}
+-	if (fired & WASI_POLL_STDIN)
+-		wasi_stdin_readable = true;
+-	return fired;
+-}
+-
+-static void wasi_sub_stdin(struct wasi_subscription *s)
+-{
+-	*s = (struct wasi_subscription){
+-		.userdata = WASI_POLL_STDIN,
+-		.tag = WASI_EVENTTYPE_FD_READ,
+-		.u.fd_readwrite.fd = 0,
+-	};
+-}
+-
+-static void wasi_sub_clock(struct wasi_subscription *s, u64 timeout_ns)
++void wasm_idle(long long timeout_ns)
+ {
+-	*s = (struct wasi_subscription){
++	wasi_sub = (struct wasi_subscription){
+ 		.userdata = WASI_POLL_CLOCK,
+ 		.tag = WASI_EVENTTYPE_CLOCK,
+ 		.u.clock = {
+ 			.id = WASI_CLOCK_MONOTONIC,
+-			.timeout = timeout_ns,
++			.timeout = timeout_ns >= 0 ? timeout_ns : 60 * NSEC_PER_SEC,
+ 			.precision = 1,
+ 		},
+ 	};
+-}
+-
+-/* Is console input waiting? Never blocks. */
+-static bool wasi_stdin_ready(void)
+-{
+-	if (wasi_stdin_gone)
+-		return false;
+-	wasi_sub_stdin(&wasi_subs[0]);
+-	wasi_sub_clock(&wasi_subs[1], 0);
+-	return wasi_poll(2) & WASI_POLL_STDIN;
+-}
+-
+-static void wasi_raise_console_irq(void)
+-{
+-#ifdef CONFIG_SMP
+-	/* Other CPUs set IPI bits in the same word. */
+-	atomic_or(BIT(WASM_IRQ_CONSOLE), (atomic_t *)&wasm_host_irqs);
+-#else
+-	WRITE_ONCE(wasm_host_irqs,
+-		   READ_ONCE(wasm_host_irqs) | BIT(WASM_IRQ_CONSOLE));
+-#endif
+-}
+-
+-ssize_t wasm_console_read(u8 *buf, size_t count)
+-{
+-	int err;
+-
+-	if (!count || (!wasi_stdin_readable && !wasi_stdin_ready()))
+-		return 0;
+-	wasi_stdin_readable = false;
+-	wasi_iov.buf = wasi_ptr(wasi_bounce);
+-	wasi_iov.buf_len = min(count, sizeof(wasi_bounce));
+-	err = wasi_fd_read(0, wasi_ptr(&wasi_iov), 1, wasi_ptr(&wasi_nbytes));
+-	if (err == WASI_EAGAIN)
+-		return 0;
+-	if (err || !wasi_nbytes) {
+-		/* End of file: a closed stdin stays readable forever. */
+-		wasi_stdin_gone = true;
+-		return 0;
+-	}
+-	memcpy(buf, wasi_bounce, wasi_nbytes);
+-	return wasi_nbytes;
+-}
+-
+-void wasm_idle(long long timeout_ns)
+-{
+-	unsigned int n = 0;
+-
+-	if (!wasi_stdin_gone)
+-		wasi_sub_stdin(&wasi_subs[n++]);
+-	if (timeout_ns >= 0)
+-		wasi_sub_clock(&wasi_subs[n++], timeout_ns);
+-	else if (!n)
+-		/* Nothing to wait for: poll_oneoff needs a subscription. */
+-		wasi_sub_clock(&wasi_subs[n++], 60 * NSEC_PER_SEC);
+-
+-	if (wasi_poll(n) & WASI_POLL_STDIN)
+-		wasi_raise_console_irq();
++	wasi_poll_oneoff(wasi_ptr(&wasi_sub), wasi_ptr(&wasi_event), 1,
++			 wasi_ptr(&wasi_nevents));
+ }
+ 
+ void wasm_yield(void)
+ {
+ 	wasi_sched_yield();
+-#ifdef CONFIG_SMP
+-	/* Only CPU 0's host has stdin (and takes the console interrupt). */
+-	if (smp_processor_id())
+-		return;
+-#endif
+-	/* A host that cannot raise WASM_IRQ_CONSOLE by itself (plain WASI). */
+-	if (wasi_stdin_ready())
+-		wasi_raise_console_irq();
+ }
+ 
+ /*
+diff --git a/drivers/tty/hvc/Kconfig b/drivers/tty/hvc/Kconfig
+--- a/drivers/tty/hvc/Kconfig
++++ b/drivers/tty/hvc/Kconfig
+@@ -118,24 +118,6 @@ config HVC_RISCV_SBI
+ 
+ 	  If you don't know what do to here, say N.
+ 
+-config HVC_WASM
+-	bool "Wasm console support"
+-	depends on WASM
+-	select HVC_DRIVER
+-	help
+-	  This config option enables support for a console managed by the Wasm
+-	  host, for example to read printk output during boot as well as
+-	  receiving user input. It works both as an earlycon and a tty. As an
+-	  earlycon, very early debug logging is output. As a tty (enabled later
+-	  on in the boot process), it also supports user input from the host.
+-
+-	  In addition to enabling this config option at build time, you also
+-	  need to specify console=hvc as a parameter on the kernel command line
+-	  to activate the feature at runtime. Just specifying console=hvc is
+-	  enough to enable the earlycon aspects of this console driver as well.
+-
+-	  If you don't know what to do here, say Y.
+-
+ config HVCS
+ 	tristate "IBM Hypervisor Virtual Console Server support"
+ 	depends on PPC_PSERIES && HVC_CONSOLE
+diff --git a/drivers/tty/hvc/Makefile b/drivers/tty/hvc/Makefile
+--- a/drivers/tty/hvc/Makefile
++++ b/drivers/tty/hvc/Makefile
+@@ -10,5 +10,4 @@ obj-$(CONFIG_HVC_XEN)		+= hvc_xen.o
+ obj-$(CONFIG_HVC_IUCV)		+= hvc_iucv.o
+ obj-$(CONFIG_HVC_UDBG)		+= hvc_udbg.o
+ obj-$(CONFIG_HVC_RISCV_SBI)	+= hvc_riscv_sbi.o
+-obj-$(CONFIG_HVC_WASM)		+= hvc_wasm.o
+ obj-$(CONFIG_HVCS)		+= hvcs.o
+diff --git a/drivers/tty/hvc/hvc_wasm.c b/drivers/tty/hvc/hvc_wasm.c
+deleted file mode 100644
+--- a/drivers/tty/hvc/hvc_wasm.c
++++ /dev/null
+@@ -1,174 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-only */
+-
+-#include <linux/interrupt.h>
+-#include <linux/kfifo.h>
+-#include <linux/tty.h>
+-#include <asm/irq.h>
+-#include <asm/wasm.h>
+-#include "hvc_console.h"
+-
+-static struct hvc_struct *hvc_wasm_hp;
+-/* Last host window size (rows << 16 | cols) given to the tty; hp->lock. */
+-static u32 hvc_wasm_size;
+-
+-#ifdef CONFIG_SMP
+-/*
+- * SMP: the host's console is CPU 0's (its imports answer there), while
+- * khvcd and openers run on any CPU. CPU 0's console interrupt moves the
+- * input into this FIFO and records the window size; get_chars and
+- * notifier_add read those. Output (put_chars) works on every CPU: each
+- * CPU's host forwards it.
+- */
+-static DEFINE_KFIFO(hvc_wasm_in, u8, 4096);
+-/* The host window size as CPU 0 last read it. */
+-static u32 hvc_wasm_host_size;
+-/* The FIFO filled up: CPU 0 pulls more once there is room. */
+-static bool hvc_wasm_in_full;
+-
+-/* CPU 0, interrupts off: take the host's input and window size. */
+-static void hvc_wasm_pull(void)
+-{
+-	u8 buf[256];
+-	ssize_t n;
+-
+-	WRITE_ONCE(hvc_wasm_host_size, wasm_driver_console_size());
+-	while (kfifo_avail(&hvc_wasm_in)) {
+-		n = wasm_console_read(buf, min_t(size_t, sizeof(buf),
+-						 kfifo_avail(&hvc_wasm_in)));
+-		if (n <= 0)
+-			return;
+-		kfifo_in(&hvc_wasm_in, buf, n);
+-	}
+-	WRITE_ONCE(hvc_wasm_in_full, true);
+-}
+-
+-static u32 hvc_wasm_console_size(void)
+-{
+-	return READ_ONCE(hvc_wasm_host_size);
+-}
+-
+-/* Called under hp->lock (one reader at a time). */
+-static ssize_t hvc_wasm_read(u8 *buf, size_t count)
+-{
+-	ssize_t n = kfifo_out(&hvc_wasm_in, buf, count);
+-
+-	if (READ_ONCE(hvc_wasm_in_full) &&
+-	    kfifo_avail(&hvc_wasm_in) >= kfifo_size(&hvc_wasm_in) / 2) {
+-		WRITE_ONCE(hvc_wasm_in_full, false);
+-		kw_irq_raise(0, BIT(WASM_IRQ_CONSOLE));	/* pull the rest */
+-	}
+-	return n;
+-}
+-#else
+-static u32 hvc_wasm_console_size(void)
+-{
+-	return wasm_driver_console_size();
+-}
+-
+-static ssize_t hvc_wasm_read(u8 *buf, size_t count)
+-{
+-	return wasm_console_read(buf, count);
+-}
+-#endif
+-
+-static struct winsize hvc_wasm_winsize(u32 size)
+-{
+-	return (struct winsize){ .ws_row = size >> 16, .ws_col = size & 0xffff };
+-}
+-
+-static ssize_t hvc_wasm_put_chars(uint32_t vtermno, const u8 *buf, size_t count)
+-{
+-	return wasm_console_write(buf, count);
+-}
+-
+-/*
+- * Called by __hvc_poll() with hp->lock held and a tty attached. Besides
+- * reading input, pick up a new host window size: the host raises
+- * WASM_IRQ_CONSOLE after a resize, so this runs promptly, and __hvc_resize()
+- * updates the tty (and sends SIGWINCH) from a work item.
+- */
+-static ssize_t hvc_wasm_get_chars(uint32_t vtermno, u8 *buf, size_t count)
+-{
+-	struct hvc_struct *hp = hvc_wasm_hp;
+-	u32 size;
+-
+-	if (hp) {
+-		size = hvc_wasm_console_size();
+-		if (size && size != hvc_wasm_size) {
+-			hvc_wasm_size = size;
+-			__hvc_resize(hp, hvc_wasm_winsize(size));
+-		}
+-	}
+-	return hvc_wasm_read(buf, count);
+-}
+-
+-/*
+- * First open of the tty (from hvc_open(), may sleep). A new tty starts at
+- * 0x0, so set the host size before the opener can ask for it. Returning 0
+- * leaves hp->irq_requested clear: khvcd keeps polling.
+- */
+-static int hvc_wasm_notifier_add(struct hvc_struct *hp, int data)
+-{
+-	u32 size = hvc_wasm_console_size();
+-	struct winsize ws = hvc_wasm_winsize(size);
+-	struct tty_struct *tty;
+-	unsigned long flags;
+-
+-	spin_lock_irqsave(&hp->lock, flags);
+-	hvc_wasm_size = size;
+-	if (size)
+-		hp->ws = ws;
+-	spin_unlock_irqrestore(&hp->lock, flags);
+-
+-	tty = tty_port_tty_get(&hp->port);
+-	if (tty && size)
+-		tty_do_resize(tty, &ws);
+-	tty_kref_put(tty);
+-	return 0;
+-}
+-
+-static const struct hv_ops hvc_wasm_ops = {
+-	.get_chars = hvc_wasm_get_chars,
+-	.put_chars = hvc_wasm_put_chars,
+-	.notifier_add = hvc_wasm_notifier_add,
+-};
+-
+-#ifdef WASM_IRQ_CONSOLE
+-/* The host raises WASM_IRQ_CONSOLE on input or a resize: poll right away. */
+-static irqreturn_t hvc_wasm_input_irq(int irq, void *dev_id)
+-{
+-#ifdef CONFIG_SMP
+-	hvc_wasm_pull();
+-#endif
+-	hvc_kick();
+-	return IRQ_HANDLED;
+-}
+-#endif
+-
+-static int __init hvc_wasm_init(void)
+-{
+-	struct hvc_struct *hp = hvc_alloc(0, 0, &hvc_wasm_ops, PAGE_SIZE);
+-
+-	if (IS_ERR(hp))
+-		return PTR_ERR(hp);
+-	hvc_wasm_hp = hp;
+-#ifdef CONFIG_SMP
+-	/* In kernel_init, which runs on CPU 0. */
+-	WRITE_ONCE(hvc_wasm_host_size, wasm_driver_console_size());
+-#endif
+-#ifdef WASM_IRQ_CONSOLE
+-	if (request_irq(WASM_IRQ_CONSOLE, hvc_wasm_input_irq, 0, "hvc_wasm",
+-			NULL))
+-		pr_warn("hvc_wasm: no input interrupt, polling\n");
+-#endif
+-	return 0;
+-}
+-device_initcall(hvc_wasm_init);
+-
+-static int __init hvc_wasm_console_init(void)
+-{
+-	hvc_instantiate(0, 0, &hvc_wasm_ops);
+-
+-	return 0;
+-}
+-console_initcall(hvc_wasm_console_init);

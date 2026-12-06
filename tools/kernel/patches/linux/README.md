@@ -1,8 +1,8 @@
 # The Linux patches
 
-Linux 7.3.7 with the 21 patches of [`series`](series), which the build applies in that order with `git am`. This page says what each one does, why Roomette needs it and what could take its place, and then what the port itself consists of. The scripts and the helper that run in the guest, and the build's own files, are in [the build's README](../../README.md).
+Linux 7.3.7 with the 22 patches of [`series`](series), which the build applies in that order with `git am`. This page says what each one does, why Roomette needs it and what could take its place, and then what the port itself consists of. The scripts and the helper that run in the guest, and the build's own files, are in [the build's README](../../README.md).
 
-Nine patches are the port and Roomette's changes to it; twelve touch the rest of the kernel. Outside `arch/wasm` the series adds three files, the port's two drivers and `mm/vmalloc-flat.c`, and 571 lines to 24 files that Linux has.
+Ten patches are the port and Roomette's changes to it; twelve touch the rest of the kernel. Outside `arch/wasm` the series adds two files, the virtio transport `kwvirtio.c` and `mm/vmalloc-flat.c`, and 552 lines to 22 files that Linux has.
 
 ## Patches
 
@@ -51,14 +51,16 @@ Nine patches are the port and Roomette's changes to it; twelve touch the rest of
 | `wasm: kwvirtio: let every CPU call a host that answers on all of them` | +50 | A CPU notifies the host itself and takes the interrupt for what it asked. | The Go host answers on every CPU; upstream's transport goes through CPU 0. | It belongs in the patch above, upstream. |
 | `wasm: no snapshots, profiler or host-requested sync` | −1921 | Takes `park.c`, `prof.c` and `sync.c` out of the port, with the interrupts of drivers that are gone. | Neither of Roomette's hosts uses them, and the snapshots needed three patches outside the port. | Leaving them in, with those three patches (park points for every kernel thread, `drop_caches()` for the kernel, a reseed of the random numbers). |
 | `wasm: tell the host of a panic from a panic notifier` | +20, −19 | The port registers a panic notifier, the last of the chain, which flushes the console and ends the machine with the message. | The host learns of a panic and why. | The hook in `panic()` that the port had, a patch to `kernel/panic.c`. |
+| `wasm: the console is virtio-console` | +49, −341 | Takes the port's console driver (`hvc_wasm`), standard input with its polling in the idle loop, the console's interrupt and its window size out of the port. What stays is a boot console on WASI's standard output, until `hvc0` registers. | The stock virtio-console driver is the console: `hvc0`, with input and a window size. | `hvc_wasm`, a driver of the port's own in `drivers/tty/hvc`, as before. |
 
 ## What the series no longer has
 
-The series had 33 patches when Roomette took over the port, and 25 before the last round. [The build's README](../../README.md#port-history) has the history; in short:
+The series had 33 patches when Roomette took over the port, and 25 before the round that made it 21; the virtio console made it 22, with less of the port. [The build's README](../../README.md#port-history) has the history; in short:
 
 | Gone | In its place |
 | --- | --- |
 | The drivers `kwblk`, `kwnet`, `kwvsock`, `kwshm`, `kwinput`, `kwsnd`, and 9p with its `metatimeout` | The kernel's own virtio drivers on `kwvirtio`: virtio-blk, virtio-net, virtio-vsock, virtio-fs, virtio-balloon. |
+| The console driver `hvc_wasm`, with standard input, the console's interrupt and its window size | virtio-console, and a boot console on WASI's standard output until it is there. |
 | `DUMMY_NUMDUMMIES`, `NF_CONNTRACK_HASHSIZE`, `NET_DEVMEM` | Boot parameters in the command line that the bundle carries. |
 | `kernel: Allow arch-specific panic handling` | A panic notifier in the port. |
 | `kthread: add park points`, `mm: add drop_caches()`, `random: reseed` | Nothing: they were for snapshots. |
@@ -72,11 +74,11 @@ Everything here is in `arch/wasm` unless it says otherwise, after the patches ab
 
 | Part | What it does | What for | What could take its place |
 | --- | --- | --- | --- |
-| `kwvirtio` (`drivers/virtio/kwvirtio.c`) | The virtio transport: nine calls of the host. | Every device but the console: disks, the network, the balloon, sockets, shares. | Nothing. |
-| `hvc_wasm` (`drivers/tty/hvc/hvc_wasm.c`) | The console: the kernel's messages from the first line on, and the `hvc0` terminal. | Boot messages, panics, a shell. | virtio-console for the terminal. The messages before the virtio devices exist would still need this one. |
+| `kwvirtio` (`drivers/virtio/kwvirtio.c`) | The virtio transport: nine calls of the host. | Every device: the console, disks, the network, the balloon, sockets, shares. | Nothing. |
+| The boot console (`setup.c`) | The kernel's messages through WASI's standard output from the first line on, until `hvc0` registers. | Seeing why a boot failed before the virtio console was there; a host without virtio-console. | Nothing: the messages wait in the kernel's log until a console prints them, and a panic's message reaches the host anyway. |
 | WASI (`wasi.c`, `time.c`, `random.c`, `reboot.c`) | The clock, idling, the command line, the initramfs, the first random numbers, the end of the machine. | Starting at all. | Nothing: it is the interface that Wasm hosts have. |
 | The guest CPU (`asm/kw_emu.h`, `x86_*.c`, `mm/tlb.c`, `mm/fault.c`, and [`cpu.c`](../../cpu.c) of the build) | Hands a program's code to the host's translators, and tells them what to forget. | Running any program. | Nothing: it is the design. |
-| `irq.c` | A word of the interrupts that the host raised, which the kernel looks at: the timer, the console, virtio. | Every device. | See `cond_resched()` above. |
+| `irq.c` | A word of the interrupts that the host raised, which the kernel looks at: the timer and virtio. | Every device. | See `cond_resched()` above. |
 | `smp.c`, `wait.c`, `kw_spin_us=` | Starts CPUs through the host; a CPU that waits spins 20 µs and then sleeps. | Several CPUs. | Nothing. |
 | `process.c`, `/proc/kwmove` | The switch between tasks on the host's stacks, tasks that move to another CPU, and counts of both. | Every task. | Nothing. |
 | `kw.isa=`, `kw.x86isa=` | A guest with fewer CPU features than the host has. | Tests, and programs that a feature breaks. | Nothing. |

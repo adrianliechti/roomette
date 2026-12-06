@@ -254,7 +254,10 @@ func Run(parent context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
-	devices, err := virtioDevices(c, disks)
+	// The kernel's console, its boot console before it and a panic's
+	// message write to Config.Console one at a time.
+	out := &consoleOut{w: c.Console}
+	devices, err := virtioDevices(c, disks, out)
 	if err != nil {
 		return err
 	}
@@ -295,7 +298,7 @@ func Run(parent context.Context, c Config) error {
 	if c.Network != nil {
 		cmdline += " ip=" + GuestIP + "::" + GatewayIP + ":" + netMask + ":roomette:eth0:off:" + GatewayIP
 	}
-	w := &wasi{mem: mem, console: c.Console, args: []string{"vmlinux", cmdline},
+	w := &wasi{mem: mem, console: out, args: []string{"vmlinux", cmdline},
 		initrd: append(bytes.Clone(initrd), initArchive(c.InitFiles)...), open: map[uint32]int{}, next: 4}
 
 	// ROOMETTE_NATIVE_STATS also says how long the kernel's calls of the

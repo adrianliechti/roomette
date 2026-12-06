@@ -18,11 +18,11 @@ const irqVirtio = 1 << 10
 const maxDevices = 32
 
 // virtioDevices is the guest's virtio devices in the order that the kernel
-// finds them in: its disks, which it names in that order, its network, the
-// balloon through which it gives memory back, its sockets, then a file
-// system for each share.
-func virtioDevices(c Config, disks []*disk) ([]virtio.Device, error) {
-	var devices []virtio.Device
+// finds them in: its console, which writes to out, its disks, which it
+// names in that order, its network, the balloon through which it gives
+// memory back, its sockets, then a file system for each share.
+func virtioDevices(c Config, disks []*disk, out *consoleOut) ([]virtio.Device, error) {
+	devices := []virtio.Device{&console{out: out}}
 	for _, d := range disks {
 		devices = append(devices, d)
 	}
@@ -52,7 +52,7 @@ func virtioDevices(c Config, disks []*disk) ([]virtio.Device, error) {
 }
 
 // startVirtio gives the machine its virtio devices, of which it always has
-// the balloon. interrupt is how a goroutine that is none of the kernel's
+// the console and the balloon. interrupt is how a goroutine that is none of the kernel's
 // interrupts the CPU of a number for them; without it the first CPU finds
 // out where it calls the host.
 func (m *machine) startVirtio(devices []virtio.Device, interrupt func(cpu int)) {
