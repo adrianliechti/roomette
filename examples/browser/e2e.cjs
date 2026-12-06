@@ -1,6 +1,7 @@
 // Boots the browser example in headless Chromium, runs a command in its
-// shell, times a loop of the shell's and one of an x86-64 program that it
-// writes with printf, and prints the console:
+// shell, reads the random numbers of its virtio-rng device, times a loop of
+// the shell's and one of an x86-64 program that it writes with printf, and
+// prints the console:
 //
 //	go run ./examples/browser -addr 127.0.0.1:8080 &
 //	node examples/browser/e2e.cjs http://127.0.0.1:8080/
@@ -69,6 +70,9 @@ function x86Program(n, path) {
     await page.evaluate(() => window.roomette.send("uname -m; echo answer=$((6 * 7))\r"));
     await page.waitForFunction(() => window.roomette.text().includes("answer=42"), null, { timeout: 300000, polling: 500 });
     lap("the command's output");
+    await page.evaluate(() => window.roomette.send("echo hwrng=$(head -c 64 /dev/hwrng | wc -c)\r"));
+    await page.waitForFunction(() => window.roomette.text().includes("hwrng=64"), null, { timeout: 300000, polling: 500 });
+    lap("64 bytes of the browser's random numbers");
     await page.evaluate(() => window.roomette.send("i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo loop=$i\r"));
     await page.waitForFunction(() => window.roomette.text().includes("loop=20000"), null, { timeout: 600000, polling: 100 });
     lap("a loop of 20000 in the shell");

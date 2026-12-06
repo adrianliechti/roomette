@@ -53,17 +53,20 @@ CONFIG_NET=y
 CONFIG_PACKET=y
 CONFIG_UNIX=y
 CONFIG_INET=y
-# No CONFIG_IP_PNP: the host puts eth0's address, route and name server on
+# No CONFIG_IP_PNP: the host puts eth0's addresses, route and name server on
 # the command line (ip=), and the guest's rc sets them in a few milliseconds.
 # The kernel's own configuration sleeps four ticks for a link that is up.
 CONFIG_IP_MULTICAST=y
-# IPv4 Docker bridge and Debian's iptables-nft rules
+# Docker's bridge and Debian's iptables-nft rules, IPv4 and IPv6
 CONFIG_BRIDGE=y
 CONFIG_NETFILTER=y
 CONFIG_NF_CONNTRACK=y
 CONFIG_NF_CT_NETLINK=y
 CONFIG_NF_TABLES=y
 CONFIG_NF_TABLES_IPV4=y
+CONFIG_NF_TABLES_IPV6=y
+# nftables' inet family, one table for both, as Debian's nftables.conf has
+CONFIG_NF_TABLES_INET=y
 CONFIG_NFT_NAT=y
 CONFIG_NETFILTER_XTABLES=y
 CONFIG_NFT_COMPAT=y
@@ -90,7 +93,9 @@ CONFIG_VSOCKETS=y
 CONFIG_VSOCKETS_DIAG=y
 # CONFIG_VSOCKETS_LOOPBACK is not set
 CONFIG_VIRTIO_VSOCKETS=y
-# CONFIG_IPV6 is not set
+# IPv6 on eth0, which the host's network routes as it does IPv4; no sit0
+CONFIG_IPV6=y
+# CONFIG_IPV6_SIT is not set
 # CONFIG_WIRELESS is not set
 # CONFIG_ETHTOOL_NETLINK is not set
 CONFIG_DEVTMPFS=y
@@ -122,7 +127,9 @@ CONFIG_UNIX98_PTYS=y
 # the console, hvc0: the stock virtio-console driver; the port's boot
 # console has the messages until it is there
 CONFIG_VIRTIO_CONSOLE=y
-# CONFIG_HW_RANDOM is not set
+# /dev/hwrng and the kernel's entropy from the host: the stock virtio-rng driver
+CONFIG_HW_RANDOM=y
+CONFIG_HW_RANDOM_VIRTIO=y
 # CONFIG_HWMON is not set
 # CONFIG_FB is not set
 # CONFIG_USB_SUPPORT is not set

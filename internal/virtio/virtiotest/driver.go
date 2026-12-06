@@ -54,6 +54,8 @@ const (
 	regQueueNum        = 0x038
 	regQueueReady      = 0x044
 	regQueueNotify     = 0x050
+	regInterruptStatus = 0x060
+	regInterruptAck    = 0x064
 	regStatus          = 0x070
 	regQueueDescLow    = 0x080
 	regQueueDescHigh   = 0x084
@@ -61,6 +63,7 @@ const (
 	regQueueDriverHigh = 0x094
 	regQueueDeviceLow  = 0x0a0
 	regQueueDeviceHigh = 0x0a4
+	regConfigGen       = 0x0fc
 	regConfig          = 0x100
 
 	statusAcknowledge = 1
@@ -154,6 +157,18 @@ func (d *Driver) Config(offset, n int) []byte {
 	}
 	return buf
 }
+
+// Interrupt reads why the device interrupts, as the kernel's handler does,
+// and acknowledges it: 1 for buffers that it returned, 2 for a change of
+// its configuration.
+func (d *Driver) Interrupt() uint32 {
+	status := d.read(regInterruptStatus)
+	d.write(regInterruptAck, status)
+	return status
+}
+
+// Generation is what the device counts up as its configuration changes.
+func (d *Driver) Generation() uint32 { return d.read(regConfigGen) }
 
 // Add makes a chain available on queue q: buffers with what out has, then
 // buffers of the sizes in for the device to write. The buffers are apart

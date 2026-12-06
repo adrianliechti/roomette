@@ -21,15 +21,33 @@ IFS= read -r host 2>/dev/null < /etc/hostname
 case $host in '' | localhost | localhost.*) host=roomette ;; esac
 hostname "$host"
 # The network: lo, and the host's network when it attached one. The host
-# puts the guest's address, route and name server on the kernel's command
-# line, as the kernel's own configuration reads them:
-# ip=ADDRESS::GATEWAY:NETMASK:HOSTNAME:DEVICE:off:DNS. /etc/resolv.conf is
-# written only when it changes.
+# puts the guest's addresses, route and name server on the kernel's command
+# line: ip=[ADDRESS]::[GATEWAY]:PREFIX:HOSTNAME:DEVICE:off for IPv6, as
+# dracut reads it, and ip=ADDRESS::GATEWAY:NETMASK:HOSTNAME:DEVICE:off:DNS
+# for IPv4, as the kernel's own configuration does. An IPv6 address is the
+# guest's at once: the host's network has no other hosts to ask whether it
+# is taken, and sends no router advertisements to solicit. /etc/resolv.conf
+# is written only when it changes.
 ip link set lo up
 line=
 read -r line < /proc/cmdline
 for arg in $line; do
 	case $arg in
+	ip=\[*)
+		v=${arg#ip=\[}
+		addr=${v%%]*}
+		v=${v#*]::\[}
+		via=${v%%]*}
+		IFS=:
+		set -- ${v#*]:}
+		unset IFS
+		conf=/proc/sys/net/ipv6/conf/$3
+		if [ -d "$conf" ]; then
+			echo 0 > "$conf/accept_dad"
+			echo 0 > "$conf/accept_ra"
+		fi
+		ip link set "$3" up && ip -6 addr add "$addr/$1" dev "$3" && ip -6 route add default via "$via" dev "$3"
+		;;
 	ip=*)
 		IFS=:
 		set -- ${arg#ip=}

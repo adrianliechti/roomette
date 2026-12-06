@@ -1,7 +1,8 @@
 // Bench times fixed workloads in the base initramfs: user code, programs
-// that take turns, the kernel's memory paths, several programs at once and
-// the block device. Each line of the result is one workload, timed on the
-// host between two markers that the guest prints.
+// that take turns, the kernel's memory paths, several programs at once, the
+// block device, the network, random numbers, the memory that the host gets
+// back, and vector code. Each line of the result is one workload, timed on
+// the host between two markers that the guest prints.
 //
 //	go run ./examples/bench
 //	go run ./examples/bench cpu                  # only the workloads of one group
@@ -11,6 +12,7 @@
 //	go run ./examples/bench -memory 512 cpu      # with 512 MiB of guest memory
 //	go run ./examples/bench -kernel bundle/roomette32.wasm  # with another kernel
 //	go run ./examples/bench -cpus 4 smp          # with four guest CPUs, the workloads of four programs
+//	go run ./examples/bench -simd DIR simd       # the programs that simd/build.sh made
 //
 // The workloads run on the initramfs's busybox, an ARM64 program. With
 // -busybox they run on a static busybox from the host instead, shell
@@ -19,7 +21,15 @@
 // The disk workloads use two temporary files below os.TempDir. The memory
 // workloads need more than 2 GiB of guest memory (-memory, 3 GiB if not
 // given): the copy in tmpfs, which gets half of it, holds two files of
-// 512 MiB.
+// 512 MiB. So do the reclaim workloads, which fill a gibibyte of the
+// guest's page cache and print how much memory the host process has
+// (Linux only) after each step.
+//
+// The net workloads move data over TCP between the guest and a listener on
+// the gateway (Network.Listen, and ListenAt for IPv6), and between the
+// guest and a server on the host's loopback (127.0.0.1, which the guest
+// reaches over IPv4 and IPv6). The simd group runs, for each program in the -simd
+// directory, each of its workloads: see simd/simd.c.
 package main
 
 import (
@@ -27,10 +37,14 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -92,7 +106,39 @@ var workloads = []workload{
 	{"disk", "ext4 fsync x200", 0, `i=0; while [ $i -lt 200 ]; do echo data > /mnt/s$i; $B fsync /mnt/s$i; i=$((i+1)); done; $B rm /mnt/s*`},
 	{"disk", "ext4 create x3000", 0, `$B mkdir /mnt/d; i=0; while [ $i -lt 3000 ]; do echo data > /mnt/d/f$i; i=$((i+1)); done; $B sync`},
 	{"disk", "ext4 remove", 0, `$B rm -rf /mnt/d /mnt/big; $B sync`},
+
+	// The network: @GW@ and @GW6@ are the gateway, @HOST@ and @HOST6@ the
+	// host's loopback, over IPv4 and IPv6, and the ports are the host's
+	// listeners (serve).
+	{"net", "tcp gateway down", netMiB, `$B nc @GW@ @GWDOWN@ > /dev/null < /dev/null`},
+	{"net", "tcp gateway up", netMiB, `$B dd if=/dev/zero bs=1M count=@MIB@ status=none | $B nc @GW@ @GWUP@ > /dev/null`},
+	{"net", "tcp host down", netMiB, `$B nc @HOST@ @HOSTDOWN@ > /dev/null < /dev/null`},
+	{"net", "tcp host up", netMiB, `$B dd if=/dev/zero bs=1M count=@MIB@ status=none | $B nc @HOST@ @HOSTUP@ > /dev/null`},
+	{"net", "tcp6 gateway down", netMiB, `$B nc @GW6@ @GW6DOWN@ > /dev/null < /dev/null`},
+	{"net", "tcp6 gateway up", netMiB, `$B dd if=/dev/zero bs=1M count=@MIB@ status=none | $B nc @GW6@ @GW6UP@ > /dev/null`},
+	{"net", "tcp6 host down", netMiB, `$B nc @HOST6@ @HOSTDOWN@ > /dev/null < /dev/null`},
+	{"net", "tcp6 host up", netMiB, `$B dd if=/dev/zero bs=1M count=@MIB@ status=none | $B nc @HOST6@ @HOSTUP@ > /dev/null`},
+	{"net", "tcp connect x500", 0, `i=0; while [ $i -lt 500 ]; do $B nc @HOST@ @HOSTECHO@ < /dev/null > /dev/null; i=$((i+1)); done`},
+
+	// Random numbers: the kernel's own, and the host's through virtio-rng
+	// where the guest has it.
+	{"rng", "urandom", 256, `$B dd if=/dev/urandom of=/dev/null bs=1M count=256 status=none`},
+	{"rng", "hwrng", 4, `[ -e /dev/hwrng ] && $B dd if=/dev/hwrng of=/dev/null bs=4k count=1024 status=none || echo "no /dev/hwrng"`},
+
+	// The host's memory: after a boot, with a gibibyte in the page cache,
+	// after a gibibyte that the guest freed, and after the host asked for
+	// what it can have back.
+	{"reclaim", "rss boot", 0, `host rss`},
+	{"reclaim", "page cache 1 GiB", 1024, `$B dd if=/dev/vda of=/dev/null bs=1M count=1024 status=none; host rss`},
+	{"reclaim", "tmpfs 1 GiB freed", 1024, `$B dd if=/dev/zero of=/tmp/r bs=1M count=1024 status=none; $B rm /tmp/r; $B sleep 4; host rss`},
+	{"reclaim", "ask back", 0, `host reclaim; host rss`},
 }
+
+// netMiB is how much each of the net workloads moves.
+const netMiB = 1024
+
+// simdWorkloads are the workloads of simd/simd.c.
+var simdWorkloads = []string{"dot", "saxpy", "isum", "histogram", "matmul", "memcpy", "strlen", "memchr"}
 
 const prelude = `#!%[1]s sh
 B=%[1]s
@@ -100,13 +146,39 @@ $B mount -t devtmpfs dev /dev
 $B mount -t proc proc /proc
 $B mount -t tmpfs tmp /tmp
 $B mount -t ext4 /dev/vdb /mnt || echo "no data disk"
+# host asks the host to do something, and waits until it has.
+host() { echo "@@ host $1"; read -r _; }
 echo "@@ boot"
+`
+
+// netPrelude gives the guest its addresses, IPv6's where its kernel has
+// IPv6.
+const netPrelude = `$B ip link set lo up
+if [ -d /proc/sys/net/ipv6/conf/eth0 ]; then
+	echo 0 > /proc/sys/net/ipv6/conf/eth0/accept_dad
+	echo 0 > /proc/sys/net/ipv6/conf/eth0/accept_ra
+fi
+$B ip link set eth0 up
+$B ip addr add @GUEST@/24 dev eth0
+$B ip route add default via @GW@
+if [ -d /proc/sys/net/ipv6/conf/eth0 ]; then
+	$B ip -6 addr add @GUEST6@/64 dev eth0
+	$B ip -6 route add default via @GW6@
+fi
 `
 
 // selected says whether the arguments choose the workload: by its group or
 // by its name, or all of them if there are none.
 func selected(args []string, w workload) bool {
-	return len(args) == 0 || slices.Contains(args, w.group) || slices.Contains(args, w.name)
+	if len(args) == 0 {
+		return true
+	}
+	if slices.Contains(args, w.group) || slices.Contains(args, w.name) {
+		return true
+	}
+	// A simd workload by its program, such as amd64-v4.
+	program, _, _ := strings.Cut(w.name, " ")
+	return w.group == "simd" && slices.Contains(args, program)
 }
 
 func main() {
@@ -116,6 +188,7 @@ func main() {
 	memory := flag.Int64("memory", 0, fmt.Sprintf("guest memory in MiB, from %d to %d (0: %d)", roomette.MinMemory>>20, roomette.MaxMemory>>20, roomette.DefaultMemory>>20))
 	path := flag.String("kernel", "", "a kernel bundle to boot, instead of the embedded one")
 	cpus := flag.Int("cpus", 1, fmt.Sprintf("guest CPUs, from 1 to %d", roomette.MaxCPUs))
+	simd := flag.String("simd", "", "a directory of the programs that simd/build.sh makes, for the simd group")
 	flag.Parse()
 	mode, ok := modes[*name]
 	if !ok {
@@ -125,12 +198,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := run(flag.Args(), kernel, mode, *busybox, *memory<<20, *cpus); err != nil {
+	if err := run(flag.Args(), kernel, mode, *busybox, *simd, *memory<<20, *cpus); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox string, memory int64, cpus int) error {
+func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox, simd string, memory int64, cpus int) error {
 	files := map[string][]byte{}
 	shell := "/bin/busybox"
 	if busybox != "" {
@@ -141,12 +214,54 @@ func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox string,
 		// By a name that busybox takes for its own, not for an applet's.
 		files["busybox-bench"], shell = program, "/busybox-bench"
 	}
-	var script strings.Builder
-	fmt.Fprintf(&script, prelude, shell)
+	if simd != "" {
+		programs, err := filepath.Glob(filepath.Join(simd, "simd-*"))
+		if err != nil {
+			return err
+		}
+		for _, path := range programs {
+			program, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			name := filepath.Base(path)
+			files[name] = program
+			for _, w := range simdWorkloads {
+				workloads = append(workloads, workload{"simd", strings.TrimPrefix(name, "simd-") + " " + w, 0,
+					fmt.Sprintf("/%s %s > /dev/null || echo '%s %s failed'", name, w, name, w)})
+			}
+		}
+	}
+	var chosen []int
+	network := false
 	for i, w := range workloads {
 		if selected(groups, w) {
-			fmt.Fprintf(&script, "echo '@@ start %d'\n%s\necho '@@ end %d'\n", i, w.command, i)
+			chosen = append(chosen, i)
+			network = network || w.group == "net"
 		}
+	}
+
+	var script strings.Builder
+	fmt.Fprintf(&script, prelude, shell)
+	vars := []string{"@MIB@", strconv.Itoa(netMiB)}
+	var n *roomette.Network
+	if network {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var err error
+		if n, err = roomette.NewNetwork(ctx); err != nil {
+			return err
+		}
+		defer n.Close()
+		ports, err := serve(n)
+		if err != nil {
+			return err
+		}
+		vars = append(vars, ports...)
+		script.WriteString(netPrelude)
+	}
+	for _, i := range chosen {
+		fmt.Fprintf(&script, "echo '@@ start %d'\n%s\necho '@@ end %d'\n", i, workloads[i].command, i)
 	}
 	script.WriteString("exec $B poweroff -f\n")
 
@@ -172,15 +287,19 @@ func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox string,
 	defer data.File.Close()
 	data.Sync = mode
 
-	files["init"] = []byte(script.String())
-	t := &timer{start: time.Now()}
+	files["init"] = []byte(strings.NewReplacer(vars...).Replace(script.String()))
+	input, answer := io.Pipe()
+	t := &timer{start: time.Now(), answer: answer, balloon: &roomette.Balloon{}}
 	err = roomette.Run(context.Background(), roomette.Config{
-		Kernel:    kernel,
-		Console:   t,
-		Disks:     []roomette.Disk{raw, data},
-		InitFiles: files,
-		Memory:    memory,
-		CPUs:      cpus,
+		Kernel:       kernel,
+		Console:      t,
+		ConsoleInput: input,
+		Disks:        []roomette.Disk{raw, data},
+		InitFiles:    files,
+		Memory:       memory,
+		CPUs:         cpus,
+		Network:      n,
+		Balloon:      t.balloon,
 	})
 	fmt.Printf("%-22s %8.3f s\n", "total", time.Since(t.start).Seconds())
 	return err
@@ -205,10 +324,16 @@ func disk(path string, size int64, template []byte) (roomette.Disk, error) {
 	return roomette.Disk{File: f, Size: size}, nil
 }
 
-// timer reads the guest console and prints the time between markers.
+// timer reads the guest console and prints the time between markers. It
+// answers the guest's requests (host in the prelude) on answer.
 type timer struct {
 	start, began time.Time
 	line         []byte
+	answer       io.Writer
+	// failed is that the guest printed something during the workload,
+	// which is an error: the workloads print nothing else.
+	failed  bool
+	balloon *roomette.Balloon
 }
 
 func (t *timer) Write(p []byte) (int, error) {
@@ -226,10 +351,19 @@ func (t *timer) Write(p []byte) (int, error) {
 		case line == "@@ boot":
 			fmt.Printf("%-22s %8.3f s\n", "boot", now.Sub(t.start).Seconds())
 		case scan(line, "@@ start %d", &n):
-			t.began = now
+			t.began, t.failed = now, false
+		case strings.HasPrefix(line, "@@ host "):
+			// The guest's CPU that wrote this may be needed for the
+			// request: it is answered on a goroutine of its own.
+			go func(request string) {
+				fmt.Println(t.hostRequest(request))
+				t.answer.Write([]byte("\n"))
+			}(strings.TrimPrefix(line, "@@ host "))
 		case scan(line, "@@ end %d", &n):
 			w, d := workloads[n], now.Sub(t.began).Seconds()
-			if w.mib > 0 {
+			if t.failed {
+				fmt.Printf("%-22s   failed\n", w.name)
+			} else if w.mib > 0 {
 				fmt.Printf("%-22s %8.3f s %8.0f MiB/s\n", w.name, d, float64(w.mib)/d)
 			} else {
 				fmt.Printf("%-22s %8.3f s\n", w.name, d)
@@ -237,6 +371,7 @@ func (t *timer) Write(p []byte) (int, error) {
 		case line != "":
 			// Anything else is an error message from the guest.
 			fmt.Println("guest:", line)
+			t.failed = true
 		}
 	}
 }
@@ -244,4 +379,99 @@ func (t *timer) Write(p []byte) (int, error) {
 func scan(line, format string, n *int) bool {
 	_, err := fmt.Sscanf(line, format, n)
 	return err == nil
+}
+
+// hostRequest does what the guest asked the host for, and says what came
+// of it.
+func (t *timer) hostRequest(request string) string {
+	switch request {
+	case "rss":
+		return fmt.Sprintf("  %-20s %10s", "host memory", rss())
+	case "reclaim":
+		start := time.Now()
+		n, err := t.balloon.Reclaim(context.Background())
+		if err != nil {
+			return fmt.Sprintf("  %-20s %v", "asked back", err)
+		}
+		return fmt.Sprintf("  %-20s %6d MiB in %.3f s", "given back", n>>20, time.Since(start).Seconds())
+	}
+	return "unknown host request " + request
+}
+
+// rss is how much memory the process has, from the kernel's count of its
+// resident pages, on Linux.
+func rss() string {
+	statm, err := os.ReadFile("/proc/self/statm")
+	if runtime.GOOS != "linux" || err != nil {
+		return "n/a"
+	}
+	fields := strings.Fields(string(statm))
+	if len(fields) < 2 {
+		return "n/a"
+	}
+	pages, _ := strconv.ParseInt(fields[1], 10, 64)
+	return fmt.Sprintf("%d MiB", pages*int64(os.Getpagesize())>>20)
+}
+
+// serve starts the host's ends of the net workloads: two listeners on the
+// gateway and three servers on the host's loopback, which send or take
+// netMiB each or close at once. It returns their ports and the addresses
+// as replacements for the workloads' commands.
+func serve(n *roomette.Network) ([]string, error) {
+	var vars []string
+	listen := func(name string, ln net.Listener, err error, handle func(net.Conn)) error {
+		if err != nil {
+			return err
+		}
+		_, port, _ := net.SplitHostPort(ln.Addr().String())
+		vars = append(vars, name, port)
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					defer c.Close()
+					handle(c)
+				}()
+			}
+		}()
+		return nil
+	}
+	send := func(c net.Conn) {
+		buf := make([]byte, 1<<20)
+		for range netMiB {
+			if _, err := c.Write(buf); err != nil {
+				return
+			}
+		}
+	}
+	take := func(c net.Conn) { io.Copy(io.Discard, c) }
+	closeAt := func(net.Conn) {}
+	for _, l := range []struct {
+		name   string
+		port   uint16
+		handle func(net.Conn)
+	}{{"@GWDOWN@", 9000, send}, {"@GWUP@", 9001, take}} {
+		ln, err := n.Listen(l.port)
+		if err := listen(l.name, ln, err, l.handle); err != nil {
+			return nil, err
+		}
+		ln, err = n.ListenAt(roomette.GatewayIPv6, l.port)
+		if err := listen(strings.Replace(l.name, "@GW", "@GW6", 1), ln, err, l.handle); err != nil {
+			return nil, err
+		}
+	}
+	for _, l := range []struct {
+		name   string
+		handle func(net.Conn)
+	}{{"@HOSTDOWN@", send}, {"@HOSTUP@", take}, {"@HOSTECHO@", closeAt}} {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err := listen(l.name, ln, err, l.handle); err != nil {
+			return nil, err
+		}
+	}
+	return append(vars, "@GW@", roomette.GatewayIP, "@HOST@", roomette.HostIP, "@GUEST@", roomette.GuestIP,
+		"@GW6@", roomette.GatewayIPv6, "@HOST6@", roomette.HostIPv6, "@GUEST6@", roomette.GuestIPv6), nil
 }

@@ -123,6 +123,8 @@ func (b *Bus) Read(cpu int, addr uint64, size int) uint64 {
 		return uint64(s.pending.Load())
 	case regSHMLenLow, regSHMLenHigh:
 		return 0xffffffff // no shared memory
+	case regConfigGeneration:
+		return uint64(s.generation.Load())
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()

@@ -67,6 +67,7 @@ hello from Linux 7.3.7+ aarch64
 | `Sockets` | The guest's `AF_VSOCK` sockets, from `vsock.New`: streams between guest programs and this process with no network between them. See [Sockets](#sockets). |
 | `Shares` | File systems of the host, such as a directory, that the guest mounts with `mount -t virtiofs`. See [Shared directories](#shared-directories). |
 | `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 128 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory, and those that it frees go back to the host within seconds. The kernel touches about 1.5 % of them when it boots, for its record of every page: 2 GiB and a second for a guest of 128 GiB. |
+| `Balloon` | Optional. How the host asks a running guest for memory that it still uses, such as its page cache: `Balloon.Reclaim` takes what the guest can spare and lets it have the memory back as it needs it; `Ask` and `Given` ask for an amount and say how much the guest gave. |
 | `CPUs` | How many CPUs the guest has, from 1 to 16. 0 means 1. Each one is a thread of the host, and guest programs run on all of them at once. See [the limitations](#limitations) for what takes turns instead. |
 
 There are three places to hook into the boot:
@@ -115,17 +116,18 @@ Run `file ./app` on the host to see a program's format and target. A static ELF 
 
 ## Networking
 
-`NewNetwork` gives the guest a user-mode network with DHCP, DNS and outbound access through the host. The guest is `192.168.127.2` (`GuestIP`) and the host side is the gateway `192.168.127.1` (`GatewayIP`).
+`NewNetwork` gives the guest a user-mode network with DHCP, DNS and outbound access through the host, over IPv4 and IPv6. The guest is `192.168.127.2` (`GuestIP`) and `fd4f:8024:e668::2` (`GuestIPv6`), and the host side is the gateway `192.168.127.1` (`GatewayIP`) and `fd4f:8024:e668::1` (`GatewayIPv6`). The IPv6 network is a unique local one (RFC 4193) of its own.
 
-The guest's address, its route and its name server are on the kernel's command line, in the kernel's own form (`ip=`), and the boot layer's `/usr/lib/kw/rc` sets them in a few milliseconds: there is no DHCP at a start. A guest with an init of its own sets them itself, or asks: the network answers DHCP with the same address.
+The guest's addresses, its routes and its name server are on the kernel's command line, and the boot layer's `/usr/lib/kw/rc` sets them in a few milliseconds: there is no DHCP at a start. IPv4's are in the kernel's own form (`ip=ADDRESS::GATEWAY:NETMASK:HOSTNAME:DEVICE:off:DNS`), IPv6's in that of dracut and systemd's network generator (`ip=[ADDRESS]::[GATEWAY]:64:HOSTNAME:DEVICE:off`). A guest with an init of its own sets them itself, or asks for IPv4's: the network answers DHCP with the same address. It sends no IPv6 router advertisements.
 
 - `Listen(port)` opens a TCP listener on the gateway that only this guest can reach.
-- `ListenAt("192.0.2.1", 80)` opens one at any address outside the guest's subnet, which the guest reaches through the gateway. Several addresses can serve the same port.
+- `ListenAt("192.0.2.1", 80)` opens one at any address outside the guest's subnet, which the guest reaches through the gateway, or at `GatewayIPv6`. Several addresses can serve the same port.
 - `Publish("tcp", "127.0.0.1:8080", 80)` forwards a host TCP or UDP address to a guest port.
 - `Dial(ctx, 80)` connects to a guest port from this process, without opening a host port.
-- The guest reaches the host's loopback at `192.168.127.254` (`HostIP`), which its DNS also resolves for `host.containers.internal` and `host.docker.internal`. Anything listening on the host's loopback is therefore reachable from the guest.
+- The guest reaches the host's loopback at `192.168.127.254` (`HostIP`) and `fd4f:8024:e668::fe` (`HostIPv6`). Its DNS resolves `host.containers.internal` and `host.docker.internal` to the IPv4 address. Anything listening on the host's loopback is therefore reachable from the guest: a TCP connection to either address reaches a service on `127.0.0.1` or on `::1`, whichever takes it, so it works on a host without IPv6 too. UDP goes to the loopback of the same family.
+- The guest's connections to other addresses are the host's, over IPv4 or IPv6 as the guest chose; a host without IPv6 refuses those at once. Pings over IPv6 reach the gateway's and the host's addresses only.
 
-The network is a TCP/IP stack in this process, gVisor's, and the guest's Ethernet device is its only link: a packet goes from the guest's memory into the stack and back with nothing between. The device is standard virtio-net. Neither side computes or verifies checksums, which a packet that never leaves the process's memory does not need, and TCP segments are as large as the window allows in both directions instead of the MTU. On a 4-core x86-64 host a guest with one CPU downloads at about 1.2 GiB/s and uploads at about 550 MiB/s, from and to a server on the host's loopback as well as a listener on the gateway. The network is IPv4.
+The network is a TCP/IP stack in this process, gVisor's, and the guest's Ethernet device is its only link: a packet goes from the guest's memory into the stack and back with nothing between. The device is standard virtio-net. Neither side computes or verifies checksums, which a packet that never leaves the process's memory does not need, and TCP segments are as large as the window allows in both directions instead of the MTU. On a 4-core x86-64 host a guest with one CPU downloads at about 1.2 GiB/s and uploads at about 550 MiB/s, from and to a server on the host's loopback as well as a listener on the gateway, over IPv4 and IPv6 alike.
 
 The network stack logs through logrus at info level. Call `logrus.SetLevel(logrus.WarnLevel)` to quiet it.
 
@@ -237,7 +239,7 @@ A disk is a standard virtio-blk device with a queue for each guest CPU. Each dis
 | Layer | What Roomette does |
 | --- | --- |
 | Kernel execution | [`internal/kernel`](internal/kernel) compiles the kernel's WebAssembly to native code, provides linear memory, switches kernel stacks and implements the host calls for clocks, the boot console and the devices. |
-| Virtio devices | Every device is a standard virtio device, which the kernel's stock drivers serve: the console (virtio-console), disks (virtio-blk), the network (virtio-net), sockets (virtio-vsock), shares (virtio-fs) and the balloon through which the guest gives back the memory that it frees (virtio-balloon, free page reporting). They are virtio-mmio devices, whose registers the kernel reads and writes through two host calls, and [`internal/virtio`](internal/virtio) is the host's side: the registers, and the queues, which are rings in the guest's memory that the devices read and fill in place. Every guest CPU calls the host for a device, and is interrupted for what the device did for it; what a device does by itself, such as taking a packet for the guest, it brings to the CPU that it last heard from. The network's stack is gVisor's, with the DNS, DHCP and forwarding services of gvisor-tap-vsock. |
+| Virtio devices | Every device is a standard virtio device, which the kernel's stock drivers serve: the console (virtio-console), disks (virtio-blk), the network (virtio-net), sockets (virtio-vsock), shares (virtio-fs), random numbers for `/dev/hwrng` and the kernel's entropy (virtio-rng), and the balloon through which the guest gives back the memory that it frees (free page reporting) and the host asks for memory that it uses (inflation; virtio-balloon). They are virtio-mmio devices, whose registers the kernel reads and writes through two host calls, and [`internal/virtio`](internal/virtio) is the host's side: the registers, and the queues, which are rings in the guest's memory that the devices read and fill in place. Every guest CPU calls the host for a device, and is interrupted for what the device did for it; what a device does by itself, such as taking a packet for the guest, it brings to the CPU that it last heard from. The network's stack is gVisor's, with the DNS, DHCP and forwarding services of gvisor-tap-vsock. |
 | Guest CPUs | [`internal/a64`](internal/a64) and [`internal/x64`](internal/x64) translate AArch64 and x86-64 user code to ARM64 or x86-64 host code. Each has a Go interpreter for whatever its translators hand back. Both reach the guest's memory through the kernel's page tables with [`internal/mmu`](internal/mmu). In a browser, their `wasm` subpackages translate to WebAssembly instead, for the runtime in [`internal/wasm`](internal/wasm). |
 | User MMU | Roomette walks each address space's four-level page tables, checks user permissions, caches translations and reports faults. Linux owns the tables, maps pages, does copy-on-write and handles the faults. |
 | Linux and boot | [`tools/kernel`](tools/kernel) holds the `arch/wasm` port and other Linux patches, the CPU ABI and adapter, the initramfs, the disk template and the bundle writer. Upstream Linux supplies system calls, processes, signals, scheduling, file systems and TCP/IP. |
@@ -245,7 +247,7 @@ A disk is a standard virtio-blk device with a queue for each guest CPU. Each dis
 ### Where the code is
 
 ```
-roomette            Run and its configuration; the disks (blk.go), the network (net.go), the balloon
+roomette            Run and its configuration; the disks (blk.go), the network (net.go), the balloon, entropy (rng.go)
 vsock/              the guest's AF_VSOCK sockets: the virtio-vsock device, listeners and streams
 virtiofs/           shares: the virtio-fs device, its FUSE server, and a directory of the host
 zdisk/              a disk image kept compressed on the host; cmd/zdisk compresses one

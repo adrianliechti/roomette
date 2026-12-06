@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -276,7 +277,11 @@ func Run(parent context.Context, c Config) error {
 		cons.in = in
 		go readConsole(ctx, c.ConsoleInput, in, cons.woken)
 	}
-	devices, err := virtioDevices(c, disks, cons)
+	bal := &balloon{}
+	if c.Balloon != nil {
+		bal = &c.Balloon.dev
+	}
+	devices, err := virtioDevices(c, disks, cons, bal)
 	if err != nil {
 		return err
 	}
@@ -293,6 +298,7 @@ func Run(parent context.Context, c Config) error {
 		return fmt.Errorf("guest memory: %w", err)
 	}
 	mem := ram(reserved[:size])
+	bal.mem = mem
 	m := &machine{mem: mem, disks: disks, boot: time.Now(), finished: make(chan error, 1)}
 	// A disk's worker and the first CPU look for each other's work for a
 	// while before they sleep, where the host has processors to spare.
@@ -310,12 +316,17 @@ func Run(parent context.Context, c Config) error {
 		cmdline = string(own)
 	}
 	cmdline += " quiet"
-	// With a network, the command line has eth0's configuration, in the
-	// form that the kernel's own (CONFIG_IP_PNP) reads: the guest's address,
-	// and the gateway as its route and as its name server. The guest's rc
-	// sets them; the kernel passes what it does not know on to /init.
+	// With a network, the command line has eth0's configuration: the
+	// guest's addresses, and the gateway as its route and as its name
+	// server. IPv6's is in the form of dracut and systemd's network
+	// generator, with the addresses in brackets and the prefix's length for
+	// the mask; IPv4's comes last, in the kernel's own form, as the kernel's
+	// configuration (CONFIG_IP_PNP) takes the last ip= that it finds. The
+	// guest's rc sets them; the kernel passes what it does not know on to
+	// /init.
 	if c.Network != nil {
-		cmdline += " ip=" + GuestIP + "::" + GatewayIP + ":" + netMask + ":roomette:eth0:off:" + GatewayIP
+		cmdline += " ip=[" + GuestIPv6 + "]::[" + GatewayIPv6 + "]:" + strconv.Itoa(netPrefix6) + ":roomette:eth0:off" +
+			" ip=" + GuestIP + "::" + GatewayIP + ":" + netMask + ":roomette:eth0:off:" + GatewayIP
 	}
 	w := &wasi{mem: mem, console: cons.out, args: []string{"vmlinux", cmdline},
 		initrd: append(bytes.Clone(initrd), initArchive(c.InitFiles)...), open: map[uint32]int{}, next: 4}

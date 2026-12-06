@@ -34,6 +34,7 @@ const (
 	IDNet     = 1  // virtio-net
 	IDBlock   = 2  // virtio-blk
 	IDConsole = 3  // virtio-console
+	IDEntropy = 4  // virtio-rng
 	IDBalloon = 5  // virtio-balloon
 	IDSocket  = 19 // virtio-vsock
 	IDFS      = 26 // virtio-fs
@@ -51,8 +52,12 @@ const (
 	statusFeaturesOK = 8
 )
 
-// The interrupt status: the driver has buffers to take back.
-const interruptRing = 1 << 0
+// The interrupt status: the driver has buffers to take back, or the
+// device's configuration changed.
+const (
+	interruptRing   = 1 << 0
+	interruptConfig = 1 << 1
+)
 
 // A Device is a virtio device as the host implements it. The Bus calls it
 // on the CPUs of the guest, and on several of them at once.
@@ -77,6 +82,15 @@ type Device interface {
 	// Stop ends the device's work: the driver reset it, or the guest
 	// ended. The queues are gone.
 	Stop()
+}
+
+// A ConfigChanger is a Device whose configuration changes while the driver
+// has it. The Bus asks it after each Serve, and tells the driver to read
+// the configuration again if it says so: a device calls wake for that.
+type ConfigChanger interface {
+	// ConfigChanged says whether the configuration changed since the
+	// last call.
+	ConfigChanged() bool
 }
 
 // A Bus is the devices of one guest.
@@ -106,10 +120,11 @@ type slot struct {
 	regs   registers
 	// pending is the interrupt status that the kernel's handler takes;
 	// irq, that no CPU was told of it yet; work, that the device called
-	// wake.
-	pending atomic.Uint32
-	irq     atomic.Bool
-	work    atomic.Bool
+	// wake; generation, how often the configuration changed.
+	pending    atomic.Uint32
+	generation atomic.Uint32
+	irq        atomic.Bool
+	work       atomic.Bool
 	// last is the CPU that notified the device last: where it is woken
 	// next. What a device does for a guest's program by itself, such as
 	// taking a packet for it, so ends where the program most likely runs.
@@ -214,6 +229,11 @@ func (s *slot) serve() bool {
 	s.mu.RLock()
 	if s.live {
 		s.dev.Serve()
+		if c, ok := s.dev.(ConfigChanger); ok && c.ConfigChanged() {
+			s.generation.Add(1)
+			s.pending.Or(interruptConfig)
+			s.irq.Store(true)
+		}
 	}
 	s.mu.RUnlock()
 	return true

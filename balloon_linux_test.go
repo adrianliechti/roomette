@@ -90,3 +90,67 @@ exec busybox poweroff -f
 		t.Errorf("of the %d MiB that the guest took, %d MiB came back", filled-booted, filled-freed)
 	}
 }
+
+// zeroImage is a disk image of zeros.
+type zeroImage struct{}
+
+func (zeroImage) ReadAt(p []byte, _ int64) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// Memory that the guest still uses, its page cache, comes back when the
+// host asks for it.
+func TestBalloonReclaimsPageCache(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	sockets := vsock.New()
+	defer sockets.Close()
+	ln, err := sockets.Listen(1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bal Balloon
+	var cached, reclaimed int
+	var given int64
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		bufio.NewReader(c).ReadString('\n')
+		cached = resident(t)
+		given, err = bal.Reclaim(ctx)
+		if err != nil {
+			t.Error(err)
+		}
+		reclaimed = resident(t)
+		fmt.Fprintln(c, "seen")
+	}()
+	const init = `#!/bin/busybox sh
+busybox mount -t proc proc /proc
+busybox mount -t devtmpfs dev /dev
+busybox dd if=/dev/vda of=/dev/null bs=1M 2>/dev/null
+kwbox vsock open 3=1024 -- busybox sh -c "echo cached >&3; busybox head -n1 <&3" > /dev/null
+# The page cache is still there to the guest, which reads it again.
+echo "cached: $(busybox dd if=/dev/vda of=/dev/null bs=1M 2>&1 | busybox grep -c copied)"
+exec busybox poweroff -f
+`
+	var console bytes.Buffer
+	err = Run(ctx, Config{Kernel: Bundle, Memory: 1 << 30, Sockets: sockets, Console: &console, Balloon: &bal,
+		Disks:     []Disk{{Image: zeroImage{}, Size: 400 << 20}},
+		InitFiles: map[string][]byte{"init": []byte(init)}})
+	if err != nil || !strings.Contains(console.String(), "cached: 1") {
+		t.Fatalf("%v\n%s", err, console.String())
+	}
+	t.Logf("resident: %d MiB with 400 MiB of page cache, %d MiB after the guest gave %d MiB", cached, reclaimed, given>>20)
+	// The guest's kernel gives the last of its page cache slowly, at times,
+	// and Reclaim does not wait for it.
+	if cached-reclaimed < 200 {
+		t.Errorf("of 400 MiB of page cache, %d MiB came back", cached-reclaimed)
+	}
+}
