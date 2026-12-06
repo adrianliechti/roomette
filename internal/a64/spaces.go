@@ -29,10 +29,13 @@ type tables struct {
 // memory in use and much code finds what it looks for, and most of them is
 // never touched: memory that is still zero is empty everywhere but in the
 // first entry of each, where zero is the guest's page 0 and the code at
-// address 0.
+// address 0. The last entry of the table has no zero either: an access
+// from the last page of the address space to page 0 has the tag of page 0
+// for its last byte, and translated code looks it up in that entry.
 func newTables() *tables {
 	t := &tables{st: new(state)}
 	t.st.tlb[0] = tlbEntry{rtag: noPage, wtag: noPage}
+	t.st.tlb[tlbSize-1] = tlbEntry{rtag: noPage, wtag: noPage}
 	t.st.jc[0] = emptySet(0)
 	for i := range t.xtab {
 		t.xtab[i].vpn = noPage
