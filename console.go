@@ -3,6 +3,7 @@
 package roomette
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
 	"sync"
@@ -12,10 +13,16 @@ import (
 
 // A guest's console, hvc0, is a virtio-console device (virtio 1.2, 5.3)
 // with one port, which the stock driver serves. What the guest writes to it
-// goes to Config.Console. The host has no input for it.
+// goes to Config.Console, and what Config.ConsoleInput has goes to the
+// buffers that the driver keeps ready for input.
 //
 // Until the driver has the device, the kernel writes its messages to WASI's
 // standard output: the port's boot console, which hvc0 takes over from.
+//
+// Input waits until the guest runs its first program. The driver drops
+// what comes before its port is set up, and a device with one port
+// (without VIRTIO_CONSOLE_F_MULTIPORT) is not told when that is; it is
+// done before the kernel starts init.
 const (
 	consoleSize = 1 << 0 // VIRTIO_CONSOLE_F_SIZE: the window's size
 
@@ -25,6 +32,11 @@ const (
 	consoleTransmit = 1
 
 	consoleQueueSize = 16
+
+	// How much of Config.ConsoleInput the host reads ahead of the guest:
+	// this many reads of at most consoleRead bytes.
+	consoleBacklog = 16
+	consoleRead    = 4096
 
 	// The window that the guest's programs see.
 	consoleColumns = 80
@@ -49,10 +61,57 @@ func (o *consoleOut) Write(p []byte) (int, error) {
 }
 
 type console struct {
-	out    *consoleOut
+	out *consoleOut
+	// in has what readConsole read of Config.ConsoleInput, a read at a
+	// time; nil without input.
+	in     <-chan []byte
 	mu     sync.Mutex
 	queues []*virtio.Queue
+	wake   func()
 	chain  virtio.Chain
+	// pending is the rest of a read that the driver had no room for yet.
+	pending []byte
+	// open: the guest runs programs, and input may go to it (begin).
+	open bool
+}
+
+// begin lets input go to the guest, which runs its first program now.
+func (c *console) begin() {
+	c.mu.Lock()
+	c.open = true
+	c.mu.Unlock()
+	c.woken()
+}
+
+// readConsole hands what r has to the console, a read at a time, until r
+// ends or ctx does: Run's. A read that is under way when the guest ends is
+// lost, and Run does not wait for it.
+func readConsole(ctx context.Context, r io.Reader, to chan<- []byte, woken func()) {
+	for ctx.Err() == nil {
+		buf := make([]byte, consoleRead)
+		n, err := r.Read(buf)
+		if n > 0 {
+			select {
+			case to <- buf[:n]:
+				woken()
+			case <-ctx.Done():
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// woken has a CPU of the guest call Serve, once the driver has the device.
+func (c *console) woken() {
+	c.mu.Lock()
+	wake := c.wake
+	c.mu.Unlock()
+	if wake != nil {
+		wake()
+	}
 }
 
 func (c *console) ID() uint32       { return virtio.IDConsole }
@@ -66,29 +125,64 @@ func (c *console) Config() []byte {
 
 func (c *console) Queues() []uint16 { return []uint16{consoleQueueSize, consoleQueueSize} }
 
-func (c *console) Start(_ uint64, queues []*virtio.Queue, _ func()) {
+func (c *console) Start(_ uint64, queues []*virtio.Queue, wake func()) {
 	c.mu.Lock()
-	c.queues = queues
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	c.queues, c.wake = queues, wake
+	c.fill()
 }
 
 func (c *console) Stop() {
 	c.mu.Lock()
-	c.queues = nil
+	c.queues, c.wake = nil, nil
 	c.mu.Unlock()
 }
 
-func (c *console) Serve() {}
-
-// Kick takes what the guest wrote. The buffers that the driver keeps ready
-// for input stay where they are.
-func (c *console) Kick(i int) {
-	if i != consoleTransmit {
-		return
-	}
+// Serve gives the guest the input that came since.
+func (c *console) Serve() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.queues) <= consoleTransmit {
+	c.fill()
+}
+
+// fill copies the input that the host has to the buffers that the driver
+// keeps ready, as far as these go. The caller holds mu.
+func (c *console) fill() {
+	if !c.open || len(c.queues) <= consoleReceive {
+		return
+	}
+	q := c.queues[consoleReceive]
+	delivered := false
+	for {
+		if len(c.pending) == 0 {
+			select {
+			case c.pending = <-c.in:
+			default:
+			}
+		}
+		if len(c.pending) == 0 || !q.Pop(&c.chain) {
+			break
+		}
+		n := virtio.Write(c.chain.In, c.pending)
+		c.pending = c.pending[n:]
+		q.Push(c.chain.Head, uint32(n))
+		delivered = true
+	}
+	if delivered {
+		q.Interrupt()
+	}
+}
+
+// Kick takes what the guest wrote, or the buffers that the driver has
+// ready for input again.
+func (c *console) Kick(i int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if i == consoleReceive {
+		c.fill()
+		return
+	}
+	if i != consoleTransmit || len(c.queues) <= consoleTransmit {
 		return
 	}
 	q := c.queues[consoleTransmit]

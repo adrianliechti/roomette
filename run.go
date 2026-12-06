@@ -171,6 +171,19 @@ type vcpu struct {
 	fork   int // the kernel's ret_from_fork
 	parked map[uint64]*kernel.Task
 	spare  []*kernel.Task // of tasks that ended: a few stacks for the next that begin
+	// ran says that the CPU ran user code; firstUser is what the machine
+	// does when the first of them does.
+	ran       bool
+	firstUser func()
+}
+
+// userCode is where the CPU runs user code. The kernel has set up its
+// devices by then.
+func (v *vcpu) userCode() {
+	if !v.ran {
+		v.ran = true
+		v.firstUser()
+	}
 }
 
 func (v *vcpu) retire(t *kernel.Task) {
@@ -255,9 +268,15 @@ func Run(parent context.Context, c Config) error {
 		return err
 	}
 	// The kernel's console, its boot console before it and a panic's
-	// message write to Config.Console one at a time.
-	out := &consoleOut{w: c.Console}
-	devices, err := virtioDevices(c, disks, out)
+	// message write to Config.Console one at a time. The console reads
+	// Config.ConsoleInput for as long as Run runs.
+	cons := &console{out: &consoleOut{w: c.Console}}
+	if c.ConsoleInput != nil {
+		in := make(chan []byte, consoleBacklog)
+		cons.in = in
+		go readConsole(ctx, c.ConsoleInput, in, cons.woken)
+	}
+	devices, err := virtioDevices(c, disks, cons)
 	if err != nil {
 		return err
 	}
@@ -298,7 +317,7 @@ func Run(parent context.Context, c Config) error {
 	if c.Network != nil {
 		cmdline += " ip=" + GuestIP + "::" + GatewayIP + ":" + netMask + ":roomette:eth0:off:" + GatewayIP
 	}
-	w := &wasi{mem: mem, console: out, args: []string{"vmlinux", cmdline},
+	w := &wasi{mem: mem, console: cons.out, args: []string{"vmlinux", cmdline},
 		initrd: append(bytes.Clone(initrd), initArchive(c.InitFiles)...), open: map[uint32]int{}, next: 4}
 
 	// ROOMETTE_NATIVE_STATS also says how long the kernel's calls of the
@@ -401,6 +420,8 @@ func Run(parent context.Context, c Config) error {
 			v.tier.close()
 		}
 	}()
+	// The guest's first program: its console's input may go to it now.
+	firstUser := sync.OnceFunc(cons.begin)
 	newCPU := func(id int) (*vcpu, error) {
 		tier, err := newTier(mem)
 		if err != nil {
@@ -413,7 +434,7 @@ func Run(parent context.Context, c Config) error {
 			tier.x86.Share()
 			others.join(tier)
 		}
-		return &vcpu{id: id, tier: tier, parked: map[uint64]*kernel.Task{}}, nil
+		return &vcpu{id: id, tier: tier, parked: map[uint64]*kernel.Task{}, firstUser: firstUser}, nil
 	}
 	if cpus > 1 {
 		if others, err = newSiblings(mem, ctx.Done()); err != nil {
@@ -428,6 +449,7 @@ func Run(parent context.Context, c Config) error {
 		if ctx.Err() != nil {
 			runtime.Goexit()
 		}
+		v.userCode()
 		if cpus == 1 {
 			return run()
 		}
@@ -540,8 +562,10 @@ func Run(parent context.Context, c Config) error {
 				mt.call(func() {
 					switch name {
 					case "cpu_run":
+						v.userCode()
 						s[0] = uint64(g.Run(s[0], s[1]))
 					case "cpu_x64_run":
+						v.userCode()
 						s[0] = uint64(g.RunX64(s[0], s[1]))
 					case "cpu_x64_isa_supported":
 						s[0] = g.X64ISA()

@@ -18,11 +18,11 @@ const irqVirtio = 1 << 10
 const maxDevices = 32
 
 // virtioDevices is the guest's virtio devices in the order that the kernel
-// finds them in: its console, which writes to out, its disks, which it
-// names in that order, its network, the balloon through which it gives
-// memory back, its sockets, then a file system for each share.
-func virtioDevices(c Config, disks []*disk, out *consoleOut) ([]virtio.Device, error) {
-	devices := []virtio.Device{&console{out: out}}
+// finds them in: its console, its disks, which it names in that order, its
+// network, the balloon through which it gives memory back, its sockets,
+// then a file system for each share.
+func virtioDevices(c Config, disks []*disk, cons *console) ([]virtio.Device, error) {
+	devices := []virtio.Device{cons}
 	for _, d := range disks {
 		devices = append(devices, d)
 	}

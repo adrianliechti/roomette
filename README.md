@@ -61,6 +61,7 @@ hello from Linux 7.3.7+ aarch64
 | `Kernel` | The kernel to boot. `Bundle` is the embedded release, and `KernelBytes(path)` loads another build. `Bundle32` is the kernel for a browser: for one CPU and with 32-bit addresses, which a WebAssembly engine runs faster; it reaches 4 GiB of memory. |
 | `InitFiles` | Executable files added to the initramfs. A name ending in `/` creates a directory. |
 | `Console` | Receives the guest console: the kernel log and whatever PID 1 prints. |
+| `ConsoleInput` | Optional. What the guest's programs read from the console, as if typed at a terminal; it waits until the guest runs its first program. `Console` is never read from. |
 | `Disks` | Files attached as block devices `/dev/vda`, `/dev/vdb` and so on. |
 | `Network` | An optional private network from `NewNetwork`: the guest's `eth0`. |
 | `Sockets` | The guest's `AF_VSOCK` sockets, from `vsock.New`: streams between guest programs and this process with no network between them. See [Sockets](#sockets). |

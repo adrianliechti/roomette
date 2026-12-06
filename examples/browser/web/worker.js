@@ -373,7 +373,16 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
   // The console, port 0 of a virtio-console device (virtio 1.2, 5.3): a
   // window of 80 columns and 24 rows (VIRTIO_CONSOLE_F_SIZE). The guest
   // writes to the second queue; input goes to the buffers that the driver
-  // keeps ready on the first.
+  // keeps ready on the first, once the guest runs its first program: the
+  // driver drops what comes before its port is set up, and a device with
+  // one port is not told when that is.
+  let consoleOpen = false;
+  const userCode = () => {
+    if (!consoleOpen) {
+      consoleOpen = true;
+      deliver();
+    }
+  };
   const consoleDevice = {
     id: 3,
     features: 1n,
@@ -394,7 +403,7 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
     },
   };
   deliver = () => {
-    const rx = consoleDevice.live && consoleDevice.queues[0];
+    const rx = consoleOpen && consoleDevice.live && consoleDevice.queues[0];
     let delivered = false, chain;
     while (rx && input.length > 0 && (chain = rx.pop())) {
       let n = 0;
@@ -433,10 +442,7 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
       const dev = devices[i];
       if (!dev) return;
       if (status === 0) Object.assign(dev, { queues: [], live: false, pending: 0, accepted: 0n });
-      else if (status & VIRTIO_STATUS_DRIVER_OK) {
-        dev.live = true;
-        if (dev === consoleDevice) deliver();
-      }
+      else if (status & VIRTIO_STATUS_DRIVER_OK) dev.live = true;
     },
     wasm_driver_virtio_queue_max: (i, q) => devices[i]?.sizes[q] ?? 0,
     wasm_driver_virtio_queue_set: (i, q, n, desc, avail, used) => {
@@ -457,8 +463,8 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
     },
     // The guest CPU: cpu.wasm. Addresses fit in a Number; what may not
     // travels as a decimal string.
-    cpu_run: (c, regs) => (jit ? jitRun(0, num(c), num(regs)) : cpu.run(num(c), num(regs))),
-    cpu_x64_run: (c, regs) => (jit ? jitRun(1, num(c), num(regs)) : cpu.runX64(num(c), num(regs))),
+    cpu_run: (c, regs) => (userCode(), jit ? jitRun(0, num(c), num(regs)) : cpu.run(num(c), num(regs))),
+    cpu_x64_run: (c, regs) => (userCode(), jit ? jitRun(1, num(c), num(regs)) : cpu.runX64(num(c), num(regs))),
     cpu_flush: (_c, start, end) => {
       if (!translator) return cpu.flush(String(start), String(end));
       // The runtimes forget the range now; the guest CPU, when it next

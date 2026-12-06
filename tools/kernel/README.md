@@ -38,7 +38,7 @@ The devices are virtio devices, the console among them, which Linux has drivers 
 
 | Driver | Device of the host | What the guest has |
 | --- | --- | --- |
-| virtio-console (`CONFIG_VIRTIO_CONSOLE`) | [`console.go`](../../console.go) | `hvc0`, the console: what the guest writes goes to `Config.Console`. In the browser, the page's terminal, input included. |
+| virtio-console (`CONFIG_VIRTIO_CONSOLE`) | [`console.go`](../../console.go) | `hvc0`, the console: what the guest writes goes to `Config.Console`, and `Config.ConsoleInput` is what it reads. In the browser, the page's terminal. Input waits until the guest runs its first program: the driver drops what comes before its port is set up, and a device with one port is not told when that is. |
 | virtio-blk (`CONFIG_VIRTIO_BLK`) | [`blk.go`](../../blk.go) | `/dev/vda`, `/dev/vdb`, …, with a queue for each CPU, flush, discard and write-zeroes |
 | virtio-net (`CONFIG_VIRTIO_NET`) | [`net.go`](../../net.go) | `eth0`, with checksums and TCP segmentation left to the host in both directions |
 | virtio-balloon (`CONFIG_VIRTIO_BALLOON`, `CONFIG_PAGE_REPORTING`) | [`balloon.go`](../../balloon.go) | free page reporting: memory that the guest frees goes back to the host |

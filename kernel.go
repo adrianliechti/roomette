@@ -34,8 +34,15 @@ type Config struct {
 	Kernel    []byte
 	InitFiles map[string][]byte
 	Disks     []Disk
-	Console   io.Writer
-	Network   *Network
+	// Console receives the guest's console, hvc0: the kernel's messages
+	// and what the guest's programs write to it.
+	Console io.Writer
+	// ConsoleInput, if set, is what the guest's programs read from the
+	// console, as if typed at a terminal. Run reads from it until it ends
+	// or Run returns; a read that is under way then is lost, and Run does
+	// not wait for it. Console is not read from, even where it could be.
+	ConsoleInput io.Reader
+	Network      *Network
 	// Sockets is the guest's AF_VSOCK device: streams between programs of
 	// the guest and the host, with no network between them (vsock.New).
 	// Without it the guest has no such sockets.
