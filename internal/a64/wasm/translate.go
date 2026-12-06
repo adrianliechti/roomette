@@ -82,6 +82,13 @@ type wtr struct {
 	// exactFMA has fused multiply-adds made by arithmetic alone, where the
 	// host's are taken already (fmlaFused).
 	exactFMA bool
+
+	// What the block knows of SVE's predicates (sve.go), the locals of the
+	// masks it made of them, and the depth of the code where the
+	// instruction being translated starts.
+	sv     sveState
+	pmloc  []uint32
+	depth0 int
 }
 
 // wArch is AArch64 for a w.Block.
@@ -104,6 +111,7 @@ func newWtr(page []byte, off uint64, isa uint64, fill uint32, feat w.Features) *
 	t.fk, t.fw, t.fdirty, t.half = 0, 0, false, false
 	t.page, t.off, t.i, t.fill, t.isa, t.feat, t.exactFMA = page, off, 0, fill, isa, feat, false
 	t.addr, t.follow, t.end = append(t.addr[:0], int64(off)), -1, 0
+	t.sv, t.pmloc = sveState{}, t.pmloc[:0]
 	for _, l := range []*uint32{&t.fa, &t.fb, &t.fr, &t.fs, &t.va, &t.base, &t.t0, &t.t1, &t.t2, &t.t3} {
 		*l = t.Local(w.I64)
 	}
@@ -128,13 +136,14 @@ type wsnap struct {
 	fk     uint8
 	fw     uint32
 	fdirty bool
+	sv     sveState
 }
 
-func (t *wtr) save() wsnap { return wsnap{t.Save(), t.fk, t.fw, t.fdirty} }
+func (t *wtr) save() wsnap { return wsnap{t.Save(), t.fk, t.fw, t.fdirty, t.sv} }
 
 func (t *wtr) restore(s wsnap) {
 	t.Restore(s.Snap)
-	t.fk, t.fw, t.fdirty = s.fk, s.fw, s.fdirty
+	t.fk, t.fw, t.fdirty, t.sv = s.fk, s.fw, s.fdirty, s.sv
 }
 
 func regOff(n int) uint32 {
@@ -660,7 +669,7 @@ func (t *wtr) body() int {
 		}
 		inst := binary.LittleEndian.Uint32(t.page[at:])
 		s := t.save()
-		t.i, t.follow = k, -1
+		t.i, t.follow, t.depth0 = k, -1, t.C.Depth()
 		ok, end := t.one(inst)
 		if !ok {
 			t.restore(s)
@@ -691,6 +700,8 @@ func (t *wtr) one(inst uint32) (ok, end bool) {
 		return t.dpReg(inst), false
 	case op0&7 == 7:
 		return t.simd(inst), false
+	case op0 == 2:
+		return t.isa&a64.IsaSVE != 0 && t.sve(inst), false
 	}
 	return false, false
 }

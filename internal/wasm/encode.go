@@ -446,6 +446,20 @@ const (
 func (c *Code) V128Load(mem, off uint32)  { c.b = append(c.b, 0xfd); c.Mem(0, mem, 0, off) }
 func (c *Code) V128Store(mem, off uint32) { c.b = append(c.b, 0xfd); c.Mem(11, mem, 0, off) }
 
+// SIMDMem emits the SIMD load or store op (after the 0xfd prefix), of
+// memory mem, with the log2 of its usual alignment and the offset.
+func (c *Code) SIMDMem(op byte, mem, align, off uint32) { c.b = append(c.b, 0xfd); c.Mem(op, mem, align, off) }
+
+// SIMD loads of part of a vector: of 64 bits extended to lanes of twice
+// the size (signed, +1 unsigned), and of 32 or 64 bits with zeros above.
+const (
+	V128Load8x8S  = 1
+	V128Load16x4S = 3
+	V128Load32x2S = 5
+	V128Load32Z   = 0x5c
+	V128Load64Z   = 0x5d
+)
+
 // SIMD emits the SIMD instruction op (after the 0xfd prefix), which has no
 // immediates.
 func (c *Code) SIMD(op uint32) { c.b = append(c.b, 0xfd); c.u32(op) }
@@ -477,6 +491,8 @@ const (
 	V128Or       = 80
 	V128Xor      = 81
 	I8x16Bitmask = 100
+	I16x8Splat   = 0x10
+	I32x4Splat   = 0x11
 
 	I64x2Splat    = 0x12
 	F32x4Splat    = 0x13
@@ -593,6 +609,7 @@ const (
 	I64GeU  = 0x5a
 	I32Clz  = 0x67
 	I32Ctz  = 0x68
+	I32Popc = 0x69
 	I32Add  = 0x6a
 	I32Sub  = 0x6b
 	I32Mul  = 0x6c

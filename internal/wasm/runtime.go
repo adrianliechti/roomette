@@ -646,8 +646,15 @@ func rtWalk() *rfn {
 func rtFill(fWalk uint32) *rfn {
 	f := &rfn{params: 3}
 	const va, size, write = 0, 1, 2
-	need, e, host, pva := f.local(I64), f.local(I32), f.local(I64), f.local(I64)
+	need, e, host, pva, writes := f.local(I64), f.local(I32), f.local(I64), f.local(I64), f.local(I32)
 	fail := func() { f.I32Const(0); f.Return() }
+	// writes: the access is a Store or a Modify.
+	f.LocalGet(write)
+	f.I32Const(Store)
+	f.Op(I32Sub)
+	f.I32Const(Modify - Store + 1)
+	f.Op(I32LtU)
+	f.LocalSet(writes)
 	// One page.
 	f.LocalGet(va)
 	f.Op(I32WrapI64)
@@ -662,7 +669,7 @@ func rtFill(fWalk uint32) *rfn {
 	f.End()
 	f.I64Const(int64(accessPerms[accWrite]))
 	f.I64Const(int64(accessPerms[accRead]))
-	f.LocalGet(write)
+	f.LocalGet(writes)
 	f.Select()
 	f.LocalSet(need)
 	f.LocalGet(va)
@@ -676,7 +683,7 @@ func rtFill(fWalk uint32) *rfn {
 	// load or a store of an address in the lower half.
 	f.LocalGet(write)
 	f.I32Const(Modify)
-	f.Op(I32Ne)
+	f.Op(I32LtU)
 	f.LocalGet(va)
 	f.I64Const(48)
 	f.Op(I64ShrU, I64Eqz, I32And)
@@ -696,7 +703,7 @@ func rtFill(fWalk uint32) *rfn {
 
 	f.Block(Void) // fail
 	// A store to a page that blocks were made from is the host's.
-	f.LocalGet(write)
+	f.LocalGet(writes)
 	f.If(Void)
 	f.LocalGet(host)
 	f.I64Const(15)
@@ -743,7 +750,7 @@ func rtFill(fWalk uint32) *rfn {
 	f.LocalGet(pva)
 	f.Op(I32WrapI64, I32Sub)
 	f.Mem(I32Store, 1, 2, wjTLB+16)
-	f.LocalGet(write)
+	f.LocalGet(writes)
 	f.If(Void)
 	f.LocalGet(e)
 	f.LocalGet(pva)
@@ -1350,11 +1357,14 @@ var Chaining = true
 const blockType = 0
 
 // How an access that Lookup emits uses memory: a load, a store, or both,
-// of which a fault is the interpreter's to report (it reads first).
+// of which a fault is the interpreter's to report (it reads first); Peek
+// is a load whose fault is the interpreter's to report, as one of SVE that
+// may not touch all that it looks up.
 const (
 	Load = iota
 	Store
 	Modify
+	Peek
 )
 
 // Lookup emits the look-up of a guest access of size bytes at the address
@@ -1373,7 +1383,7 @@ func Lookup(c *Code, va, e uint32, size int, access int, fill uint32, fail func(
 	c.Op(I32Shl)
 	c.LocalTee(e)
 	tag := uint32(wjTLB)
-	if access != Load {
+	if access == Store || access == Modify {
 		tag += 8
 	}
 	c.Mem(I64Load, 1, 3, tag)
