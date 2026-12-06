@@ -7,20 +7,25 @@ import (
 	"golang.org/x/sys/cpu"
 )
 
-// The instructions of AVX and AVX2 run as the guest wrote them, with the
-// host's registers for the guest's general registers and the host's
-// address for a memory operand. The XMM and YMM registers are the guest's
-// own while translated code runs (emitStubs). What the interpreter does
-// not run is the interpreter's here too, so that an instruction gives the
-// same whichever runs it; and so are the instructions that reach memory
-// at several addresses or at none that the operand says: gathers, masked
-// loads and stores, and VMASKMOVDQU, which stores at RDI.
+// The instructions of AVX, AVX2 and AVX-512 run as the guest wrote them,
+// with the host's registers for the guest's general registers and the
+// host's address for a memory operand. The vector and opmask registers
+// are the guest's own while translated code runs (emitStubs). What the
+// interpreter does not run is the interpreter's here too, so that an
+// instruction gives the same whichever runs it; and so are the
+// instructions that reach memory at several addresses or at none that the
+// operand says: gathers and scatters, the masked loads and stores of AVX,
+// and VMASKMOVDQU, which stores at RDI. A masked load or store of AVX-512
+// runs here where all of its operand may be read or written, as the
+// translator checks; elsewhere the interpreter faults only for the
+// elements that the opmask selects.
 
 func init() {
 	all := slices.Clone(vexOwn)
 	for op := range VEXSSE {
 		all = append(all, op)
 	}
+	all = append(all, opmaskOps...)
 	for _, op := range all {
 		info := opInfo{kind: kAVX}
 		switch op {
@@ -32,13 +37,25 @@ func init() {
 				continue
 			}
 		case x.VPTEST, x.VTESTPS, x.VTESTPD, x.VPCMPESTRI, x.VPCMPESTRM, x.VPCMPISTRI, x.VPCMPISTRM,
-			x.VUCOMISS, x.VUCOMISD, x.VCOMISS, x.VCOMISD:
+			x.VUCOMISS, x.VUCOMISD, x.VCOMISS, x.VCOMISD,
+			x.KORTESTB, x.KORTESTW, x.KORTESTD, x.KORTESTQ, x.KTESTB, x.KTESTW, x.KTESTD, x.KTESTQ:
 			info.kills = fAll
 		case x.VMOVAPS, x.VMOVAPD, x.VMOVDQA, x.VMOVNTPS, x.VMOVNTPD, x.VMOVNTDQ, x.VMOVNTDQA:
 			info.align = true
 		}
 		ops[op] = info
 	}
+}
+
+// opmaskOps is the VEX instructions of the opmask registers.
+var opmaskOps = []x.Op{
+	x.KANDB, x.KANDW, x.KANDD, x.KANDQ, x.KANDNB, x.KANDNW, x.KANDND, x.KANDNQ,
+	x.KNOTB, x.KNOTW, x.KNOTD, x.KNOTQ, x.KORB, x.KORW, x.KORD, x.KORQ,
+	x.KXNORB, x.KXNORW, x.KXNORD, x.KXNORQ, x.KXORB, x.KXORW, x.KXORD, x.KXORQ,
+	x.KADDB, x.KADDW, x.KADDD, x.KADDQ, x.KMOVB, x.KMOVW, x.KMOVD, x.KMOVQ,
+	x.KORTESTB, x.KORTESTW, x.KORTESTD, x.KORTESTQ, x.KTESTB, x.KTESTW, x.KTESTD, x.KTESTQ,
+	x.KUNPCKBW, x.KUNPCKWD, x.KUNPCKDQ, x.KSHIFTLB, x.KSHIFTLW, x.KSHIFTLD, x.KSHIFTLQ,
+	x.KSHIFTRB, x.KSHIFTRW, x.KSHIFTRD, x.KSHIFTRQ,
 }
 
 // classifyAVX checks an instruction of AVX for the translator: one with a
@@ -61,6 +78,10 @@ func classifyAVX(i *x.Inst, p *parsed, info opInfo, mem bool) opInfo {
 		if !hostF16C() {
 			return opInfo{}
 		}
+	case vexAVX512F, vexAVX512DQ, vexAVX512BW:
+		if !hostZMM() {
+			return opInfo{}
+		}
 	}
 	if mem {
 		info.size = uint8(i.MemBytes)
@@ -77,6 +98,10 @@ func vexGPR(i *x.Inst) (reg, rm bool) {
 		return true, false
 	case x.VPEXTRW:
 		if i.Opcode>>16&0xff == 1 {
+			return true, false
+		}
+	case x.KMOVB, x.KMOVW, x.KMOVD, x.KMOVQ:
+		if i.Opcode>>8&0xff == 0x93 {
 			return true, false
 		}
 	}
@@ -124,6 +149,97 @@ func (t *translator) avx(ti *tinst) bool {
 		}
 	}
 	t.vexIns(p.esc, p.vexLP, p.rex&8 != 0, p.vvvv, reg, rm, p.op)
+	t.raw(p.b[p.imm:]...)
+	for _, b := range backs {
+		t.movTo(true, b.to, b.from)
+	}
+	return true
+}
+
+// classifyEVEX checks an instruction of AVX-512 for the translator, which
+// writes it as avx does one of AVX (avx512): all of them where the host has
+// AVX-512, but for gathers and scatters, and for VRCP14 and VRSQRT14
+// where the host's give other approximations than the interpreter's.
+func classifyEVEX(i *x.Inst, p *parsed) opInfo {
+	if !IsEVEX(i) || !hostZMM() || !p.modrm {
+		return opInfo{}
+	}
+	f := evexOf(i)
+	info := opInfo{kind: kEVEX}
+	switch i.Op {
+	case x.VPGATHERDD, x.VPGATHERDQ, x.VPGATHERQD, x.VPGATHERQQ, x.VGATHERDPS, x.VGATHERDPD, x.VGATHERQPS, x.VGATHERQPD,
+		x.VPSCATTERDD, x.VPSCATTERDQ, x.VPSCATTERQD, x.VPSCATTERQQ, x.VSCATTERDPS, x.VSCATTERDPD, x.VSCATTERQPS, x.VSCATTERQPD:
+		return opInfo{}
+	case x.VRCP14PS, x.VRCP14PD, x.VRCP14SS, x.VRCP14SD, x.VRSQRT14PS, x.VRSQRT14PD, x.VRSQRT14SS, x.VRSQRT14SD:
+		if !hostRcp14AsInterpreter {
+			return opInfo{}
+		}
+	case x.VUCOMISS, x.VUCOMISD, x.VCOMISS, x.VCOMISD:
+		info.kills = fAll
+	}
+	if p.mod != 3 {
+		if p.addr32 || i.MemBytes == 0 {
+			return opInfo{}
+		}
+		// A displacement of 8 bits counts in units of the operand, which
+		// the decoder knows.
+		for _, a := range i.Args {
+			if m, ok := a.(x.Mem); ok {
+				p.disp = int32(m.Disp)
+			}
+		}
+		info.size = uint8(i.MemBytes)
+		_, info.store = i.Args[0].(x.Mem)
+		info.align = f.flags&efAligned != 0
+	}
+	return info
+}
+
+// evexGPR says which of the fields of ModRM of an instruction of AVX-512
+// name a general register: reg, or rm when it names a register.
+func evexGPR(i *x.Inst) (reg, rm bool) {
+	f := evexOf(i)
+	for _, k := range f.args[:f.n] {
+		switch k & 15 {
+		case eG, eGq:
+			reg = true
+		case eE, eEq, eR, eRq:
+			rm = true
+		}
+	}
+	return reg, rm
+}
+
+// avx512 translates an instruction of AVX-512 as the guest wrote it: P1
+// and P2 of its prefix as they are, so its opmask, vector length,
+// broadcast or rounding, and registers 0 to 31.
+func (t *translator) avx512(ti *tinst) bool {
+	p, info := &ti.p, ti.info
+	i := &ti.inst
+	regGPR, rmGPR := evexGPR(i)
+	var rm opnd
+	mem := p.mod != 3
+	if mem {
+		t.ea(ti)
+		t.check(ti, int(info.size), info.store, info.align)
+		rm = xm(hA, 0)
+	}
+	var store [2]back
+	backs := store[:0]
+	reg := p.evexReg()
+	if regGPR {
+		reg, backs = t.field(ti, p.regField(), hB, backs)
+	}
+	if !mem {
+		rm = xr(p.evexRM())
+		if rmGPR {
+			var h uint8
+			h, backs = t.field(ti, p.rmField(), hA, backs)
+			rm = xr(h)
+		}
+	}
+	// The displacement is none: its scale does not matter.
+	t.evex(p.esc, p.p1, p.p2, reg, rm, p.op, 1)
 	t.raw(p.b[p.imm:]...)
 	for _, b := range backs {
 		t.movTo(true, b.to, b.from)

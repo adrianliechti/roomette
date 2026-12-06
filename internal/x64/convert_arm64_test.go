@@ -55,11 +55,11 @@ func TestConvertCvtToInt32Invalid(t *testing.T) {
 					hostFlagM, hostFlagM2, hostAFP = false, false, false
 				}
 				ri, rn := mxcsrRun(t, code, func(r *registers) {
-					r.ymm[0] = [32]byte{}
+					r.zmm[0] = [64]byte{}
 					if code[1] == '2' {
-						le.PutUint64(r.ymm[0][:], 0x41e65a0bc0000000) // 3e9 as a double
+						le.PutUint64(r.zmm[0][:], 0x41e65a0bc0000000) // 3e9 as a double
 					} else {
-						le.PutUint32(r.ymm[0][:], 0x4f32d05e) // 3e9 as a float
+						le.PutUint32(r.zmm[0][:], 0x4f32d05e) // 3e9 as a float
 					}
 				})
 				if ri.gpr[0] != rn.gpr[0] {
@@ -82,8 +82,8 @@ func TestConvertCvtInexact(t *testing.T) {
 		{"cvtsd2si", "f2 48 0f 2d c0"},
 	} {
 		_, rn := mxcsrRun(t, tc.code, func(r *registers) {
-			r.ymm[0] = [32]byte{}
-			le.PutUint64(r.ymm[0][:], 0x3ff8000000000000) // 1.5
+			r.zmm[0] = [64]byte{}
+			le.PutUint64(r.zmm[0][:], 0x3ff8000000000000) // 1.5
 		})
 		if rn.mxcsr&0x20 == 0 {
 			t.Errorf("%s of 1.5: MXCSR %#x, PE clear", tc.name, rn.mxcsr)
@@ -95,8 +95,8 @@ func TestConvertCvtInexact(t *testing.T) {
 // conversion is not also inexact).
 func TestConvertCvtt32OutOfRangeFlags(t *testing.T) {
 	ri, rn := mxcsrRun(t, "f2 0f 2c c0", func(r *registers) {
-		r.ymm[0] = [32]byte{}
-		le.PutUint64(r.ymm[0][:], 0x41e65a0bc0100000) // 3000000000.5
+		r.zmm[0] = [64]byte{}
+		le.PutUint64(r.zmm[0][:], 0x41e65a0bc0100000) // 3000000000.5
 	})
 	t.Logf("eax %#x / %#x; MXCSR status translator %#x, interpreter %#x", rn.gpr[0], ri.gpr[0], rn.mxcsr&0x3f, ri.mxcsr&0x3f)
 	if rn.mxcsr&0x3f != 1 {
@@ -111,11 +111,11 @@ func TestConvertInt32Bounds(t *testing.T) {
 		-2147483648, -2147483648.5, -2147483649, 1e300, -1e300, 0.5, -0.5, 1.5, 2.5} {
 		for _, code := range []string{"f2 0f 2c c0", "f2 0f 2d c0", "f3 0f 2c c0", "f3 0f 2d c0"} {
 			ri, rn := mxcsrRun(t, code, func(r *registers) {
-				r.ymm[0] = [32]byte{}
+				r.zmm[0] = [64]byte{}
 				if code[1] == '2' {
-					le.PutUint64(r.ymm[0][:], math.Float64bits(v))
+					le.PutUint64(r.zmm[0][:], math.Float64bits(v))
 				} else {
-					le.PutUint32(r.ymm[0][:], math.Float32bits(float32(v)))
+					le.PutUint32(r.zmm[0][:], math.Float32bits(float32(v)))
 				}
 			})
 			if uint32(ri.gpr[0]) != uint32(rn.gpr[0]) || ri.mxcsr&1 != rn.mxcsr&1 {
@@ -185,9 +185,9 @@ func featureRun(t *testing.T, rc featureCase) (problems []string) {
 						s += fmt.Sprintf("\n  r%d: %#x, interpreter %#x", g, rn.gpr[g], ri.gpr[g])
 					}
 				}
-				for x := range ri.ymm {
-					if ri.ymm[x] != rn.ymm[x] {
-						s += fmt.Sprintf("\n  xmm%d: %x, interpreter %x", x, rn.ymm[x][:16], ri.ymm[x][:16])
+				for x := range ri.zmm {
+					if ri.zmm[x] != rn.zmm[x] {
+						s += fmt.Sprintf("\n  xmm%d: %x, interpreter %x", x, rn.zmm[x][:16], ri.zmm[x][:16])
 					}
 				}
 				problems = append(problems, s)
@@ -255,9 +255,9 @@ func TestConvertRoundingModes(t *testing.T) {
 					name: "entry", code: `f2 0f 2d c0  f2 48 0f 2d c8  f3 0f 2d d1`,
 					setup: func(r *registers) {
 						r.mxcsr = 0x1f80 | rc<<13
-						r.ymm[0], r.ymm[1] = [32]byte{}, [32]byte{}
-						le.PutUint64(r.ymm[0][:], v)
-						le.PutUint32(r.ymm[1][:], 0x3fc00000) // 1.5f
+						r.zmm[0], r.zmm[1] = [64]byte{}, [64]byte{}
+						le.PutUint64(r.zmm[0][:], v)
+						le.PutUint32(r.zmm[1][:], 0x3fc00000) // 1.5f
 					},
 					features: f,
 				}
@@ -269,8 +269,8 @@ func TestConvertRoundingModes(t *testing.T) {
 				// does not keep.
 				rcase.code = `c7 02 80 1f 00 00  81 0a ` + rcBytes[rc] + ` 00 00  0f ae 12  f2 0f 2d c0  f2 48 0f 2d c8  0f ae 5a 04  80 62 04 df`
 				rcase.setup = func(r *registers) {
-					r.ymm[0] = [32]byte{}
-					le.PutUint64(r.ymm[0][:], v)
+					r.zmm[0] = [64]byte{}
+					le.PutUint64(r.zmm[0][:], v)
 				}
 				if p := featureRun(t, rcase); len(p) > 0 {
 					t.Errorf("ldmxcsr rc %d value %#x features %d: %s", rc, v, f, strings.Join(p, "\n"))

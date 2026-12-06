@@ -1069,6 +1069,8 @@ func (t *translator) translateOne(ti *tinst) (ok, end bool) {
 		return t.vex(ti), false
 	case kAVX:
 		return t.avx(ti), false
+	case kEVEX:
+		return t.avx512(ti), false
 	case kDiv:
 		return t.div(ti), false
 	case kLea:

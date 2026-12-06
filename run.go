@@ -799,7 +799,7 @@ func Run(parent context.Context, c Config) error {
 	if !ok {
 		return errors.New("kernel does not export kw_abi_version")
 	}
-	if v, err := inst.NewTask().Call(version); err != nil || (v != 4 && v != 6) {
+	if v, err := inst.NewTask().Call(version); err != nil || v != 7 {
 		return fmt.Errorf("unsupported guest CPU ABI %d (%v)", uint32(v), err)
 	}
 	m.irq, first.fork = irq, fork

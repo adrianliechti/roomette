@@ -95,6 +95,14 @@ func hostOK() bool {
 // (classifyAVX).
 func hostYMM() bool { return SupportedISA&isaAVX != 0 && cpu.X86.HasAVX }
 
+// hostZMM reports whether the guest's ZMM and opmask registers are the
+// host's while translated code runs: whether the guest may have AVX-512
+// and the host has all of it that the guest may (classifyEVEX).
+func hostZMM() bool {
+	return SupportedISA&isaAVX512F != 0 && hostYMM() && cpu.X86.HasAVX512F && cpu.X86.HasAVX512DQ &&
+		cpu.X86.HasAVX512CD && cpu.X86.HasAVX512BW && cpu.X86.HasAVX512VL
+}
+
 // patch makes the jump at site go to target.
 func (e *engine) patch(site, target uintptr) {
 	i := int(site - e.codeBase)
@@ -112,16 +120,30 @@ func (e *engine) emitStubs() {
 	a.mxcsr(3, slot(slotHostMX))
 	a.mxcsr(2, slot(slotMX))
 	a.mov(true, hA, slot(slotRegs))
-	ymm := hostYMM()
+	ymm, zmm := hostYMM(), hostZMM()
 	var dirty, done int
-	if ymm {
+	switch {
+	case zmm:
+		// The same of the upper parts of ZMM0 to ZMM15, which the
+		// guest's VEX instructions clear: all sixteen ORed into ZMM16,
+		// and its quadwords that are not zero in K1, which must have
+		// none but the two of the XMM registers.
+		a.movdqz(0x6f, 16, xm(hA, frameXMM))
+		for i := range uint8(15) {
+			a.evexIns(1, 1, true, 16, 16, xm(hA, frameXMM+64*int32(i+1)), 0xeb) // vporq
+		}
+		a.evexIns(2, 1, true, 16, 1, xr(16), 0x27) // vptestmq k1, zmm16, zmm16
+		a.raw(0xc5, 0xf8, 0x93, 0xc1)              // kmovw eax, k1
+		a.raw(0xa8, 0xfc)                          // test al, 0xfc
+		dirty = a.jcc(ccNE)
+	case ymm:
 		// The upper halves of the guest's YMM registers are loaded only
 		// if one of them is not zero: on Intel's processors an SSE
 		// instruction is slower while they are in use.
 		a.mov(true, hB, xm(hA, frameXMM+16))
 		for i := range int32(32) {
 			if i > 0 {
-				a.alu(aluOr, true, hB, xm(hA, frameXMM+32*(i/2)+16+8*(i%2)))
+				a.alu(aluOr, true, hB, xm(hA, frameXMM+64*(i/2)+16+8*(i%2)))
 			}
 		}
 		dirty = a.jcc(ccNE)
@@ -130,15 +152,27 @@ func (e *engine) emitStubs() {
 		a.raw(0xc5, 0xf8, 0x77) // vzeroupper: the guest's code is SSE
 	}
 	for i := range uint8(16) {
-		a.movdq(0x6f, i, xm(hA, frameXMM+32*int32(i)))
+		a.movdq(0x6f, i, xm(hA, frameXMM+64*int32(i)))
 	}
 	if ymm {
 		done = a.jmp()
 		a.bind(dirty)
 		for i := range uint8(16) {
-			a.movdqy(0x6f, i, xm(hA, frameXMM+32*int32(i)))
+			if zmm {
+				a.movdqz(0x6f, i, xm(hA, frameXMM+64*int32(i)))
+			} else {
+				a.movdqy(0x6f, i, xm(hA, frameXMM+64*int32(i)))
+			}
 		}
 		a.bind(done)
+	}
+	if zmm {
+		for i := range uint8(16) {
+			a.movdqz(0x6f, 16+i, xm(hA, frameXMM+64*int32(16+i)))
+		}
+		for i := range uint8(8) {
+			a.kmov(0x90, i, xm(hA, frameK+8*int32(i)))
+		}
 	}
 	a.mov(false, hRAX, slot(slotFlags))
 	a.loadFlags()
@@ -163,10 +197,21 @@ func (e *engine) emitStubs() {
 	a.saveFlags()
 	a.movTo(false, slot(slotFlags), hRAX)
 	for i := range uint8(16) {
-		if ymm {
-			a.movdqy(0x7f, i, xm(hA, frameXMM+32*int32(i)))
-		} else {
-			a.movdq(0x7f, i, xm(hA, frameXMM+32*int32(i)))
+		switch {
+		case zmm:
+			a.movdqz(0x7f, i, xm(hA, frameXMM+64*int32(i)))
+		case ymm:
+			a.movdqy(0x7f, i, xm(hA, frameXMM+64*int32(i)))
+		default:
+			a.movdq(0x7f, i, xm(hA, frameXMM+64*int32(i)))
+		}
+	}
+	if zmm {
+		for i := range uint8(16) {
+			a.movdqz(0x7f, 16+i, xm(hA, frameXMM+64*int32(16+i)))
+		}
+		for i := range uint8(8) {
+			a.kmov(0x91, i, xm(hA, frameK+8*int32(i)))
 		}
 	}
 	if ymm {
@@ -191,8 +236,27 @@ func (st *state) own() {}
 // hostUsable reports whether translated code can run with the task's
 // control of floating point: it runs with the guest's own MXCSR. A guest
 // that is offered AVX runs its VEX instructions on the host: they need the
-// kernel to have enabled them in XCR0, as it does.
-func hostUsable(r *registers) bool { return SupportedISA&isaAVX == 0 || r.xcr0&6 == 6 }
+// kernel to have enabled them in XCR0, as it does. A guest that is offered
+// AVX-512 on a host without it runs here only while the upper halves of
+// ZMM0 to ZMM15 are zeros, as its VEX instructions leave them: the host's
+// YMM registers have no room for them.
+func hostUsable(r *registers) bool {
+	if SupportedISA&isaAVX == 0 {
+		return true
+	}
+	if r.xcr0&6 != 6 {
+		return false
+	}
+	if SupportedISA&isaAVX512F == 0 || !hostYMM() || hostZMM() {
+		return true
+	}
+	for i := range 16 {
+		if [32]byte(r.zmm[i][32:]) != [32]byte{} {
+			return false
+		}
+	}
+	return true
+}
 
 // missAt says which access exit d left for: its place in the table and the
 // guest address. Translated code leaves the place in hB and the address in

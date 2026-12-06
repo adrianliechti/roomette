@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define KW_ABI_VERSION 6
+#define KW_ABI_VERSION 7
 
 /*
  * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
@@ -271,11 +271,14 @@ struct kw_x64_regs {
 	uint64_t fpu_rip;
 	uint64_t fpu_rdp;
 	struct kw_x64_st st[8];
-	uint64_t ymm[16][4] __attribute__((aligned(32)));
+	/* ZMM0-31; XMMn and YMMn are the low 16 and 32 bytes of ZMMn. */
+	uint64_t zmm[32][8] __attribute__((aligned(64)));
+	/* The opmask registers k0-k7 of AVX-512. */
+	uint64_t k[8];
 	/* MOV/POP SS and LSS inhibit interrupts/debug traps until the next instruction. */
 	uint64_t interrupt_shadow;
-	uint64_t _debug_pad[3];
-} __attribute__((aligned(32)));
+	uint64_t _debug_pad[7];
+} __attribute__((aligned(64)));
 
 /* x86 KW_EV_SYSCALL: ev.insn is how it was entered. */
 #define KW_SYSCALL_64       0
@@ -332,6 +335,11 @@ uint64_t kw_x64_load_segment(struct kw_x64_regs *regs, uint32_t segment, uint32_
 #define KW_X64_ISA_XSAVEC    (1ULL << 22)
 #define KW_X64_ISA_FSGSBASE  (1ULL << 23)
 #define KW_X64_ISA_IA32      (1ULL << 24)
+#define KW_X64_ISA_AVX512F   (1ULL << 25)
+#define KW_X64_ISA_AVX512DQ  (1ULL << 26)
+#define KW_X64_ISA_AVX512CD  (1ULL << 27)
+#define KW_X64_ISA_AVX512BW  (1ULL << 28)
+#define KW_X64_ISA_AVX512VL  (1ULL << 29)
 
 /* The KW_X64_ISA_* features this build implements (0: no x86 front end),
  * and their enabled set, as kw_isa_supported() and kw_set_isa() for A64. */

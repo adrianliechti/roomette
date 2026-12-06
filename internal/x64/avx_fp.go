@@ -111,7 +111,7 @@ func (c *CPU) vexConvert() bool {
 	}
 	_, dsize, _ := VectorReg(a[0])
 	ssize := c.vexSize(a[1])
-	var out ymm
+	var out vec
 	var status uint32
 	switch i.Op {
 	case x.VCVTPS2PD:

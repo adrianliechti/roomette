@@ -67,8 +67,8 @@ func TestVEXDecode(t *testing.T) {
 		{"c4e47858c1", "map 4"},
 		{"c4e279dcc1", "VAESENC, which x86-64-v3 does not have"},
 		{"c4e2795000", "VPDPBUSD, which x86-64-v3 does not have"},
-		{"c5fc41c1", "KANDW, which x86-64-v3 does not have"},
-		{"62f17c4858c1", "EVEX"},
+		{"c5f841c1", "KANDW of 128 bits"},
+		{"c578904101", "KMOVW from memory with VEX.R"},
 	} {
 		b, _ := hex.DecodeString(tc.hex)
 		if i, err := Decode(b); err == nil && i.Op != 0 {

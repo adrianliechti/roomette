@@ -31,12 +31,25 @@ type parsed struct {
 	vex   bool
 	vvvv  uint8 // the register that the prefix names
 	vexLP uint8 // its length bit and the two bits that stand for a prefix
+
+	// An EVEX prefix: rex and esc as for VEX, and the prefix's P1 and P2
+	// (EVEX.W, vvvv and the implied prefix; EVEX.z, L'L, EVEX.b, V' and
+	// the opmask), which the translator writes again as they are. hi has
+	// the registers' fifth bits: of ModRM.reg (R') and of ModRM.rm (X).
+	evex   bool
+	p1, p2 byte
+	hi     uint8
 }
 
 // regField and rmField are the register numbers of the two fields, with the
 // bits that REX adds.
 func (p *parsed) regField() uint8 { return p.reg | p.rex&4<<1 }
 func (p *parsed) rmField() uint8  { return p.rm | p.rex&1<<3 }
+
+// evexReg and evexRM are the vector registers of the two fields of an
+// instruction with EVEX, 0 to 31.
+func (p *parsed) evexReg() uint8 { return p.regField() | p.hi&1<<4 }
+func (p *parsed) evexRM() uint8  { return p.rmField() | p.hi&2<<3 }
 
 // Opcodes of the one-byte map and of the 0f map that have no ModRM byte.
 // Every opcode of the other two maps has one.
@@ -61,8 +74,8 @@ var noModRM = func() (t [2][256]bool) {
 }()
 
 // parse lays out an instruction that x86asm found to be n bytes long. It
-// refuses what the translator never writes again: EVEX, a REX prefix that
-// is not the last one, and prefixes in numbers that make an instruction
+// refuses what the translator never writes again: a REX prefix that is not
+// the last one, and prefixes in numbers that make an instruction
 // ambiguous.
 func parse(b []byte, n int) (p parsed, ok bool) {
 	p.b = b[:n]
@@ -98,7 +111,17 @@ prefixes:
 	p.op0 = i
 	switch b[i] {
 	case 0x62:
-		return p, false
+		if p.opsize || p.lock || p.rep != 0 || p.rex != 0 || i+5 >= n {
+			return p, false
+		}
+		p0 := b[i+1]
+		p.evex, p.esc = true, p0&7
+		p.p1, p.p2 = b[i+2], b[i+3]
+		p.rex = 0x40 | ^p0>>5&7 | p.p1>>4&8
+		p.hi = ^p0>>4&1 | ^p0>>5&2
+		p.vvvv = ^p.p1>>3&15 | ^p.p2&8<<1
+		i += 4
+		p.op0 = i
 	case 0xc4:
 		if p.opsize || p.lock || p.rep != 0 || p.rex != 0 || i+3 >= n {
 			return p, false
@@ -140,7 +163,7 @@ prefixes:
 	i++
 	p.opEnd = i
 	p.index, p.base = noReg, noReg
-	if p.esc < 2 && noModRM[p.esc][p.op] {
+	if !p.evex && p.esc < 2 && noModRM[p.esc][p.op] {
 		p.imm = i
 		return p, true
 	}

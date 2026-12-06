@@ -1,8 +1,8 @@
 # The Linux patches
 
-Linux 7.3.7 with the 23 patches of [`series`](series), which the build applies in that order with `git am`. This page says what each one does, why Roomette needs it and what could take its place, and then what the port itself consists of. The scripts and the helper that run in the guest, and the build's own files, are in [the build's README](../../README.md).
+Linux 7.3.7 with the 24 patches of [`series`](series), which the build applies in that order with `git am`. This page says what each one does, why Roomette needs it and what could take its place, and then what the port itself consists of. The scripts and the helper that run in the guest, and the build's own files, are in [the build's README](../../README.md).
 
-Eleven patches are the port and Roomette's changes to it; twelve touch the rest of the kernel. Outside `arch/wasm` the series adds one file, `mm/vmalloc-flat.c`, and 515 lines to 20 files that Linux has.
+Twelve patches are the port and Roomette's changes to it; twelve touch the rest of the kernel. Outside `arch/wasm` the series adds one file, `mm/vmalloc-flat.c`, and 515 lines to 20 files that Linux has.
 
 ## Patches
 
@@ -53,10 +53,11 @@ Eleven patches are the port and Roomette's changes to it; twelve touch the rest 
 | `wasm: the host's devices are virtio-mmio devices` | +117, −4 | The accessors of I/O memory (`readl()` and the rest) call the host for an address from `WASM_MMIO_BASE` (1 TiB) on, above any guest's memory, and a platform device "virtio-mmio" for each of the host's devices there. Their interrupt takes the edge flow, on whichever CPU the host raises it. | The stock virtio-mmio driver is the transport of every device. | `kwvirtio`, a transport of the port's own in `drivers/virtio` with nine imports, 515 lines with the patch that let every CPU call it. |
 | `wasm: build with LLVM 23` | +6, −1 | Defines the port's hook for the return to user mode (`arch_exit_to_user_mode_schedule()`) as a static inline function, as the other architectures do. | Clang 23 refuses the macro that named a function of the port's: a static declaration of a function with an external one. | LLVM 22. |
 | `wasm: arm64 tasks have SVE` | +286, −48 | SVE with vectors of 16 bytes when the host offers it (`KW_ISA_SVE`): `sve` and `svebf16` in `AT_HWCAP`, `AT_HWCAP2` and `/proc/cpuinfo`, P0 to P15 and FFR in `struct kw_regs`, zero after a system call, an SVE record in signal frames that `rt_sigreturn` takes back, `PR_SVE_SET_VL` and `PR_SVE_GET_VL`, and `NT_ARM_SVE` for `ptrace`, all in arm64's formats. | Programs built for SVE, with `ROOMETTE_A64_SVE=1`. | Nothing: without it SVE is an illegal instruction. |
+| `wasm: x86-64 tasks have AVX-512 state` | +221, −130 | An x86-64 task has ZMM0-31 and the opmask registers, and XCR0 enables their state where the host offers AVX-512. Signal frames and `NT_X86_XSTATE` hold the XSAVE image in the standard format with its components; `/proc/cpuinfo` lists the five extensions. | x86-64-v4 programs (`ROOMETTE_X64_LEVEL=v4`). | The 16 YMM registers alone, and no x86-64-v4. |
 
 ## What the series no longer has
 
-The series had 33 patches when Roomette took over the port, and 25 before the round that made it 21; the virtio console made it 22, with less of the port, and virtio-mmio kept it at 22, with LLVM 23's fix. [The build's README](../../README.md#port-history) has the history; in short:
+The series had 33 patches when Roomette took over the port, and 25 before the round that made it 21; the virtio console made it 22, with less of the port, and virtio-mmio kept it at 22, with LLVM 23's fix; SVE made it 23 and AVX-512 24. [The build's README](../../README.md#port-history) has the history; in short:
 
 | Gone | In its place |
 | --- | --- |

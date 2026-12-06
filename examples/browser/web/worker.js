@@ -566,7 +566,7 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
   const ex = instance.exports;
   irqWord = num(ex.wasm_host_irqs.value);
   const abi = ex.kw_abi_version();
-  if (abi !== 4 && abi !== 6 && abi !== 4n && abi !== 6n) throw new Error(`unsupported guest CPU ABI ${abi}`);
+  if (abi !== 7 && abi !== 7n) throw new Error(`unsupported guest CPU ABI ${abi}`);
   fork = WebAssembly.promising(ex.ret_from_fork);
   WebAssembly.promising(ex._start)().catch(report);
 }

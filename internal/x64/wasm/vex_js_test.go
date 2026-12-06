@@ -302,7 +302,7 @@ func vexImage(r *rand.Rand, code []byte) []byte {
 	for k := range 8 {
 		single := r.Intn(2) == 0
 		for e := 4; e < 8; e++ {
-			at := xtRegs + xrYMM + 32*k + 4*e
+			at := xtRegs + ymmOff(k) + 4*uint32(e)
 			f := xtFloats[r.Intn(len(xtFloats))]
 			if r.Intn(3) == 0 {
 				f = (2*r.Float64() - 1) * math.Ldexp(1, r.Intn(60)-30)

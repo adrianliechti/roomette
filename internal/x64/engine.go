@@ -341,10 +341,12 @@ func (e *engine) install(b []byte) uintptr {
 	return uintptr(unsafe.Pointer(&p[0]))
 }
 
-// Where the register frame has the general registers and the XMM registers.
+// Where the register frame has the general registers, the vector registers
+// and the opmask registers.
 const (
 	frameGPR = 0
 	frameXMM = 448
+	frameK   = 2496
 )
 
 // reset forgets every block.

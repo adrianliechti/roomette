@@ -20,7 +20,7 @@ func (c *CPU) getVector(a x.Arg, n int) (v vector, ok bool) {
 	switch t := a.(type) {
 	case x.Reg:
 		if t >= x.X0 && t <= x.X15 {
-			copy(v[:], c.r.ymm[t-x.X0][:n])
+			copy(v[:], c.r.zmm[t-x.X0][:n])
 			return v, true
 		}
 		if t >= x.M0 && t <= x.M7 {
@@ -61,7 +61,7 @@ func (c *CPU) putVector(a x.Arg, v vector, n int) bool {
 	switch t := a.(type) {
 	case x.Reg:
 		if t >= x.X0 && t <= x.X15 {
-			copy(c.r.ymm[t-x.X0][:n], v[:n])
+			copy(c.r.zmm[t-x.X0][:n], v[:n])
 			return true
 		}
 		if t >= x.M0 && t <= x.M7 {

@@ -15,19 +15,22 @@ import (
 // memory at any alignment, but for the moves that say aligned (MOVAPS,
 // MOVAPD, MOVDQA and the non-temporal ones), which want the operand's own.
 
-// ymm is a value of a VEX operand. One of 128 bits is in the low half.
-type ymm [32]byte
+// vec is a value of a VEX or EVEX operand, of 64 bytes at most: one of
+// fewer is in the low bytes.
+type vec [64]byte
 
-// VectorReg is the number of the XMM or YMM register that a names, and its
-// size in bytes.
+// VectorReg is the number of the XMM, YMM or ZMM register that a names,
+// and its size in bytes.
 func VectorReg(a x.Arg) (n, size int, ok bool) {
 	r, isReg := a.(x.Reg)
 	switch {
 	case !isReg:
-	case r >= x.X0 && r <= x.X15:
+	case r >= x.X0 && r <= x.X31:
 		return int(r - x.X0), 16, true
-	case r >= x.Y0 && r <= x.Y15:
+	case r >= x.Y0 && r <= x.Y31:
 		return int(r - x.Y0), 32, true
+	case r >= x.Z0 && r <= x.Z31:
+		return int(r - x.Z0), 64, true
 	}
 	return 0, 0, false
 }
@@ -42,21 +45,27 @@ func (c *CPU) VEXEnabled(i *x.Inst) bool {
 		return c.isa&isaFMA != 0
 	case vexF16C:
 		return c.isa&isaF16C != 0
+	case vexAVX512F:
+		return c.isa&isaAVX512F != 0
+	case vexAVX512DQ:
+		return c.isa&isaAVX512DQ != 0
+	case vexAVX512BW:
+		return c.isa&isaAVX512BW != 0
 	}
 	return c.isa&isaAVX != 0
 }
 
-// vread reads a VEX operand into the low bytes of a ymm: a vector
-// register, the memory that the instruction says how much of, a general
-// register or a constant.
-func (c *CPU) vread(a x.Arg) (v ymm, ok bool) {
+// vread reads a VEX or EVEX operand into the low bytes of a vec: a vector
+// register, the memory that the instruction says how much of (evexLoad for
+// EVEX), a general register or a constant.
+func (c *CPU) vread(a x.Arg) (v vec, ok bool) {
 	if c.event != running {
 		return v, false
 	}
 	switch t := a.(type) {
 	case x.Reg:
 		if n, size, ok := VectorReg(t); ok {
-			copy(v[:size], c.r.ymm[n][:size])
+			copy(v[:size], c.r.zmm[n][:size])
 			return v, true
 		}
 		if _, w, _ := RegInfo(t); w != 0 {
@@ -64,8 +73,11 @@ func (c *CPU) vread(a x.Arg) (v ymm, ok bool) {
 			return v, true
 		}
 	case x.Mem:
+		if IsEVEX(c.inst) {
+			return c.evexLoad(t)
+		}
 		n := c.inst.MemBytes
-		return v, n <= 32 && c.transfer(c.address(t, true), v[:n], false)
+		return v, n <= 64 && c.transfer(c.address(t, true), v[:n], false)
 	case x.Imm:
 		v[0] = byte(t)
 		return v, true
@@ -82,20 +94,22 @@ func (c *CPU) aligned(a x.Arg) bool {
 	return true
 }
 
-// vwrite writes v to a VEX operand: all of a YMM register, the low half of
-// one for its XMM register and zeros above, as much memory as the
-// instruction says, or a general register.
-func (c *CPU) vwrite(a x.Arg, v ymm) bool {
+// vwrite writes v to a VEX or EVEX operand: a vector register and zeros
+// above it in its ZMM register, as much memory as the instruction says, or
+// a general register. An EVEX instruction writes the elements that its
+// opmask selects (evexStore).
+func (c *CPU) vwrite(a x.Arg, v vec) bool {
 	if c.event != running {
 		return true
+	}
+	if IsEVEX(c.inst) {
+		return c.evexStore(a, v)
 	}
 	switch t := a.(type) {
 	case x.Reg:
 		if n, size, ok := VectorReg(t); ok {
-			c.r.ymm[n] = [32]byte(v)
-			if size == 16 {
-				clear(c.r.ymm[n][16:])
-			}
+			copy(c.r.zmm[n][:size], v[:size])
+			clear(c.r.zmm[n][size:])
 			return true
 		}
 		if _, w, _ := RegInfo(t); w != 0 {
@@ -226,7 +240,7 @@ var vexOwnSet = func() map[x.Op]bool {
 // are but for the flags, which are op's. The exceptions of floating point
 // that the lanes find are raised together: ok is false if one of them is
 // not masked, or if op is no instruction here.
-func (c *CPU) sse(op x.Op, lanes int, d, s, m *ymm, imm func(lane int) x.Arg, alone bool) (out ymm, ok bool) {
+func (c *CPU) sse(op x.Op, lanes int, d, s, m *vec, imm func(lane int) x.Arg, alone bool) (out vec, ok bool) {
 	saved, inst, isa := c.r, c.inst, c.isa
 	t := &c.lane
 	t.mxcsr, t.flags, t.rip, t.xcr0 = saved.mxcsr, saved.flags, saved.rip, saved.xcr0
@@ -235,10 +249,10 @@ func (c *CPU) sse(op x.Op, lanes int, d, s, m *ymm, imm func(lane int) x.Arg, al
 	c.collect, c.collected = true, 0
 	ok = true
 	for k := range lanes {
-		copy(t.ymm[1][:16], d[16*k:])
-		copy(t.ymm[2][:16], s[16*k:])
+		copy(t.zmm[1][:16], d[16*k:])
+		copy(t.zmm[2][:16], s[16*k:])
 		if m != nil {
-			copy(t.ymm[0][:16], m[16*k:])
+			copy(t.zmm[0][:16], m[16*k:])
 		}
 		args := &c.laneInst.Args
 		switch {
@@ -251,7 +265,7 @@ func (c *CPU) sse(op x.Op, lanes int, d, s, m *ymm, imm func(lane int) x.Arg, al
 			ok = false
 			break
 		}
-		copy(out[16*k:], t.ymm[1][:16])
+		copy(out[16*k:], t.zmm[1][:16])
 	}
 	c.r, c.inst, c.isa, c.collect = saved, inst, isa, false
 	if !ok {
@@ -275,8 +289,8 @@ func (c *CPU) vexLanes(f SSEForm) bool {
 	a := i.Args
 	_, size, _ := VectorReg(a[0])
 	lanes := size / 16
-	var d, s, m ymm
-	var mask *ymm
+	var d, s, m vec
+	var mask *vec
 	var ok bool
 	last := a[2]
 	_, constant := a[2].(x.Imm)
@@ -304,9 +318,11 @@ func (c *CPU) vexLanes(f SSEForm) bool {
 		if ok {
 			s, ok = c.vread(a[2])
 		}
-		if lanes == 2 && c.vexSize(a[2]) == 16 {
-			// A count in an XMM register shifts both lanes.
-			copy(s[16:], s[:16])
+		if c.vexSize(a[2]) == 16 {
+			// A count in an XMM register shifts every lane.
+			for k := 1; k < lanes; k++ {
+				copy(s[16*k:], s[:16])
+			}
 		}
 		last = a[3]
 	}
@@ -333,20 +349,32 @@ func (c *CPU) vexLanes(f SSEForm) bool {
 // avx runs a VEX instruction, or reports that it has none such.
 func (c *CPU) avx() bool {
 	i := c.inst
+	if vexFeature(i) >= vexAVX512F {
+		return c.opmask()
+	}
 	if !c.VEXEnabled(i) || c.r.xcr0&6 != 6 {
 		return false
 	}
+	return c.vexRun()
+}
+
+// vexRun runs an instruction of AVX or AVX2, or one of AVX-512 that
+// computes as such.
+func (c *CPU) vexRun() bool {
+	i := c.inst
 	a, b, d := i.Args[0], i.Args[1], i.Args[2]
 	if f, ok := VEXSSE[i.Op]; ok {
 		return c.vexLanes(f)
 	}
 	switch i.Op {
 	case x.VZEROUPPER:
-		for k := range c.r.ymm {
-			clear(c.r.ymm[k][16:])
+		for k := range 16 {
+			clear(c.r.zmm[k][16:])
 		}
 	case x.VZEROALL:
-		c.r.ymm = [16][32]byte{}
+		for k := range 16 {
+			c.r.zmm[k] = [64]byte{}
+		}
 	case x.VMOVAPS, x.VMOVAPD, x.VMOVDQA, x.VMOVNTPS, x.VMOVNTPD, x.VMOVNTDQ, x.VMOVNTDQA:
 		if !c.aligned(a) || !c.aligned(b) {
 			return true
@@ -388,7 +416,7 @@ func (c *CPU) avx() bool {
 			return false
 		}
 		clear(v[n:])
-		if _, vec, _ := VectorReg(a); vec == 0 {
+		if _, size, _ := VectorReg(a); size == 0 {
 			if _, mem := a.(x.Mem); !mem {
 				return c.write(a, n, le.Uint64(v[:]))
 			}
@@ -402,7 +430,7 @@ func (c *CPU) avx() bool {
 		}
 		k := int(byte(c.read(d, 1))) & (16/n - 1)
 		if _, mem := a.(x.Mem); mem {
-			var out ymm
+			var out vec
 			copy(out[:n], v[k*n:])
 			return c.vwrite(a, out)
 		}
@@ -492,7 +520,7 @@ func (c *CPU) avx() bool {
 		ok := c.pcmpstr()
 		c.inst = i
 		if ok && c.event == running && (i.Op == x.VPCMPESTRM || i.Op == x.VPCMPISTRM) {
-			clear(c.r.ymm[0][16:])
+			clear(c.r.zmm[0][16:])
 		}
 		return ok
 	case x.VLDMXCSR:
@@ -589,7 +617,7 @@ func (c *CPU) vexWiden() bool {
 	default:
 		sign = false
 	}
-	var out ymm
+	var out vec
 	_, size, _ := VectorReg(i.Args[0])
 	for j := 0; j < size/to; j++ {
 		v := lane(s[j*from:], from)

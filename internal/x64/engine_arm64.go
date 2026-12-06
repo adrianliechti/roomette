@@ -134,7 +134,7 @@ func (e *engine) emitStubs() {
 	a.store(8, 30, hSt, slot(slotLR))
 	a.load(8, hB, hSt, slot(slotRegs))
 	for i := range uint32(16) {
-		a.loadq(i, hB, frameXMM+32*int(i))
+		a.loadq(i, hB, frameXMM+64*int(i))
 	}
 	a.load(8, hA, hSt, slot(slotNZCV))
 	a.msrNZCV(hA)
@@ -159,7 +159,7 @@ func (e *engine) emitStubs() {
 		a.pair(false, g, g+1, hB, frameGPR+8*int(g))
 	}
 	for i := range uint32(16) {
-		a.storeq(i, hB, frameXMM+32*int(i))
+		a.storeq(i, hB, frameXMM+64*int(i))
 	}
 	a.mrsNZCV(hA)
 	a.store(8, hA, hSt, slot(slotNZCV))

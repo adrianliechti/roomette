@@ -33,7 +33,7 @@ const (
 )
 
 // upperAt is where the frame has the upper half of YMM register n.
-func upperAt(n uint32) int { return frameXMM + 32*int(n) + 16 }
+func upperAt(n uint32) int { return frameXMM + 64*int(n) + 16 }
 
 // vecOf returns the number of an XMM or YMM register, and whether it is a
 // YMM register.
@@ -52,12 +52,19 @@ func vecOf(a x.Arg) (n uint32, wide, ok bool) {
 // frame puts the address of the task's register frame in hT2.
 func (t *translator) frame() { t.load(8, hT2, hSt, 8*slotRegs) }
 
-// upper loads or stores the upper half of YMM register n through hT2.
+// upper loads or stores the upper half of YMM register n through hT2. A
+// store is of a VEX instruction, which also clears the rest of the ZMM
+// register where the guest may have AVX-512.
 func (t *translator) upper(load bool, v, n uint32) {
 	if load {
 		t.loadq(v, hT2, upperAt(n))
-	} else {
-		t.storeq(v, hT2, upperAt(n))
+		return
+	}
+	t.storeq(v, hT2, upperAt(n))
+	if SupportedISA&isaAVX512F != 0 {
+		for k := range 4 {
+			t.store(8, 31, hT2, upperAt(n)+16+8*k) // XZR
+		}
 	}
 }
 

@@ -44,6 +44,7 @@ func (t *xwtr) avx() bool {
 			c.LocalGet(xlRegs)
 			c.V128Const(zero)
 			c.V128Store(0, ymmOff(n)+16)
+			t.clearZMM(n)
 		}
 		return true
 	}
@@ -88,6 +89,7 @@ func (t *xwtr) avx() bool {
 			c.V128Const(zero)
 		}
 		c.V128Store(0, ymmOff(d)+16)
+		t.clearZMM(d)
 		return true
 	}
 	m, isMem := a.(x.Mem)
@@ -178,6 +180,7 @@ func (t *xwtr) vexWrite(a x.Arg, lo, hi uint32) bool {
 			c.V128Const([16]byte{})
 		}
 		c.V128Store(0, ymmOff(n)+16)
+		t.clearZMM(n)
 		return true
 	}
 	m, isMem := a.(x.Mem)

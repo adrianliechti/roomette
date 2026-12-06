@@ -175,8 +175,10 @@ CONFIG_PRINTK_TIME=y
 # clang's wasm backend gives every variadic call its own 16-byte stack slot
 # for the argument buffer and never shares them, so a function with many
 # printf calls (snmp_seq_show: 129 after unrolling, 2304 bytes) passes the
-# 64-bit default of 2048. No other function here reaches 1024.
-CONFIG_FRAME_WARN=3072
+# 64-bit default of 2048. The interrupts that irq.c takes in the kernel
+# build a struct pt_regs on the stack, 3.5 KiB with the AVX-512 registers
+# of an x86-64 task. No other function here reaches 1024.
+CONFIG_FRAME_WARN=4096
 # /proc/sysrq-trigger, e.g. 'w' to list blocked tasks when the guest hangs
 CONFIG_MAGIC_SYSRQ=y
 # CONFIG_SECTION_MISMATCH_WARN_ONLY is not set

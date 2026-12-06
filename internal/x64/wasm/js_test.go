@@ -781,13 +781,17 @@ func xRandomImage(r *rand.Rand, code []byte) []byte {
 	le.PutUint64(m.RAM[xtRegs+xrFS:], xtData+0x400)
 	le.PutUint64(m.RAM[xtRegs+xrXCR0:], 7)
 	le.PutUint32(m.RAM[xtRegs+284:], 0x1f80) // MXCSR
-	r.Read(m.RAM[xtRegs+xrYMM:][:512])
+	// The YMM registers, the low halves of the ZMM registers, whose upper
+	// halves stay zeros without AVX-512.
+	for k := range 16 {
+		r.Read(m.RAM[xtRegs+ymmOff(k):][:32])
+	}
 	// XMM0 to XMM7 have numbers, single or double, in their lanes; MXCSR
 	// is now and then not the default, or has flags.
 	for k := range 8 {
 		single := r.Intn(2) == 0
 		for e := range 4 {
-			at := xtRegs + xrYMM + 32*k + 4*e
+			at := xtRegs + ymmOff(k) + 4*uint32(e)
 			f := xtFloats[r.Intn(len(xtFloats))]
 			if r.Intn(3) == 0 {
 				f = (2*r.Float64() - 1) * math.Ldexp(1, r.Intn(60)-30)

@@ -324,10 +324,10 @@ func TestSSEExceptions(t *testing.T) {
 		c, m, r := bareCPU()
 		copy(m.page[0][:], tc.code)
 		r.rip, r.mxcsr, r.gpr[0], r.flags = 0, tc.mxcsr, tc.rax, 0x202
-		le.PutUint64(r.ymm[0][:], tc.a[0])
-		le.PutUint64(r.ymm[0][8:], tc.a[1])
-		le.PutUint64(r.ymm[1][:], tc.b[0])
-		le.PutUint64(r.ymm[1][8:], tc.b[1])
+		le.PutUint64(r.zmm[0][:], tc.a[0])
+		le.PutUint64(r.zmm[0][8:], tc.a[1])
+		le.PutUint64(r.zmm[1][:], tc.b[0])
+		le.PutUint64(r.zmm[1][8:], tc.b[1])
 		before := *r
 		ev := run(c, 1)
 		c.Close()
@@ -338,7 +338,7 @@ func TestSSEExceptions(t *testing.T) {
 			r.mxcsr = before.mxcsr
 			if ev != fpe || c.detail != 19<<32|tc.fault || *r != before {
 				t.Errorf("%s: event %d, detail %#x, rip %#x, xmm0 %x, rax %#x: want #XM with code %d and nothing changed",
-					tc.name, ev, c.detail, r.rip, r.ymm[0][:16], r.gpr[0], tc.fault)
+					tc.name, ev, c.detail, r.rip, r.zmm[0][:16], r.gpr[0], tc.fault)
 			}
 			continue
 		}
@@ -346,7 +346,7 @@ func TestSSEExceptions(t *testing.T) {
 			t.Errorf("%s: event %d at %#x", tc.name, ev, r.rip)
 			continue
 		}
-		got := [2]uint64{le.Uint64(r.ymm[0][:]), le.Uint64(r.ymm[0][8:])}
+		got := [2]uint64{le.Uint64(r.zmm[0][:]), le.Uint64(r.zmm[0][8:])}
 		switch tc.out {
 		case 'r':
 			got = [2]uint64{r.gpr[0]}
@@ -393,13 +393,13 @@ func benchmarkSSE(b *testing.B, single bool, values [16]float64) {
 	defer c.Close()
 	copy(m.page[0][:], code)
 	r.rip, r.mxcsr = 0, masked
-	for i := range r.ymm {
+	for i := range r.zmm {
 		for j := 0; j < 16; j += 8 {
 			if single {
 				f := math.Float32bits(float32(values[i]))
-				le.PutUint64(r.ymm[i][j:], pair(f, f))
+				le.PutUint64(r.zmm[i][j:], pair(f, f))
 			} else {
-				le.PutUint64(r.ymm[i][j:], math.Float64bits(values[i]))
+				le.PutUint64(r.zmm[i][j:], math.Float64bits(values[i]))
 			}
 		}
 	}

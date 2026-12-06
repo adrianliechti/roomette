@@ -50,9 +50,9 @@ func snippet(t *testing.T, at uint64, src string, rwx, undefined bool, event uin
 						t.Errorf("register %d: %#x, the interpreter's is %#x", g, rn.gpr[g], ri.gpr[g])
 					}
 				}
-				for x := range ri.ymm {
-					if ri.ymm[x] != rn.ymm[x] {
-						t.Errorf("ymm%d: %x, the interpreter's is %x", x, rn.ymm[x], ri.ymm[x])
+				for x := range ri.zmm {
+					if ri.zmm[x] != rn.zmm[x] {
+						t.Errorf("ymm%d: %x, the interpreter's is %x", x, rn.zmm[x], ri.zmm[x])
 					}
 				}
 				t.Fatalf("seed %d round %d: rip %#x flags %#x mxcsr %#x, the interpreter's are %#x %#x %#x",
