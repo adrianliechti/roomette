@@ -1,10 +1,8 @@
 package x64
 
 import (
-	"fmt"
 	"hash/crc32"
 	"math/bits"
-	"os"
 
 	x "golang.org/x/arch/x86/x86asm"
 )
@@ -50,28 +48,14 @@ const (
 	V4ISA = isaAVX512F | isaAVX512DQ | isaAVX512CD | isaAVX512BW | isaAVX512VL
 )
 
-// SupportedISA is the features that this build offers: the level that
-// ROOMETTE_X64_LEVEL names, v2, v3 or v4, and v3 without it.
-var SupportedISA = func() uint64 {
-	switch os.Getenv("ROOMETTE_X64_LEVEL") {
-	case "v2":
-		return baseISA
-	case "v4":
-		return baseISA | V3ISA | V4ISA
-	}
-	return baseISA | V3ISA
-}()
-
-// CheckLevel reports a ROOMETTE_X64_LEVEL that names no level, which
-// SupportedISA takes for none given.
-func CheckLevel() error {
-	switch level := os.Getenv("ROOMETTE_X64_LEVEL"); level {
-	case "", "v2", "v3", "v4":
-		return nil
-	default:
-		return fmt.Errorf("ROOMETTE_X64_LEVEL=%s: the levels are v2, v3 and v4", level)
-	}
-}
+// SupportedISA is the features that x86-64 guests are offered: x86-64-v3,
+// and x86-64-v4 where the host's processor has AVX-512 itself (hostV4ISA).
+// Only there does translated code run a guest's AVX-512 as it is, and only
+// there does offering it cost programs that know nothing of it nothing:
+// glibc picks its EVEX string functions for every program once it sees
+// AVX-512, and where translated code computes those with other
+// instructions they are slower than its AVX2 ones.
+var SupportedISA = baseISA | V3ISA | hostV4ISA()
 
 // isaClosure drops the features of mask whose prerequisites it lacks, as
 // the kernel does: AVX, XSAVEOPT and XSAVEC need XSAVE; FMA, F16C, AVX2 and

@@ -1,7 +1,5 @@
 package a64
 
-import "os"
-
 // Optional features beyond ARMv8.0 with FP and AdvSIMD: the KW_ISA_* bits of
 // kw_emu.h, which the kernel turns into AT_HWCAP and AT_HWCAP2.
 const (
@@ -62,15 +60,6 @@ func isaConsistent(mask uint64) uint64 {
 		if mask&r[1] == 0 {
 			mask &^= r[0]
 		}
-	}
-	return mask
-}
-
-// Offered is what of mask a host offers the kernel (cpu_set_isa): all of
-// it, but SVE with ROOMETTE_A64_SVE=0.
-func Offered(mask uint64) uint64 {
-	if os.Getenv("ROOMETTE_A64_SVE") == "0" {
-		mask &^= IsaSVE
 	}
 	return mask
 }

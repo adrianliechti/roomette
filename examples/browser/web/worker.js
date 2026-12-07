@@ -15,7 +15,7 @@
 // cpu_run and cpu_x64_run call the translators' runtimes, and the guest CPU
 // only for what those leave.
 //
-// The page sends {type: "start", memoryMiB, cmdline, jit, sve, x64} and
+// The page sends {type: "start", memoryMiB, cmdline, jit} and
 // then {type: "input", data} with what is typed; the worker sends {type:
 // "output", data} with what the console prints, and {type: "exit", code}.
 //
@@ -141,19 +141,12 @@ onmessage = async (e) => {
   }
 };
 
-async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, sve = true, x64, options = {} }) {
+async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, options = {} }) {
   if (!Number.isInteger(memoryMiB) || memoryMiB < LEAST_MIB || memoryMiB > MOST_MIB) {
     throw new Error(`memory of ${memoryMiB} MiB: it must be from ${LEAST_MIB} to ${MOST_MIB}`);
   }
-  if (x64 !== undefined && !["v2", "v3", "v4"].includes(x64)) {
-    throw new Error(`x86-64 level ${x64}: it must be v2, v3 or v4`);
-  }
-  // The guest CPU first: its main registers globalThis.roometteCPU. It
-  // reads from its environment, as the Go host does, whether AArch64
-  // guests are offered SVE and the level of x86-64.
+  // The guest CPU first: its main registers globalThis.roometteCPU.
   const go = new Go();
-  if (!sve) go.env = { ...go.env, ROOMETTE_A64_SVE: "0" };
-  if (x64) go.env = { ...go.env, ROOMETTE_X64_LEVEL: x64 };
   const cpuInst = await WebAssembly.instantiateStreaming(fetch("cpu.wasm"), go.importObject);
   go.run(cpuInst.instance);
   const cpu = globalThis.roometteCPU;

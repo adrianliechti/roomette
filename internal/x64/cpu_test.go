@@ -401,9 +401,8 @@ func TestReciprocal(t *testing.T) {
 	}
 }
 
-// TestUnimplementedVectorState: without what x86-64-v3 adds, as with
-// ROOMETTE_X64_LEVEL=v2, CPUID offers none of it and its instructions are
-// invalid.
+// TestUnimplementedVectorState: without what x86-64-v3 adds, CPUID offers
+// none of it and its instructions are invalid.
 func TestUnimplementedVectorState(t *testing.T) {
 	saved := SupportedISA
 	SupportedISA = baseISA

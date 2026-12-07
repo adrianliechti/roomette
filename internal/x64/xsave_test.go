@@ -4,9 +4,27 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+// hostISA is what guests are offered on this host. The tests start from
+// x86-64-v3 whatever the host has, and offer v4 where they mean to.
+var hostISA = SupportedISA
+
+func init() { SupportedISA = baseISA | V3ISA }
+
+// Guests are offered x86-64-v3, and x86-64-v4 on an x86-64 host with
+// AVX-512, where translated code runs it as it is.
+func TestHostLevel(t *testing.T) {
+	if want := baseISA | V3ISA | hostV4ISA(); hostISA != want {
+		t.Errorf("guests are offered %#x, want %#x", hostISA, want)
+	}
+	if hostISA&V4ISA != 0 && runtime.GOARCH != "amd64" {
+		t.Error("guests are offered x86-64-v4 on a host that does not run it as it is")
+	}
+}
 
 // withV3 offers the features of x86-64-v3 for the rest of the test, and
 // withV4 those of x86-64-v4.

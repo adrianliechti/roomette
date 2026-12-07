@@ -62,9 +62,7 @@ func TestCPUConformance(t *testing.T) {
 			}
 			for _, tier := range tiers {
 				t.Run(tier, func(t *testing.T) {
-					if tier == "x86-64-v4" {
-						offerV4(t)
-					}
+					offer(t, tier == "x86-64-v4")
 					if tier == "interpreter" {
 						t.Setenv("ROOMETTE_NATIVE", "0")
 					} else {

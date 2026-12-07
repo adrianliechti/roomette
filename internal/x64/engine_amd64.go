@@ -113,8 +113,16 @@ func hostYMM() bool { return SupportedISA&isaAVX != 0 && cpu.X86.HasAVX }
 // host's while translated code runs: whether the guest may have AVX-512
 // and the host has all of it that the guest may (classifyEVEX).
 func hostZMM() bool {
-	return SupportedISA&isaAVX512F != 0 && hostYMM() && HostAVX512 && cpu.X86.HasAVX512F && cpu.X86.HasAVX512DQ &&
-		cpu.X86.HasAVX512CD && cpu.X86.HasAVX512BW && cpu.X86.HasAVX512VL
+	return SupportedISA&isaAVX512F != 0 && hostYMM() && HostAVX512 && hostV4ISA() != 0
+}
+
+// hostV4ISA is V4ISA where the host's processor has all of it, and its
+// system keeps the state: then guests are offered it (SupportedISA).
+func hostV4ISA() uint64 {
+	if cpu.X86.HasAVX512F && cpu.X86.HasAVX512DQ && cpu.X86.HasAVX512CD && cpu.X86.HasAVX512BW && cpu.X86.HasAVX512VL {
+		return V4ISA
+	}
+	return 0
 }
 
 // HostAVX512 says whether translated code may use the host's AVX-512. Tests

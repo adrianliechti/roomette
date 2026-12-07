@@ -229,6 +229,8 @@ func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox, simd s
 			}
 			name := filepath.Base(path)
 			files[name] = program
+			// The program for x86-64-v4 fails where the guest is not
+			// offered it: on a host without AVX-512.
 			for _, w := range simdWorkloads {
 				more = append(more, workload{"simd", strings.TrimPrefix(name, "simd-") + " " + w, 0,
 					fmt.Sprintf("/%s %s > /dev/null || echo '%s %s failed'", name, w, name, w)})

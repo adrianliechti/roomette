@@ -157,7 +157,7 @@ func TestEngineMaskedISA(t *testing.T) {
 
 func TestEngineV3Disabled(t *testing.T) {
 	saved := SupportedISA
-	SupportedISA = baseISA // ROOMETTE_X64_LEVEL=v2
+	SupportedISA = baseISA // x86-64-v2
 	t.Cleanup(func() { SupportedISA = saved })
 	c, m, r := testCPU(t)
 	c.EnableNative()

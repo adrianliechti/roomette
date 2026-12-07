@@ -9,9 +9,7 @@
 // Chrome and Edge have. Add ?jit=0 to the address for the interpreters
 // alone, ?mem= for the guest's memory in MiB (256 if not given, or what
 // -memory says; at most 3968, because the guest CPU keeps a copy of the
-// memory in its own 4 GiB), ?sve=0 to take SVE from AArch64 guests, as
-// ROOMETTE_A64_SVE=0 does on the Go host, and ?x64=v4 for x86-64 guests of
-// x86-64-v4 (v3 if not given; see ROOMETTE_X64_LEVEL in the README).
+// memory in its own 4 GiB). x86-64 guests are offered x86-64-v3 there.
 //
 // The page boots the initramfs, which has no distro disk: it opens the
 // base shell on the console, which the page shows and types into. With

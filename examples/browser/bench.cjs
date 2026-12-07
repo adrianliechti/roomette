@@ -5,7 +5,7 @@
 //
 // Each QUERY COMMAND pair is a case: the command, such as one of a program
 // that -files put in the initramfs, in the page of that query, such as
-// '?x64=v4', '?sve=0' or '?jit=timed'. Each query's page boots once, and every round
+// '?jit=0' or '?jit=timed'. Each query's page boots once, and every round
 // runs each case once, one at a time, so that the cases share the machine
 // alike. The time of a case is from typing its command to seeing what it
 // prints after it, so it includes the shell's. ROOMETTE_URL is the server's

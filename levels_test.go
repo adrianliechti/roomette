@@ -77,9 +77,7 @@ func TestCPULevels(t *testing.T) {
 		files["init"] = []byte(init + "exec /bin/busybox poweroff -f\n")
 		for _, mode := range []string{"translated", "interpreted"} {
 			t.Run(level[0]+"/"+mode, func(t *testing.T) {
-				if level[0] == "v4" {
-					offerV4(t)
-				}
+				offer(t, level[0] == "v4")
 				if mode == "interpreted" {
 					t.Setenv("ROOMETTE_NATIVE", "0")
 					t.Setenv("ROOMETTE_X64_NATIVE", "0")
@@ -103,10 +101,14 @@ func TestCPULevels(t *testing.T) {
 	}
 }
 
-// offerV4 offers x86-64 guests x86-64-v4, as ROOMETTE_X64_LEVEL=v4 does,
-// until the test ends. Tests that call it may not run in parallel.
-func offerV4(t *testing.T) {
+// offer offers x86-64 guests x86-64-v4 or x86-64-v3 until the test ends,
+// whichever the host would have them offered. Tests that call it may not
+// run in parallel.
+func offer(t *testing.T, v4 bool) {
 	isa := x64.SupportedISA
-	x64.SupportedISA |= x64.V4ISA
+	x64.SupportedISA &^= x64.V4ISA
+	if v4 {
+		x64.SupportedISA |= x64.V4ISA
+	}
 	t.Cleanup(func() { x64.SupportedISA = isa })
 }
