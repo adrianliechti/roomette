@@ -4,6 +4,7 @@ import (
 	"io"
 	"io/fs"
 	"sync"
+	"time"
 )
 
 // FromFS returns the files of fsys as an FS that the guest reads and cannot
@@ -168,6 +169,14 @@ func (readOnlyFS) Unlink(string) error                                   { retur
 func (readOnlyFS) Rmdir(string) error                                    { return EROFS }
 func (readOnlyFS) Rename(string, string, uint32) error                   { return EROFS }
 func (readOnlyFS) SetAttr(string, File, SetAttr) error                   { return EROFS }
+
+// birth is that of the FS that it reads, if it has one.
+func (r readOnlyFS) birth(name string) time.Time {
+	if b, ok := r.reads.(births); ok {
+		return b.birth(name)
+	}
+	return time.Time{}
+}
 
 // Xattr and Xattrs are those of the FS that it reads, if it has them.
 func (r readOnlyFS) Xattr(name, attr string) ([]byte, error) {

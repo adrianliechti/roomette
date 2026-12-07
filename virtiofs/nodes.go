@@ -201,19 +201,51 @@ func (d *device) remove(parent *node, name string) {
 // node: the kernel has no use for the id any more.
 func (d *device) forget(id, count uint64) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	n := d.nodes[id]
 	if n == nil || n == d.root {
+		d.mu.Unlock()
 		return
 	}
 	if n.lookups > count {
 		n.lookups -= count
+		d.mu.Unlock()
 		return
 	}
 	// What is below it in the tree has no place without it.
 	n.lookups = 0
 	d.detach(n)
 	delete(d.nodes, id)
+	d.mu.Unlock()
+	if d.readOnly {
+		d.forgetReader(id)
+	}
+}
+
+// nameless is the node for a file that has no name, as one of TempFile,
+// with one lookup: the kernel gets its id, and the file may get a name
+// later (place).
+func (d *device) nameless(a *Attr) *node {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.nextNode++
+	n := &node{id: d.nextNode, typ: a.Mode & ModeType, ino: a.Ino, lookups: 1}
+	d.nodes[n.id] = n
+	return n
+}
+
+// place gives a node that has no name one in a directory: what was under
+// the name loses it.
+func (d *device) place(n, parent *node, name string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if old := parent.children[name]; old != nil && old != n {
+		d.detach(old)
+	}
+	if parent.children == nil {
+		parent.children = map[string]*node{}
+	}
+	n.parent, n.name = parent, name
+	parent.children[name] = n
 }
 
 // move follows a rename in the tree: the node under a name goes to another

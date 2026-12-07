@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -40,6 +41,10 @@ import (
 // without privileges, and a program of the guest cannot set them as user.
 // attributes. POSIX ACLs are not kept, and Windows has no attributes for
 // the guest.
+//
+// A file's birth, when it was made, is the host's where the host's file
+// system keeps it. A file without a name (TempFile) a Dir makes where the
+// host can: on Linux, which has O_TMPFILE.
 //
 // One Dir can be the FS of several shares, of one guest or of several at
 // once, which then agree on what it keeps. For a guest that is not to change
@@ -362,6 +367,33 @@ func (d *Dir) Create(name string, flags OpenFlags, mode uint32, as Owner) (File,
 	return d.opened(name, f, flags), nil
 }
 
+// TempFile makes a regular file without a name in a directory, as O_TMPFILE
+// does, which the guest may give a name later (the File's Link). It returns
+// ENOSYS on hosts other than Linux, and EOPNOTSUPP for a directory whose
+// file system has no such files.
+func (d *Dir) TempFile(dir string, flags OpenFlags, mode uint32, as Owner) (File, error) {
+	if badName(dir) {
+		return nil, ENOENT
+	}
+	f, err := hostTempFile(d.root, dir, flags, fileMode(mode).Perm())
+	if err != nil {
+		return nil, err
+	}
+	f.Chmod(fileMode(mode))
+	file := &dirFile{f: f, d: d, flags: flags}
+	file.owner.Store(&as)
+	return file, nil
+}
+
+// birth is when the file of a name was made, where the host keeps it and
+// Stat did not say.
+func (d *Dir) birth(name string) time.Time {
+	if badName(name) {
+		return time.Time{}
+	}
+	return hostBirthOf(d.root, name)
+}
+
 func (d *Dir) Mkdir(name string, mode uint32, as Owner) error {
 	if err := goodNames(name); err != nil {
 		return err
@@ -465,7 +497,20 @@ func (d *Dir) SetAttr(name string, file File, set SetAttr) error {
 		}
 	}
 	if name == "" {
-		// A file without a name has what its open file has.
+		// A file without a name has what its open file has, and one of
+		// TempFile its owner until it gets a name.
+		if f, ok := file.(*dirFile); ok && (set.UID != nil || set.GID != nil) {
+			if owner := f.owner.Load(); owner != nil {
+				o := *owner
+				if set.UID != nil {
+					o.UID = *set.UID
+				}
+				if set.GID != nil {
+					o.GID = *set.GID
+				}
+				f.owner.Store(&o)
+			}
+		}
 		if f, ok := file.(interface{ Chmod(fs.FileMode) error }); ok && set.Mode != nil {
 			return f.Chmod(fileMode(*set.Mode))
 		}
@@ -533,11 +578,13 @@ func (d *Dir) StatFS() (StatFS, error) { return hostStatFS(d.root.Name()) }
 func (d *Dir) Sync() error { return hostSync(d.root) }
 
 // A dirFile is an open file of a Dir. end is the same file opened to
-// append, for a guest's program that does (opened).
+// append, for a guest's program that does (opened), and owner the owner of
+// a file of TempFile, which has no name for a mark.
 type dirFile struct {
 	f, end *os.File
 	d      *Dir
 	flags  OpenFlags
+	owner  atomic.Pointer[Owner]
 }
 
 func (f *dirFile) ReadAt(p []byte, offset int64) (int, error) { return f.f.ReadAt(p, offset) }
@@ -581,7 +628,29 @@ func (f *dirFile) Stat() (Attr, error) {
 	if err != nil {
 		return Attr{}, err
 	}
-	return f.d.attr("", fi), nil
+	a := f.d.attr("", fi)
+	if owner := f.owner.Load(); owner != nil {
+		a.UID, a.GID = owner.UID, owner.GID
+	}
+	if a.Btime.IsZero() {
+		a.Btime = hostBirth(f.f)
+	}
+	return a, nil
+}
+
+// Link gives a file of TempFile a name, which is then the guest's that
+// made the file.
+func (f *dirFile) Link(name string) error {
+	if err := goodNames(name); err != nil {
+		return err
+	}
+	if err := hostLink(f.f, f.d.root, name); err != nil {
+		return err
+	}
+	if owner := f.owner.Load(); owner != nil {
+		f.d.made(name, *owner, 0, 0)
+	}
+	return nil
 }
 
 func (f *dirFile) Truncate(size int64) error { return f.f.Truncate(size) }

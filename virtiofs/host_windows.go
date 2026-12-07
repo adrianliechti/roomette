@@ -30,8 +30,10 @@ func hostAttr(fi fs.FileInfo, a *Attr) {
 		a.Mode |= a.Mode & 0o444 >> 2
 	}
 	if st, ok := fi.Sys().(*syscall.Win32FileAttributeData); ok {
+		// Windows has no time of the last change to a file's attributes
+		// here: the change of its data stands for it (Attr).
 		a.Atime = time.Unix(0, st.LastAccessTime.Nanoseconds())
-		a.Ctime = time.Unix(0, st.CreationTime.Nanoseconds())
+		a.Btime = time.Unix(0, st.CreationTime.Nanoseconds())
 	}
 }
 
@@ -61,3 +63,11 @@ func hostAllocate(*os.File, uint32, int64, int64) error          { return ENOSYS
 func hostSeekData(*os.File, int64, int) (int64, error)           { return 0, ENOSYS }
 func hostCopy(_, _ *os.File, _, _, _ int64) (int64, bool, error) { return 0, false, nil }
 func hostSync(*os.Root) error                                    { return ENOSYS }
+
+// Windows says when a file was made in what Lstat has (hostAttr).
+func hostBirth(*os.File) time.Time           { return time.Time{} }
+func hostBirthOf(*os.Root, string) time.Time { return time.Time{} }
+
+// Windows has no files without a name that a program can name later.
+func hostTempFile(*os.Root, string, OpenFlags, fs.FileMode) (*os.File, error) { return nil, ENOSYS }
+func hostLink(*os.File, *os.Root, string) error                               { return ENOSYS }

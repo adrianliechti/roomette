@@ -155,8 +155,14 @@ exec 3<&-
 
 # A directory of many files, read in parts.
 busybox mkdir many
-i=0; while [ $i -lt 300 ]; do : > many/file-with-a-rather-long-name-$i; i=$((i+1)); done
+i=0; while [ $i -lt 300 ]; do echo $i > many/file-with-a-rather-long-name-$i; i=$((i+1)); done
 echo "many: $(busybox ls many | busybox wc -l) $(busybox ls -a many | busybox wc -l)"
+# More files than the server keeps open for a share that is only read, by
+# several programs at once.
+for i in 1 2 3 4; do (busybox cat /ro/many/* > tree/ro$i 2>&1 || echo failed >> tree/ro$i) & done
+wait
+echo "many read-only: $(busybox cat tree/ro? | busybox wc -l) $(busybox cat tree/ro? | busybox grep -cv '^[0-9]*$')"
+busybox rm tree/ro?
 busybox rm -r many
 echo "gone: $(busybox ls | busybox grep -c many)"
 
@@ -180,6 +186,8 @@ echo "sub now: $(busybox ls sub | busybox wc -l)"
 busybox head -n1 /ro/hello.txt
 (echo no > /ro/new) 2>/dev/null || echo "read-only: new"
 (echo no >> /ro/hello.txt) 2>/dev/null || echo "read-only: append"
+(echo no > /ro/hello.txt) 2>/dev/null || echo "read-only: truncate"
+echo "read-only: still $(busybox head -n1 /ro/hello.txt)"
 busybox rm /ro/hello.txt 2>/dev/null || echo "read-only: rm"
 
 # Files of the host's memory.
@@ -226,6 +234,7 @@ exec busybox poweroff -f
 		"time: 981173106\n",
 		"open: kept 5\n",
 		"many: 300 302\n",
+		"many read-only: 1200 0\n",
 		"gone: 0\n",
 		"ran from the share\n",
 		"parallel: " + sum(big) + "\n",
@@ -234,6 +243,8 @@ exec busybox poweroff -f
 		"sub now: 0\n",
 		"read-only: new\n",
 		"read-only: append\n",
+		"read-only: truncate\n",
+		"read-only: still hello from the host\n",
 		"read-only: rm\n",
 		"from the host's memory\n",
 		"ran from memory\n",
@@ -339,5 +350,6 @@ exec /bin/busybox poweroff -f
 			t.Errorf("the allocated file: %v", err)
 		}
 		hostXattrs(t, dir)
+		hostShareFiles(t, dir, out)
 	}
 }

@@ -6,17 +6,20 @@ import (
 )
 
 // The FUSE protocol, as include/uapi/linux/fuse.h has it. The server speaks
-// 7.38: what came after is the pass-through of files to the kernel's own and
-// statx, neither of which a host across a virtqueue has a use for.
+// 7.39: what came after is the pass-through of files to the kernel's own
+// and the kernel's requests over io_uring, neither of which a host across a
+// virtqueue has a use for.
 //
 // The kernel does without what the server answers ENOSYS to, and does not
 // ask for it again: the locks of files, which hold among the guest's
 // programs, the flush at each close, the access checks, which it makes
-// itself from the modes and owners, and what an FS does not have, such as
-// extended attributes.
+// itself from the modes and owners, what an FS does not have, such as
+// extended attributes or files without a name (O_TMPFILE), and the opens of
+// a share that is only read: the server reads the file that a request
+// names (readers.go).
 const (
 	protocolMajor = 7
-	protocolMinor = 38
+	protocolMinor = 39
 )
 
 // The operations.
@@ -57,6 +60,8 @@ const (
 	opLseek       = 46
 	opCopyRange   = 47
 	opSyncfs      = 50
+	opTmpfile     = 51
+	opStatx       = 52
 )
 
 // The sizes of the protocol's structures.
@@ -75,6 +80,9 @@ const (
 	allocateSize  = 32
 	lseekInSize   = 24
 	copyInSize    = 56
+	statxInSize   = 24
+	statxSize     = 256
+	statxOutSize  = 32 + statxSize
 )
 
 // The flags of INIT that the server answers with.
@@ -130,6 +138,16 @@ const (
 	// The pages that the kernel has of a file stay over an open: they go
 	// when the file's time or size says that it changed (initAutoInval).
 	openKeepCache = 1 << 1
+	// The kernel keeps what it read of a directory, until its time says
+	// that it changed.
+	openCacheDir = 1 << 3
+)
+
+// The bits of a statx's mask: the attributes that stat(2) has, and the time
+// that the file was made.
+const (
+	statxBasic = 0x7ff
+	statxBirth = 0x800
 )
 
 // unknownIno is the number in a directory's entry for a file whose number
@@ -171,8 +189,10 @@ func clock(t time.Time) (uint64, uint32) {
 	return uint64(t.Unix()), uint32(t.Nanosecond())
 }
 
-// putAttr stores a fuse_attr, with ino for a file whose FS has no numbers.
-func putAttr(b []byte, a *Attr, ino uint64) {
+// counts is what the attributes say of a file's number, storage and names,
+// with ino for a file whose FS has no numbers and what Attr's zeros stand
+// for.
+func counts(a *Attr, ino uint64) (uint64, uint64, uint32) {
 	if a.Ino != 0 {
 		ino = a.Ino
 	}
@@ -183,6 +203,12 @@ func putAttr(b []byte, a *Attr, ino uint64) {
 	if nlink == 0 {
 		nlink = 1
 	}
+	return ino, blocks, nlink
+}
+
+// putAttr stores a fuse_attr, with ino for a file whose FS has no numbers.
+func putAttr(b []byte, a *Attr, ino uint64) {
+	ino, blocks, nlink := counts(a, ino)
 	le.PutUint64(b, ino)
 	le.PutUint64(b[8:], a.Size)
 	le.PutUint64(b[16:], blocks)
@@ -224,6 +250,38 @@ func putAttrOut(b []byte, id uint64, a *Attr, valid time.Duration) {
 	le.PutUint32(b[8:], n)
 	le.PutUint32(b[12:], 0)
 	putAttr(b[16:], a, id)
+}
+
+// putStatx stores a fuse_statx_out: what putAttrOut has, and when the file
+// was made if the FS knows.
+func putStatx(b []byte, id uint64, a *Attr, valid time.Duration) {
+	clear(b[:statxOutSize])
+	s, n := split(valid)
+	le.PutUint64(b, s)
+	le.PutUint32(b[8:], n)
+	x := b[32:]
+	ino, blocks, nlink := counts(a, id)
+	mask := uint32(statxBasic)
+	if !a.Btime.IsZero() {
+		mask |= statxBirth
+	}
+	le.PutUint32(x, mask)
+	le.PutUint32(x[4:], 4096)
+	le.PutUint32(x[16:], nlink)
+	le.PutUint32(x[20:], a.UID)
+	le.PutUint32(x[24:], a.GID)
+	le.PutUint16(x[28:], uint16(a.Mode))
+	le.PutUint64(x[32:], ino)
+	le.PutUint64(x[40:], a.Size)
+	le.PutUint64(x[48:], blocks)
+	for i, t := range []time.Time{a.Atime, a.Btime, a.Ctime, a.Mtime} {
+		s, n := clock(t)
+		le.PutUint64(x[64+16*i:], s)
+		le.PutUint32(x[72+16*i:], n)
+	}
+	// The device number as Linux encodes it in a dev_t of 32 bits.
+	le.PutUint32(x[128:], a.Rdev>>8&0xfff)
+	le.PutUint32(x[132:], a.Rdev&0xff|a.Rdev>>12&0xfff00)
 }
 
 // appendDirent adds a fuse_dirent to b, which has room for limit bytes, and

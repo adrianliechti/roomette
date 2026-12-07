@@ -31,6 +31,7 @@ func hostAttr(fi fs.FileInfo, a *Attr) {
 	a.Blocks = uint64(st.Blocks)
 	a.Atime = time.Unix(st.Atimespec.Unix())
 	a.Ctime = time.Unix(st.Ctimespec.Unix())
+	a.Btime = time.Unix(st.Birthtimespec.Unix())
 	if t := a.Mode & ModeType; t == ModeChar || t == ModeBlock {
 		// The host's major number is the top eight bits; Linux has the
 		// minor number around the major.
@@ -121,3 +122,11 @@ const (
 	xattrReplace = unix.XATTR_REPLACE
 	noXattr      = unix.ENOATTR
 )
+
+// macOS says when a file was made in what stat(2) has (hostAttr).
+func hostBirth(*os.File) time.Time           { return time.Time{} }
+func hostBirthOf(*os.Root, string) time.Time { return time.Time{} }
+
+// macOS has no files without a name.
+func hostTempFile(*os.Root, string, OpenFlags, fs.FileMode) (*os.File, error) { return nil, ENOSYS }
+func hostLink(*os.File, *os.Root, string) error                               { return ENOSYS }

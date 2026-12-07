@@ -5,6 +5,7 @@ package virtiofs
 import (
 	"io/fs"
 	"os"
+	"time"
 )
 
 const (
@@ -24,7 +25,11 @@ func hostStatFS(string) (StatFS, error) {
 	return StatFS{Blocks: 1 << 28, BlocksFree: 1 << 27, BlocksAvailable: 1 << 27}, nil
 }
 
-func hostAllocate(*os.File, uint32, int64, int64) error          { return ENOSYS }
-func hostSeekData(*os.File, int64, int) (int64, error)           { return 0, ENOSYS }
-func hostCopy(_, _ *os.File, _, _, _ int64) (int64, bool, error) { return 0, false, nil }
-func hostSync(*os.Root) error                                    { return ENOSYS }
+func hostAllocate(*os.File, uint32, int64, int64) error                       { return ENOSYS }
+func hostSeekData(*os.File, int64, int) (int64, error)                        { return 0, ENOSYS }
+func hostCopy(_, _ *os.File, _, _, _ int64) (int64, bool, error)              { return 0, false, nil }
+func hostSync(*os.Root) error                                                 { return ENOSYS }
+func hostBirth(*os.File) time.Time                                            { return time.Time{} }
+func hostBirthOf(*os.Root, string) time.Time                                  { return time.Time{} }
+func hostTempFile(*os.Root, string, OpenFlags, fs.FileMode) (*os.File, error) { return nil, ENOSYS }
+func hostLink(*os.File, *os.Root, string) error                               { return ENOSYS }

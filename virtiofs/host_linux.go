@@ -3,6 +3,8 @@ package virtiofs
 import (
 	"io/fs"
 	"os"
+	"path"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -125,6 +127,73 @@ func hostSync(root *os.Root) error {
 	}
 	defer dir.Close()
 	return fd(dir, unix.Syncfs)
+}
+
+// hostBirth is when an open file was made, which Linux has with statx(2)
+// alone: zero where the file system does not keep it.
+func hostBirth(f *os.File) time.Time {
+	var t time.Time
+	fd(f, func(fd int) error {
+		var st unix.Statx_t
+		err := unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BTIME, &st)
+		if err == nil && st.Mask&unix.STATX_BTIME != 0 {
+			t = time.Unix(st.Btime.Sec, int64(st.Btime.Nsec))
+		}
+		return err
+	})
+	return t
+}
+
+// hostBirthOf is when the file of a name was made, by an open file that is
+// good for nothing else (O_PATH): of a link, the link's own.
+func hostBirthOf(root *os.Root, name string) time.Time {
+	f, err := root.OpenFile(name, unix.O_PATH, 0)
+	if err != nil {
+		return time.Time{}
+	}
+	defer f.Close()
+	return hostBirth(f)
+}
+
+// hostTempFile opens a file without a name in a directory (O_TMPFILE), which
+// the host's file system may not have: EOPNOTSUPP.
+func hostTempFile(root *os.Root, dir string, flags OpenFlags, perm fs.FileMode) (*os.File, error) {
+	host := unix.O_TMPFILE | hostFlags(flags&^Truncate)
+	if flags&Exclusive != 0 {
+		host |= unix.O_EXCL
+	}
+	f, err := root.OpenFile(dir, host, perm)
+	if err != nil {
+		if e := errno(err); e == EISDIR || e == EOPNOTSUPP {
+			// Linux before 3.11 says EISDIR: the flag is not one it knows.
+			return nil, EOPNOTSUPP
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+// hostLink gives an open file of hostTempFile a name: by itself where the
+// process may (CAP_DAC_READ_SEARCH), else by its name in /proc.
+func hostLink(f *os.File, root *os.Root, name string) error {
+	dir, base := path.Split(name)
+	if dir == "" {
+		dir = "."
+	}
+	parent, err := root.OpenFile(dir, os.O_RDONLY|openDirectory, 0)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	return fd(parent, func(at int) error {
+		return fd(f, func(file int) error {
+			err := unix.Linkat(file, "", at, base, unix.AT_EMPTY_PATH)
+			if err == unix.ENOENT || err == unix.EPERM {
+				err = unix.Linkat(unix.AT_FDCWD, "/proc/self/fd/"+strconv.Itoa(file), at, base, unix.AT_SYMLINK_FOLLOW)
+			}
+			return err
+		})
+	})
 }
 
 // The guest's user. attributes are the host's, whose namespace any program

@@ -1,9 +1,11 @@
 // What a share does beyond reading and writing (TestGuestShareCalls), run
 // in the share as the current directory: extended attributes, a program's
 // capabilities among them; allocation and holes; copies of ranges, which
-// the host makes; syncfs; and what a program without privileges takes from
-// a file that it writes, truncates or is given: set-user-ID, set-group-ID
-// and capabilities. It prints "share ok", or what went wrong.
+// the host makes; syncfs; files without a name (O_TMPFILE) that get one
+// later; when a file was made; and what a program without privileges takes
+// from a file that it writes, truncates or is given: set-user-ID,
+// set-group-ID and capabilities. It prints "share ok", or what went wrong,
+// and "birth" with what statx says of the host's "big".
 //
 // It needs no C library:
 //
@@ -22,6 +24,7 @@ typedef unsigned int u32;
 #define SYS_fremovexattr 16
 #define SYS_mkdirat 34
 #define SYS_symlinkat 36
+#define SYS_linkat 37
 #define SYS_ftruncate 46
 #define SYS_fallocate 47
 #define SYS_fchmod 52
@@ -39,13 +42,20 @@ typedef unsigned int u32;
 #define SYS_setgroups 159
 #define SYS_syncfs 267
 #define SYS_copy_file_range 285
+#define SYS_statx 291
 
 #define AT_FDCWD -100
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR 2
 #define O_CREAT 0100
+#define O_EXCL 0200
 #define O_TRUNC 01000
+#define O_TMPFILE 020040000
+#define AT_SYMLINK_FOLLOW 0x400
+#define AT_EMPTY_PATH 0x1000
+#define STATX_BASIC_STATS 0x7ff
+#define STATX_BTIME 0x800
 #define XATTR_CREATE 1
 #define XATTR_REPLACE 2
 #define FALLOC_FL_KEEP_SIZE 1
@@ -54,6 +64,7 @@ typedef unsigned int u32;
 #define SEEK_HOLE 4
 
 #define EPERM 1
+#define ENOENT 2
 #define ENXIO 6
 #define EEXIST 17
 #define ERANGE 34
@@ -230,6 +241,65 @@ static void copy(void) {
 	call(SYS_close, out, 0, 0, 0, 0, 0);
 }
 
+// births prints whether statx says when the host's "big" was made, and when:
+// as the host says (TestGuestShareCalls).
+static void births(void) {
+	// struct statx, as words: the mask first, the birth's seconds at
+	// byte 80.
+	u64 sx[32];
+	expect("statx", call(SYS_statx, AT_FDCWD, "big", 0, STATX_BASIC_STATS | STATX_BTIME, sx, 0), 0);
+	print("birth ");
+	number((sx[0] & STATX_BTIME) != 0);
+	print(" ");
+	number(sx[10]);
+	print("\n");
+	expect("basic", (sx[0] & STATX_BASIC_STATS) == STATX_BASIC_STATS, 1);
+}
+
+// procfd is the name of an open file in /proc.
+static const char *procfd(int fd) {
+	static char name[32] = "/proc/self/fd/";
+	int at = 14;
+	char digits[12];
+	int n = 0;
+	do
+		digits[n++] = '0' + fd % 10;
+	while (fd /= 10);
+	while (n)
+		name[at++] = digits[--n];
+	name[at] = 0;
+	return name;
+}
+
+static void tmpfiles(void) {
+	int fd = open(".", O_TMPFILE | O_RDWR, 0640);
+	expect("write", call(SYS_pwrite64, fd, "unnamed", 7, 0, 0, 0), 7);
+	expect("nameless", stat(fd).nlink, 0);
+	expect("named", call(SYS_linkat, fd, "", AT_FDCWD, "tmp-named", AT_EMPTY_PATH, 0), 0);
+	expect("named again", call(SYS_linkat, fd, "", AT_FDCWD, "tmp-named", AT_EMPTY_PATH, 0), -EEXIST);
+	int named = open("tmp-named", O_RDONLY, 0);
+	expect("the same", stat(named).ino, stat(fd).ino);
+	expect("one link", stat(fd).nlink, 1);
+	expect("read", call(SYS_pread64, named, buf, sizeof buf, 0, 0, 0), 7);
+	expect("what was written", same(buf, "unnamed", 7), 1);
+	expect("mode", stat(named).mode & 07777, 0640);
+	call(SYS_close, named, 0, 0, 0, 0, 0);
+	call(SYS_close, fd, 0, 0, 0, 0, 0);
+
+	// Made in one directory and named in another through /proc, as a
+	// program without privileges names one.
+	expect("mkdir", call(SYS_mkdirat, AT_FDCWD, "tmpd", 0755, 0, 0, 0), 0);
+	fd = open("tmpd", O_TMPFILE | O_WRONLY, 0600);
+	expect("write", call(SYS_pwrite64, fd, "proc", 4, 0, 0, 0), 4);
+	expect("by /proc", call(SYS_linkat, AT_FDCWD, procfd(fd), AT_FDCWD, "xd/tmp-proc", AT_SYMLINK_FOLLOW, 0), 0);
+	call(SYS_close, fd, 0, 0, 0, 0, 0);
+
+	// One that is never to have a name.
+	fd = open(".", O_TMPFILE | O_RDWR | O_EXCL, 0600);
+	expect("exclusive", call(SYS_linkat, fd, "", AT_FDCWD, "tmp-excl", AT_EMPTY_PATH, 0), -ENOENT);
+	call(SYS_close, fd, 0, 0, 0, 0, 0);
+}
+
 // privileged makes a file of user 1000 that has set-user-ID and
 // set-group-ID, or capabilities.
 static void privileged(const char *name, int capable) {
@@ -289,6 +359,8 @@ void start(void) {
 	xattrs();
 	allocate();
 	copy();
+	births();
+	tmpfiles();
 	kill();
 	print("share ok\n");
 	call(SYS_exit_group, 0, 0, 0, 0, 0, 0);
