@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/adrianliechti/roomette/internal/host"
 	"github.com/adrianliechti/roomette/internal/virtio/virtiotest"
 )
 
@@ -63,7 +64,7 @@ func balloonConfig(d *virtiotest.Driver) (target, given uint32) {
 func TestBalloonInflates(t *testing.T) {
 	var bal Balloon
 	d := virtiotest.New(t, &bal.dev, 1<<20)
-	bal.dev.attach(d.Mem)
+	bal.dev.attach(d.Mem, host.Discard)
 	if want := uint64(balloonDeflateOnOOM | balloonReporting); d.Features&0xffffff != want {
 		t.Fatalf("features %#x, want %#x", d.Features, want)
 	}
@@ -138,7 +139,7 @@ func TestBalloonInflates(t *testing.T) {
 		t.Fatalf("given %d, want %d", got, 32<<10)
 	}
 	// Another guest's memory is not this balloon's while it has one.
-	if bal.dev.attach(make([]byte, balloonPage)) {
+	if bal.dev.attach(make([]byte, balloonPage), host.Discard) {
 		t.Fatal("a balloon took the memory of a second guest")
 	}
 }
@@ -150,7 +151,7 @@ func TestBalloonManyPageNumbers(t *testing.T) {
 	var bal Balloon
 	const size = 4 << 20
 	d := virtiotest.New(t, &bal.dev, size)
-	bal.dev.attach(d.Mem)
+	bal.dev.attach(d.Mem, host.Discard)
 	// The numbers are of the guest's upper half and of as much beyond it:
 	// the queue and the numbers themselves are in the lower half, which
 	// the host does not discard under them.
@@ -187,7 +188,7 @@ func TestBalloonManyPageNumbers(t *testing.T) {
 func TestBalloonReclaimSettles(t *testing.T) {
 	var bal Balloon
 	d := virtiotest.New(t, &bal.dev, 1<<20)
-	bal.dev.attach(d.Mem)
+	bal.dev.attach(d.Mem, host.Discard)
 	done, driven := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(driven)
@@ -215,7 +216,7 @@ func TestBalloonReclaimSettles(t *testing.T) {
 func TestBalloonReports(t *testing.T) {
 	var bal Balloon
 	d := virtiotest.New(t, &bal.dev, 1<<20)
-	bal.dev.attach(d.Mem)
+	bal.dev.attach(d.Mem, host.Discard)
 	r := d.Add(balloonReports, nil, 3*balloonPage)
 	for i := range r.In[0] {
 		r.In[0][i] = 1
@@ -239,7 +240,7 @@ func TestBalloonReclaim(t *testing.T) {
 		t.Fatal("Reclaim without a driver did not fail")
 	}
 	d := virtiotest.New(t, &bal.dev, 1<<20)
-	bal.dev.attach(d.Mem)
+	bal.dev.attach(d.Mem, host.Discard)
 
 	// The driver gives what is asked as far as its 64 pages from page 128
 	// go, 16 at a time, and takes them back as the host asks for less.
