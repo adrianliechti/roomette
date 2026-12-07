@@ -226,12 +226,7 @@ func (t *translator) grouped(ti *tinst, g *group) opnd {
 func groupAccess(ti *tinst) access {
 	p, info := &ti.p, ti.info
 	switch info.kind {
-	case kInt, kSSE, kXG, kXGw, kGX, kAVX:
-	case kEVEX:
-		// Where the host has AVX-512, avx512 looks for itself.
-		if !lowZMM() {
-			return access{}
-		}
+	case kInt, kSSE, kXG, kXGw, kGX, kAVX, kEVEX:
 	default:
 		return access{}
 	}

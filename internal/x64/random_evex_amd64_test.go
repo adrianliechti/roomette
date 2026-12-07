@@ -282,3 +282,14 @@ func (p *randomProgram) opmaskInst() {
 		p.put(nil, false, []byte{0x0f, 0x90 | cc}, none, p.register(1, true, false), nil)
 	}
 }
+
+// The groups of AVX-512's accesses, computed with AVX2 as on a host
+// without AVX-512.
+func TestSnippetEVEXGroupsLowered(t *testing.T) {
+	withV4(t)
+	defer func(was bool) { HostAVX512 = was }(HostAVX512)
+	HostAVX512 = false
+	for _, s := range evexGroupSnippets {
+		t.Run(s.name, func(t *testing.T) { snippet(t, 0, s.code, false, false, s.event) })
+	}
+}

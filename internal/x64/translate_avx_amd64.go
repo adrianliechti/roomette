@@ -228,9 +228,13 @@ func (t *translator) avx512(ti *tinst) bool {
 	var rm opnd
 	mem := p.mod != 3
 	if mem {
-		t.ea(ti)
-		t.check(ti, int(info.size), info.store, info.align)
-		rm = xm(hA, 0)
+		if g := t.member(); g != nil {
+			rm = t.grouped(ti, g)
+		} else {
+			t.ea(ti)
+			t.check(ti, int(info.size), info.store, info.align)
+			rm = xm(hA, 0)
+		}
 	}
 	var store [2]back
 	backs := store[:0]
@@ -246,8 +250,9 @@ func (t *translator) avx512(ti *tinst) bool {
 			rm = xr(h)
 		}
 	}
-	// The displacement is none: its scale does not matter.
-	t.evex(p.esc, p.p1, p.p2, reg, rm, p.op, 1)
+	// A displacement, which only an access in a group has, is written
+	// in 32 bits: one of 8 bits would count in units of the operand.
+	t.evex(p.esc, p.p1, p.p2, reg, rm, p.op, 1<<16)
 	t.raw(p.b[p.imm:]...)
 	for _, b := range backs {
 		t.movTo(true, b.to, b.from)
