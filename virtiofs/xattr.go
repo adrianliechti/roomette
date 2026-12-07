@@ -173,17 +173,18 @@ func (d *device) setCaps(n *node, c capsState) {
 // (initKillPrivV2), which spares it asking for the file's capabilities at
 // every write.
 //
-// The caller holds the tree for reading. path is the file's name, or ""
-// for a file that has none, and n its node, if it has one yet.
-func (r *request) kill(n *node, path string, file File) {
+// The caller holds the tree for reading. place is the file's, with no path
+// for a file that has no name, and n its node, if it has one yet.
+func (r *request) kill(n *node, place at, file File) {
 	d := r.d
+	path := place.path
 	var a Attr
 	var err error
 	switch f, ok := file.(interface{ Stat() (Attr, error) }); {
 	case ok:
 		a, err = f.Stat()
 	case path != "":
-		a, err = d.fs.Stat(path)
+		a, err = d.files.statAt(place)
 	default:
 		return
 	}
@@ -196,7 +197,7 @@ func (r *request) kill(n *node, path string, file File) {
 		keep &^= 0o2000
 	}
 	if keep != mode {
-		d.fs.SetAttr(path, file, SetAttr{Mode: &keep})
+		d.files.setAttrAt(place, file, SetAttr{Mode: &keep})
 	}
 
 	x, ok := d.fs.(XattrFS)
@@ -228,9 +229,9 @@ func (r *request) killWritten(h *handle) {
 	d := r.d
 	d.tree.RLock()
 	defer d.tree.RUnlock()
-	path, e := d.path(h.node, "")
+	place, e := d.at(h.node, "")
 	if e != 0 {
-		path = ""
+		place = at{}
 	}
-	r.kill(h.node, path, h.file)
+	r.kill(h.node, place, h.file)
 }

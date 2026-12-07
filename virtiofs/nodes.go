@@ -1,6 +1,7 @@
 package virtiofs
 
 import (
+	"os"
 	"strings"
 	"sync"
 )
@@ -33,6 +34,8 @@ type node struct {
 	// caps is what the server knows of the file's capabilities, which a
 	// write takes away (kill).
 	caps capsState
+	// held is the directory, if the FS holds it open for the server (at).
+	held *os.Root
 }
 
 // What the server knows of whether a file has capabilities
@@ -73,6 +76,9 @@ func (d *device) reset() []*handle {
 	for _, h := range d.handles {
 		open = append(open, h)
 	}
+	for _, n := range d.nodes {
+		d.let(n)
+	}
 	d.root = &node{id: rootID, typ: ModeDir, lookups: 1}
 	d.nodes = map[uint64]*node{rootID: d.root}
 	d.handles = map[uint64]*handle{}
@@ -100,39 +106,128 @@ func (d *device) path(n *node, name string) (string, Errno) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	size := len(name)
-	for at := n; at != d.root; at = at.parent {
-		if at.parent == nil {
-			return "", ESTALE
-		}
-		size += len(at.name) + 1
-	}
-	if n == d.root {
-		if name == "" {
-			return ".", 0
-		}
-		return name, 0
-	}
+	a, _, e := d.locate(n, name)
+	return a.path, e
+}
+
+// at is path, and the nearest directory on the way that the FS holds, with
+// the rest of the path below it (at.go).
+//
+// +checklocksread:d.tree
+func (d *device) at(n *node, name string) (at, Errno) {
 	if name == "" {
-		size--
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		a, _, e := d.locate(n, "")
+		return a, e
 	}
-	b := make([]byte, size)
-	end := size
-	if name != "" {
-		end -= len(name)
-		copy(b[end:], name)
-		end--
-		b[end] = '/'
+	if !valid(name) {
+		return at{}, EINVAL
 	}
-	for at := n; at != d.root; at = at.parent {
-		end -= len(at.name)
-		copy(b[end:], at.name)
-		if end > 0 {
+	dir, e := d.within(n)
+	if e != 0 {
+		return at{}, e
+	}
+	return dir.child(name), 0
+}
+
+// within is at for a directory that the guest looks into: the FS holds it
+// from then on, while it is the node's and there is room.
+//
+// +checklocksread:d.tree
+func (d *device) within(n *node) (at, Errno) {
+	d.mu.Lock()
+	a, by, e := d.locate(n, "")
+	hold := e == 0 && by != n && n != d.root && n.typ == ModeDir && d.holds != nil && d.held < maxHeld
+	d.mu.Unlock()
+	if !hold {
+		return a, e
+	}
+	root, attr, err := d.holds.hold(a)
+	if err != nil {
+		// The path names it all the same, or the FS says why not.
+		return a, 0
+	}
+	d.mu.Lock()
+	ok := n.held == nil && d.nodes[n.id] == n && n.parent != nil && n.is(&attr) && d.held < maxHeld
+	if ok {
+		n.held = root
+		d.held++
+	}
+	d.mu.Unlock()
+	if !ok {
+		root.Close()
+		return a, 0
+	}
+	return at{path: a.path, dir: root, name: "."}, 0
+}
+
+// locate is at without holding a directory: by is the node whose
+// directory names the file, or nil for the top.
+//
+// +checklocks:d.mu
+func (d *device) locate(n *node, name string) (a at, by *node, e Errno) {
+	// below is how much of the path is below by.
+	size, below := len(name), 0
+	for m := n; m != d.root; m = m.parent {
+		if m.parent == nil {
+			return at{}, nil, ESTALE
+		}
+		if by == nil && m.held != nil {
+			by, below = m, size
+		}
+		size += len(m.name) + 1
+	}
+	var path string
+	switch {
+	case n == d.root && name == "":
+		path = "."
+	case n == d.root:
+		path = name
+	default:
+		if name == "" {
+			size--
+		}
+		b := make([]byte, size)
+		end := size
+		if name != "" {
+			end -= len(name)
+			copy(b[end:], name)
 			end--
 			b[end] = '/'
 		}
+		for m := n; m != d.root; m = m.parent {
+			end -= len(m.name)
+			copy(b[end:], m.name)
+			if end > 0 {
+				end--
+				b[end] = '/'
+			}
+		}
+		path = string(b)
 	}
-	return string(b), 0
+	if by == nil {
+		return at{path: path, name: path}, nil, 0
+	}
+	if name == "" && below > 0 {
+		below-- // no slash at the end
+	}
+	rel := "."
+	if below > 0 {
+		rel = path[len(path)-below:]
+	}
+	return at{path: path, dir: by.held, name: rel}, by, 0
+}
+
+// let lets go of the directory that a node held, if it held one.
+//
+// +checklocks:d.mu
+func (d *device) let(n *node) {
+	if n.held != nil {
+		n.held.Close()
+		n.held = nil
+		d.held--
+	}
 }
 
 // join is the path of a name in the directory of a path.
@@ -221,6 +316,7 @@ func (d *device) forget(id, count uint64) {
 	// What is below it in the tree has no place without it.
 	n.lookups = 0
 	d.detach(n)
+	d.let(n)
 	delete(d.nodes, id)
 	d.mu.Unlock()
 	if d.readOnly {

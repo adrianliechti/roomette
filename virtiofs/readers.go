@@ -53,11 +53,11 @@ func (d *device) reader(n *node) (*reader, Errno) {
 	rs.mu.Unlock()
 
 	d.tree.RLock()
-	path, e := d.path(n, "")
+	place, e := d.at(n, "")
 	var f File
 	if e == 0 {
 		var err error
-		f, err = d.fs.Open(path, ReadOnly)
+		f, err = d.files.openAt(place, ReadOnly)
 		e = errno(err)
 	}
 	d.tree.RUnlock()

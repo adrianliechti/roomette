@@ -16,6 +16,10 @@ const (
 	openDirectory = syscall.O_DIRECTORY | syscall.O_NONBLOCK
 )
 
+// holdDirs: the server names files by the directories that it holds
+// (at.go).
+const holdDirs = true
+
 // badName says whether the host has no file of a name.
 func badName(string) bool { return false }
 

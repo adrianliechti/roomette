@@ -13,6 +13,10 @@ const (
 	openDirectory = 0
 )
 
+// holdDirs: the server names files by the directories that it holds
+// (at.go).
+const holdDirs = false
+
 // badName says whether the host has no file of a name.
 func badName(string) bool { return false }
 

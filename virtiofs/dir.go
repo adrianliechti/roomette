@@ -231,22 +231,56 @@ func (d *Dir) moveMarks(name, to string) {
 	}
 }
 
-func (d *Dir) Stat(name string) (Attr, error) {
-	if badName(name) {
+// in is the directory that names a file, and the file's path below it.
+func (d *Dir) in(a at) (*os.Root, string) {
+	if a.dir != nil {
+		return a.dir, a.name
+	}
+	return d.root, a.name
+}
+
+// hold opens a directory for the server to name the files in it by, and
+// says what it is: the directory that is held, whatever is under the name
+// by now.
+func (d *Dir) hold(a at) (*os.Root, Attr, error) {
+	if badName(a.path) {
+		return nil, Attr{}, ENOENT
+	}
+	r, name := d.in(a)
+	dir, err := r.OpenRoot(name)
+	if err != nil {
+		return nil, Attr{}, err
+	}
+	fi, err := dir.Lstat(".")
+	if err != nil {
+		dir.Close()
+		return nil, Attr{}, err
+	}
+	return dir, d.attr(a.path, fi), nil
+}
+
+func (d *Dir) Stat(name string) (Attr, error) { return d.statAt(top(name)) }
+
+func (d *Dir) statAt(a at) (Attr, error) {
+	if badName(a.path) {
 		return Attr{}, ENOENT
 	}
-	fi, err := d.root.Lstat(name)
+	r, name := d.in(a)
+	fi, err := r.Lstat(name)
 	if err != nil {
 		return Attr{}, err
 	}
-	return d.attr(name, fi), nil
+	return d.attr(a.path, fi), nil
 }
 
-func (d *Dir) ReadDir(name string) ([]Entry, error) {
-	if badName(name) {
+func (d *Dir) ReadDir(name string) ([]Entry, error) { return d.readDirAt(top(name)) }
+
+func (d *Dir) readDirAt(a at) ([]Entry, error) {
+	if badName(a.path) {
 		return nil, ENOENT
 	}
-	f, err := d.root.OpenFile(name, os.O_RDONLY|openDirectory, 0)
+	r, rel := d.in(a)
+	f, err := r.OpenFile(rel, os.O_RDONLY|openDirectory, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -265,12 +299,12 @@ func (d *Dir) ReadDir(name string) ([]Entry, error) {
 			// Neither a file nor a directory nor a link: on Windows a
 			// junction, of which a user's profile has some that nobody
 			// may look at. What the host says nothing of is not listed.
-			if _, err := d.root.Lstat(join(name, entry.Name)); err != nil {
+			if _, err := r.Lstat(join(rel, entry.Name)); err != nil {
 				continue
 			}
 		}
 		if marked && entry.Mode == ModeRegular {
-			if m, ok := d.mark(join(name, entry.Name)); ok && m.typ != 0 {
+			if m, ok := d.mark(join(a.path, entry.Name)); ok && m.typ != 0 {
 				entry.Mode = m.typ
 			}
 		}
@@ -279,11 +313,14 @@ func (d *Dir) ReadDir(name string) ([]Entry, error) {
 	return entries, nil
 }
 
-func (d *Dir) Readlink(name string) (string, error) {
-	if badName(name) {
+func (d *Dir) Readlink(name string) (string, error) { return d.readlinkAt(top(name)) }
+
+func (d *Dir) readlinkAt(a at) (string, error) {
+	if badName(a.path) {
 		return "", ENOENT
 	}
-	target, err := d.root.Readlink(name)
+	r, name := d.in(a)
+	target, err := r.Readlink(name)
 	return filepath.ToSlash(target), err
 }
 
@@ -303,11 +340,14 @@ func hostFlags(flags OpenFlags) int {
 	return host | openNoWait
 }
 
-func (d *Dir) Open(name string, flags OpenFlags) (File, error) {
-	if badName(name) {
+func (d *Dir) Open(name string, flags OpenFlags) (File, error) { return d.openAt(top(name), flags) }
+
+func (d *Dir) openAt(a at, flags OpenFlags) (File, error) {
+	if badName(a.path) {
 		return nil, ENOENT
 	}
-	f, err := d.root.OpenFile(name, hostFlags(flags), 0)
+	r, name := d.in(a)
+	f, err := r.OpenFile(name, hostFlags(flags), 0)
 	if err != nil {
 		return nil, err
 	}
@@ -317,26 +357,27 @@ func (d *Dir) Open(name string, flags OpenFlags) (File, error) {
 		f.Close()
 		return nil, ESTALE
 	}
-	return d.opened(name, f, flags), nil
+	return d.opened(a, f, flags), nil
 }
 
 // opened is the open file f of a name, as the guest opened it. For a
 // program that appends, the file is opened once more, to append: the host
 // then puts each write at the file's end as it is at that moment, also when
 // its own programs append to the file.
-func (d *Dir) opened(name string, f *os.File, flags OpenFlags) *dirFile {
+func (d *Dir) opened(a at, f *os.File, flags OpenFlags) *dirFile {
 	file := &dirFile{f: f, d: d, flags: flags}
 	if flags&Append == 0 || flags.Access() == ReadOnly {
 		return file
 	}
-	end, err := d.root.OpenFile(name, os.O_WRONLY|os.O_APPEND|openNoWait, 0)
+	r, name := d.in(a)
+	end, err := r.OpenFile(name, os.O_WRONLY|os.O_APPEND|openNoWait, 0)
 	if err != nil {
 		return file
 	}
 	// The name may be another file's by now.
-	a, err1 := f.Stat()
-	b, err2 := end.Stat()
-	if err1 != nil || err2 != nil || !os.SameFile(a, b) {
+	fa, err1 := f.Stat()
+	fb, err2 := end.Stat()
+	if err1 != nil || err2 != nil || !os.SameFile(fa, fb) {
 		end.Close()
 		return file
 	}
@@ -355,16 +396,21 @@ func goodNames(names ...string) error {
 }
 
 func (d *Dir) Create(name string, flags OpenFlags, mode uint32, as Owner) (File, error) {
-	if err := goodNames(name); err != nil {
+	return d.createAt(top(name), flags, mode, as)
+}
+
+func (d *Dir) createAt(a at, flags OpenFlags, mode uint32, as Owner) (File, error) {
+	if err := goodNames(a.path); err != nil {
 		return nil, err
 	}
-	f, err := d.root.OpenFile(name, hostFlags(flags)|os.O_CREATE|os.O_EXCL, fileMode(mode).Perm())
+	r, name := d.in(a)
+	f, err := r.OpenFile(name, hostFlags(flags)|os.O_CREATE|os.O_EXCL, fileMode(mode).Perm())
 	if err != nil {
 		return nil, err
 	}
 	f.Chmod(fileMode(mode))
-	d.made(name, as, 0, 0)
-	return d.opened(name, f, flags), nil
+	d.made(a.path, as, 0, 0)
+	return d.opened(a, f, flags), nil
 }
 
 // TempFile makes a regular file without a name in a directory, as O_TMPFILE
@@ -387,30 +433,43 @@ func (d *Dir) TempFile(dir string, flags OpenFlags, mode uint32, as Owner) (File
 
 // birth is when the file of a name was made, where the host keeps it and
 // Stat did not say.
-func (d *Dir) birth(name string) time.Time {
-	if badName(name) {
+func (d *Dir) birth(name string) time.Time { return d.birthAt(top(name)) }
+
+func (d *Dir) birthAt(a at) time.Time {
+	if badName(a.path) {
 		return time.Time{}
 	}
-	return hostBirthOf(d.root, name)
+	r, name := d.in(a)
+	return hostBirthOf(r, name)
 }
 
 func (d *Dir) Mkdir(name string, mode uint32, as Owner) error {
-	if err := goodNames(name); err != nil {
+	return d.mkdirAt(top(name), mode, as)
+}
+
+func (d *Dir) mkdirAt(a at, mode uint32, as Owner) error {
+	if err := goodNames(a.path); err != nil {
 		return err
 	}
-	if err := d.root.Mkdir(name, fileMode(mode).Perm()); err != nil {
+	r, name := d.in(a)
+	if err := r.Mkdir(name, fileMode(mode).Perm()); err != nil {
 		return err
 	}
-	d.root.Chmod(name, fileMode(mode))
-	d.made(name, as, 0, 0)
+	r.Chmod(name, fileMode(mode))
+	d.made(a.path, as, 0, 0)
 	return nil
 }
 
 func (d *Dir) Mknod(name string, mode, rdev uint32, as Owner) error {
-	if err := goodNames(name); err != nil {
+	return d.mknodAt(top(name), mode, rdev, as)
+}
+
+func (d *Dir) mknodAt(a at, mode, rdev uint32, as Owner) error {
+	if err := goodNames(a.path); err != nil {
 		return err
 	}
-	f, err := d.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode(mode).Perm())
+	r, name := d.in(a)
+	f, err := r.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode(mode).Perm())
 	if err != nil {
 		return err
 	}
@@ -420,18 +479,23 @@ func (d *Dir) Mknod(name string, mode, rdev uint32, as Owner) error {
 	if typ == ModeRegular {
 		typ, rdev = 0, 0
 	}
-	d.made(name, as, typ, rdev)
+	d.made(a.path, as, typ, rdev)
 	return nil
 }
 
 func (d *Dir) Symlink(target, name string, as Owner) error {
-	if err := goodNames(name); err != nil {
+	return d.symlinkAt(target, top(name), as)
+}
+
+func (d *Dir) symlinkAt(target string, a at, as Owner) error {
+	if err := goodNames(a.path); err != nil {
 		return err
 	}
-	if err := d.root.Symlink(filepath.FromSlash(target), name); err != nil {
+	r, name := d.in(a)
+	if err := r.Symlink(filepath.FromSlash(target), name); err != nil {
 		return err
 	}
-	d.made(name, as, 0, 0)
+	d.made(a.path, as, 0, 0)
 	return nil
 }
 
@@ -447,18 +511,22 @@ func (d *Dir) Link(name, to string) error {
 	return nil
 }
 
-func (d *Dir) Unlink(name string) error {
-	if err := goodNames(name); err != nil {
+func (d *Dir) Unlink(name string) error { return d.unlinkAt(top(name)) }
+
+func (d *Dir) unlinkAt(a at) error {
+	if err := goodNames(a.path); err != nil {
 		return err
 	}
-	if err := d.root.Remove(name); err != nil {
+	r, name := d.in(a)
+	if err := r.Remove(name); err != nil {
 		return err
 	}
-	d.setMark(name, func(m *mark) { *m = mark{} })
+	d.setMark(a.path, func(m *mark) { *m = mark{} })
 	return nil
 }
 
-func (d *Dir) Rmdir(name string) error { return d.Unlink(name) }
+func (d *Dir) Rmdir(name string) error { return d.unlinkAt(top(name)) }
+func (d *Dir) rmdirAt(a at) error      { return d.unlinkAt(a) }
 
 func (d *Dir) Rename(name, to string, flags uint32) error {
 	if err := goodNames(name, to); err != nil {
@@ -485,18 +553,23 @@ func (d *Dir) Rename(name, to string, flags uint32) error {
 }
 
 func (d *Dir) SetAttr(name string, file File, set SetAttr) error {
+	return d.setAttrAt(top(name), file, set)
+}
+
+func (d *Dir) setAttrAt(a at, file File, set SetAttr) error {
+	r, name := d.in(a)
 	if set.Size != nil {
 		var err error
 		if f, ok := file.(interface{ Truncate(int64) error }); ok {
 			err = f.Truncate(int64(*set.Size))
-		} else if name != "" {
-			err = d.truncate(name, int64(*set.Size))
+		} else if a.path != "" {
+			err = truncate(r, name, int64(*set.Size))
 		}
 		if err != nil {
 			return err
 		}
 	}
-	if name == "" {
+	if a.path == "" {
 		// A file without a name has what its open file has, and one of
 		// TempFile its owner until it gets a name.
 		if f, ok := file.(*dirFile); ok && (set.UID != nil || set.GID != nil) {
@@ -516,19 +589,19 @@ func (d *Dir) SetAttr(name string, file File, set SetAttr) error {
 		}
 		return nil
 	}
-	if badName(name) {
+	if badName(a.path) {
 		return EINVAL
 	}
 	if set.Mode != nil || set.Atime != nil || set.Mtime != nil {
 		// A link's own mode and times are not the host's to change by
 		// its name: the change would be to the file that it leads to.
-		fi, err := d.root.Lstat(name)
+		fi, err := r.Lstat(name)
 		if err != nil {
 			return err
 		}
 		if fi.Mode()&fs.ModeSymlink == 0 {
 			if set.Mode != nil {
-				if err := d.root.Chmod(name, fileMode(*set.Mode)); err != nil {
+				if err := r.Chmod(name, fileMode(*set.Mode)); err != nil {
 					return err
 				}
 			}
@@ -540,14 +613,14 @@ func (d *Dir) SetAttr(name string, file File, set SetAttr) error {
 				mtime = *set.Mtime
 			}
 			if set.Atime != nil || set.Mtime != nil {
-				if err := d.root.Chtimes(name, atime, mtime); err != nil {
+				if err := r.Chtimes(name, atime, mtime); err != nil {
 					return err
 				}
 			}
 		}
 	}
 	if set.UID != nil || set.GID != nil {
-		d.setMark(name, func(m *mark) {
+		d.setMark(a.path, func(m *mark) {
 			if !m.owned {
 				m.owned, m.owner = true, d.Owner
 			}
@@ -562,8 +635,9 @@ func (d *Dir) SetAttr(name string, file File, set SetAttr) error {
 	return nil
 }
 
-func (d *Dir) truncate(name string, size int64) error {
-	f, err := d.root.OpenFile(name, os.O_WRONLY|openNoWait, 0)
+// truncate truncates the file of a name in a directory.
+func truncate(r *os.Root, name string, size int64) error {
+	f, err := r.OpenFile(name, os.O_WRONLY|openNoWait, 0)
 	if err != nil {
 		return err
 	}

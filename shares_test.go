@@ -59,6 +59,10 @@ func guestShares(t *testing.T, cpus int, timeout time.Duration) {
 		t.Fatal(err)
 	}
 	write("sub/nested", []byte("nested\n"))
+	if err := os.MkdirAll(filepath.Join(dir, "deep", "held"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write("deep/held/inside", []byte("inside\n"))
 	if err := os.Symlink("hello.txt", filepath.Join(dir, "link")); err != nil {
 		t.Fatal(err)
 	}
@@ -95,6 +99,7 @@ func guestShares(t *testing.T, cpus int, timeout time.Duration) {
 			line, _ := bufio.NewReader(c).ReadString('\n')
 			os.WriteFile(filepath.Join(dir, "changed.txt"), []byte("the host wrote "+line), 0o644)
 			os.Remove(filepath.Join(dir, "sub", "nested"))
+			os.Rename(filepath.Join(dir, "deep"), filepath.Join(dir, "moved"))
 			fmt.Fprintln(c, "done")
 			c.Close()
 		}
@@ -176,11 +181,17 @@ echo "parallel: $(busybox cat tree/sum1 tree/sum2 tree/sum3 tree/sum4 | busybox 
 busybox rm tree/par? tree/sum?
 busybox df /mnt > /dev/null && echo "df: ok"
 
-# What the host changes while the guest runs.
+# What the host changes while the guest runs, among it the directory that
+# a program works in: the program stays in it.
+cd deep/held
+busybox cat inside > /dev/null
 kwbox vsock open 3=1024 -- busybox sh -c 'echo now >&3; busybox head -n1 <&3' > /dev/null
+echo "held: $(busybox cat inside) $(busybox ls)"
+cd /mnt
 ` + fmt.Sprintf("busybox sleep %s\n", fmt.Sprint(timeout.Seconds()*1.2)) + `
 busybox cat changed.txt
 echo "sub now: $(busybox ls sub | busybox wc -l)"
+echo "moved: $(busybox ls moved) $(busybox ls | busybox grep -c '^deep$' || true)"
 
 # A share that is not to be written.
 busybox head -n1 /ro/hello.txt
@@ -241,6 +252,7 @@ exec busybox poweroff -f
 		"df: ok\n",
 		"the host wrote now\n",
 		"sub now: 0\n",
+		"moved: held 0\n",
 		"read-only: new\n",
 		"read-only: append\n",
 		"read-only: truncate\n",
@@ -256,6 +268,12 @@ exec busybox poweroff -f
 		if !strings.Contains(console, want) {
 			t.Errorf("the guest's console lacks %q", want)
 		}
+	}
+	// A share of a Linux or macOS host holds the directories that the
+	// guest looks into (virtiofs/at.go), and a program stays in one that
+	// the host moves. Elsewhere the program's directory is gone.
+	if held := "held: inside inside\n"; (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && !strings.Contains(console, held) {
+		t.Errorf("the guest's console lacks %q", held)
 	}
 	// What the guest left for the host.
 	if got := read("hello.txt"); got != "hello from the host\nmore\n" {

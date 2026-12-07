@@ -17,6 +17,11 @@ const (
 	openDirectory = 0
 )
 
+// holdDirs: the server names files by the directories that it holds
+// (at.go). Not on Windows, which renames no directory that has something
+// open below it: the host's renames, and the guest's, would fail.
+const holdDirs = false
+
 // badName says whether the host has no file of a name: Windows takes these
 // characters for something else than part of a name, a backslash for one
 // that parts two names.
