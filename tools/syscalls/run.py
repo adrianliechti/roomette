@@ -631,12 +631,14 @@ def unfinished(out, name):
         return []
     started, result = None, []
     for line in open(path, errors="replace"):
-        m = re.match(r"\[ RUN      \] (\S+)", line)
+        # googletest's lines can follow a test's own output on a line,
+        # which it ended without a newline.
+        m = re.search(r"\[ RUN      \] (\S+)", line)
         if m:
             if started:
                 result.append(started)
             started = m.group(1)
-        elif re.match(r"\[ +(OK|FAILED|SKIPPED) +\] ", line):
+        elif re.search(r"\[ +(OK|FAILED|SKIPPED) +\] ", line):
             started = None
     return result + [started] if started else result
 
