@@ -24,10 +24,18 @@ const faultSlots = 256
 
 // A faultRange is code whose faults go on at stub. The handler reads it
 // without a lock: end is written last and taken back first.
-type faultRange struct{ start, end, stub uintptr }
+type faultRange struct {
+	// +checkatomic
+	start uintptr
+	// +checkatomic
+	end uintptr
+	// +checkatomic
+	stub uintptr
+}
 
 var (
-	faultMu   sync.Mutex
+	faultMu sync.Mutex
+	// +checklocks:faultMu
 	faultCode [faultSlots]faultRange
 )
 

@@ -377,7 +377,10 @@ The kernel command line takes `kw.isa=` and `kw.x86isa=` to offer guests fewer f
 go test ./...            # boots real guests
 task roomette:build      # rebuild bundle/roomette.wasm and roomette32.wasm from source
 task cpu:test            # compare both guest CPUs with hardware references
+task checklocks          # check the lock annotations (gVisor's checklocks)
 ```
+
+Fields that a lock guards say so, `// +checklocks:mu`, and so do functions whose caller holds one, `// +checklocks:d.mu`; `task checklocks` (`python3 tools/checklocks/run.py`) builds gVisor's analyzer and reports every access without the lock. Go's race detector cannot stand in for it: a `-race` build has the guest's CPUs take turns. The analyzer reads one field per line: a line of several names shifts the annotations after it. It cannot follow a closure that runs under its caller's lock, so code that holds a lock calls methods instead.
 
 The kernel build requires Docker with BuildKit. It fetches pinned Linux and LLVM revisions and boot tools from their original projects, applies Roomette's patches, and compiles Linux, the initramfs and the ext4 disk template with networking disabled. Clang cross-compiles the ARM64 boot utilities against musl. The build verifies the finished Wasm before replacing the embedded bundles: `roomette.wasm` for the Go host, and `roomette32.wasm`, the same kernel with its addresses lowered to 32 bits, for the browser. Go builds and tests use the checked-in artifact. [Kernel sources and build](tools/kernel)
 

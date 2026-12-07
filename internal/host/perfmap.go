@@ -19,8 +19,10 @@ import (
 var PerfMap = os.Getenv("ROOMETTE_PERF_MAP") != ""
 
 var perf struct {
-	mu     sync.Mutex
-	w      *bufio.Writer
+	mu sync.Mutex
+	// +checklocks:mu
+	w *bufio.Writer
+	// +checklocks:mu
 	failed bool
 }
 
@@ -54,12 +56,13 @@ func NameCodes(names func(add func(start uintptr, size int, name string))) {
 		}
 		perf.w = bufio.NewWriterSize(f, 64<<10)
 	}
+	w := perf.w
 	names(func(start uintptr, size int, name string) {
 		if size > 0 {
-			fmt.Fprintf(perf.w, "%x %x %s\n", start, size, name)
+			fmt.Fprintf(w, "%x %x %s\n", start, size, name)
 		}
 	})
 	// A profiler reads the map when the process has ended, which may be
 	// any time.
-	perf.w.Flush()
+	w.Flush()
 }

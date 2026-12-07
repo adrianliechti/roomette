@@ -19,14 +19,18 @@ func TestBalloonDiscardsWholeHostPages(t *testing.T) {
 	const width = 4
 	const hostBytes = width * balloonPage
 	const pages = 256
-	b := balloon{mem: make([]byte, pages*balloonPage), held: make([]uint64, pages/64)}
+	b := new(balloon)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.mem, b.held = make([]byte, pages*balloonPage), make([]uint64, pages/64)
+	all := b.mem
 	discards := 0
 	discard := func(mem []byte) {
 		t.Helper()
 		if len(mem) < hostBytes {
 			return // the host cannot discard a partial page
 		}
-		if len(mem) != hostBytes || &mem[0] != &b.mem[hostBytes] {
+		if len(mem) != hostBytes || &mem[0] != &all[hostBytes] {
 			t.Fatal("discard must cover the complete second host page")
 		}
 		discards++

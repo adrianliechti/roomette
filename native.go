@@ -39,10 +39,11 @@ type native struct {
 	// g is held by whoever calls the CPU's translators: the CPU while it
 	// runs guest code, the kernel's calls for it, and another CPU that
 	// answers for it what it was asked while it does neither.
-	g       sync.Mutex
-	irq     atomic.Uint64 // where the kernel keeps the CPU's interrupts
-	asked   atomic.Bool   // asks is not empty
-	inbox   sync.Mutex
+	g     sync.Mutex
+	irq   atomic.Uint64 // where the kernel keeps the CPU's interrupts
+	asked atomic.Bool   // asks is not empty
+	inbox sync.Mutex
+	// +checklocks:inbox
 	asks    []ask
 	spare   []ask // room for asks, which whoever holds g has
 	urged   [64]urged
@@ -241,6 +242,11 @@ func (s *siblings) join(n *native) {
 
 // enter begins a stretch of the guest's code on the CPU whose state is at
 // cpu, or a call of the kernel for the CPU's translators (cpu is 0 then).
+//
+// It takes the CPU's lock if there are other CPUs, and leave gives it up,
+// which checklocks cannot follow.
+//
+// +checklocksignore
 func (n *native) enter(cpu uint64) {
 	s := n.others
 	if s == nil {
@@ -272,6 +278,11 @@ func (n *native) leave() {
 // asked meanwhile, and so does whoever finds, having given it up, that
 // nobody else has taken it since: an ask that found the lock held is not
 // left over.
+//
+// It gives the lock up and may take it again (TryLock), which checklocks
+// cannot follow.
+//
+// +checklocksignore
 func (n *native) release() {
 	for {
 		n.g.Unlock()

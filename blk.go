@@ -74,7 +74,8 @@ type disk struct {
 	spin     bool
 	inflight atomic.Int32
 	// done is what the worker finished, for a CPU to return (Serve).
-	mu   sync.Mutex
+	mu sync.Mutex
+	// +checklocks:mu
 	done []*blkRequest
 }
 

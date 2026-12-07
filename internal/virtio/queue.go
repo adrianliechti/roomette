@@ -26,12 +26,21 @@ type Queue struct {
 	slot *slot
 	// mu is for the device's place in the two rings, which the guest's
 	// CPUs move at the same time.
-	mu                sync.Mutex
-	mem               []byte
-	num               uint32
-	desc, avail, used uint64
-	next              uint16 // of the available ring: the chain to take next
-	idx               uint16 // of the used ring: how many the device returned
+	mu sync.Mutex
+	// +checklocks:mu
+	mem []byte
+	// +checklocks:mu
+	num uint32
+	// +checklocks:mu
+	desc uint64
+	// +checklocks:mu
+	avail uint64
+	// +checklocks:mu
+	used uint64
+	// +checklocks:mu
+	next uint16 // of the available ring: the chain to take next
+	// +checklocks:mu
+	idx uint16 // of the used ring: how many the device returned
 	// With VIRTIO_RING_F_EVENT_IDX (event) the two sides tell each other
 	// at which index of its ring to be told: the driver after which used
 	// chain to interrupt it (used_event, after the available ring), the
@@ -39,10 +48,14 @@ type Queue struct {
 	// the used ring). signalled is the used ring's index when the device
 	// last decided whether to interrupt; asked is the avail_event that it
 	// last wrote, if armed.
-	event     bool
+	// +checklocks:mu
+	event bool
+	// +checklocks:mu
 	signalled uint16
-	asked     uint16
-	armed     bool
+	// +checklocks:mu
+	asked uint16
+	// +checklocks:mu
+	armed bool
 }
 
 // A Chain is one request of the driver: buffers that it filled for the
@@ -93,6 +106,8 @@ func store16(mem []byte, at uint64, v uint16) {
 
 // availIndex is the available ring's index: how many chains the driver
 // made available. The ring's flags and its index are one word.
+//
+// +checklocks:q.mu
 func (q *Queue) availIndex() uint16 { return uint16(atomic.LoadUint32(word(q.mem, q.avail)) >> 16) }
 
 // Pop takes the next chain that the driver made available into c, whose
@@ -135,6 +150,8 @@ func (q *Queue) Pop(c *Chain) bool {
 const maxIndirect = 1024
 
 // walk collects the buffers of the chain that begins at descriptor head.
+//
+// +checklocks:q.mu
 func (q *Queue) walk(head uint16, c *Chain) bool {
 	c.Head, c.Out, c.In = head, c.Out[:0], c.In[:0]
 	table, count := q.mem[q.desc:q.desc+16*uint64(q.num)], q.num
@@ -211,6 +228,8 @@ func (q *Queue) Push(head uint16, n uint32) {
 // push returns chains to the driver, which finds them all at once: the
 // ring's flags, which the device leaves at zero, and its index are one word,
 // stored after the entries.
+//
+// +checklocks:q.mu
 func (q *Queue) push(used ...Used) {
 	for i, u := range used {
 		at := q.used + 4 + 8*uint64(uint32(q.idx+uint16(i))%q.num)

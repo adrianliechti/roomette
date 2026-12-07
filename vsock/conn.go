@@ -17,39 +17,63 @@ import (
 // not read holds the writer back; and the guest's writer waits likewise
 // while the host is a megabyte behind with reading.
 type Conn struct {
-	d           *device
-	local, peer uint32 // the host's port and the guest's
+	d     *device
+	local uint32 // the host's port
+	peer  uint32 // the guest's
 
 	wmu sync.Mutex // one Write at a time
 
-	mu      sync.Mutex
-	cond    sync.Cond
+	mu   sync.Mutex
+	cond sync.Cond
+	// +checklocks:mu
 	dialing chan error // what Dial waits for
-	open    bool       // the guest answered the host's request
+	// +checklocks:mu
+	open bool // the guest answered the host's request
 
 	// What the guest sent: the bytes that wait for Read, how many Read
 	// took in all (fwd_cnt), and how many of those the guest knows of.
-	buf       ring
-	fwd, told uint32
-	crediting bool  // a credit update is on its way
-	rerr      error // what Read returns once buf is empty
+	// +checklocks:mu
+	buf ring
+	// +checklocks:mu
+	fwd uint32
+	// +checklocks:mu
+	told uint32
+	// +checklocks:mu
+	crediting bool // a credit update is on its way
+	// +checklocks:mu
+	rerr error // what Read returns once buf is empty
 
 	// What the host sends: the bytes of the Write that waits, how many
 	// went, and the room at the guest's end as its last packet had it.
-	wbuf               []byte
-	wdone              int
-	sent               uint32 // tx_cnt
-	peerAlloc, peerFwd uint32
-	asked              bool  // the host asked how much room there is
-	werr               error // what Write returns
-	queued             bool  // among the device's ready streams (device.qmu)
+	// +checklocks:mu
+	wbuf []byte
+	// +checklocks:mu
+	wdone int
+	// +checklocks:mu
+	sent uint32 // tx_cnt
+	// +checklocks:mu
+	peerAlloc uint32
+	// +checklocks:mu
+	peerFwd uint32
+	// +checklocks:mu
+	asked bool // the host asked how much room there is
+	// +checklocks:mu
+	werr   error // what Write returns
+	queued bool  // among the device's ready streams (device.qmu)
 
-	closed   bool   // Close was called
-	gone     bool   // the device no longer knows the stream
-	shut     uint32 // the directions that the host ended
+	// +checklocks:mu
+	closed bool // Close was called
+	// +checklocks:mu
+	gone bool // the device no longer knows the stream
+	// +checklocks:mu
+	shut uint32 // the directions that the host ended
+	// +checklocks:mu
 	peerShut uint32 // the directions that the guest ended
 
-	rdeadline, wdeadline deadline
+	// +checklocks:mu
+	rdeadline deadline
+	// +checklocks:mu
+	wdeadline deadline
 }
 
 func newConn(d *device, local, peer uint32) *Conn {
@@ -175,6 +199,8 @@ func (c *Conn) fill(in [][]byte, room int) int {
 // address fills in what every packet of the stream has: its ends, and how
 // much the host's reader took, which the guest then knows. The caller
 // holds the lock.
+//
+// +checklocks:c.mu
 func (c *Conn) address(h *header) {
 	h.srcCID, h.dstCID = Host, Guest
 	h.srcPort, h.dstPort = c.local, c.peer
@@ -204,21 +230,16 @@ func (c *Conn) packet(h *header, bufs [][]byte) (gone bool) {
 		// A writer that waited for room has its turn again.
 		c.d.enqueue(c)
 	}
-	reset := func() bool {
-		c.d.queue(control{h: header{op: opReset}, c: c})
-		c.finish(syscall.ECONNRESET, syscall.ECONNRESET)
-		return true
-	}
 	switch h.op {
 	case opResponse:
 		if c.dialing == nil || c.open {
-			return reset()
+			return c.reset()
 		}
 		c.open = true
 		c.dialing <- nil
 	case opData:
 		if c.dialing != nil && !c.open {
-			return reset()
+			return c.reset()
 		}
 		if c.rerr != nil {
 			// The host's reader is gone, as the guest knows or will.
@@ -226,7 +247,7 @@ func (c *Conn) packet(h *header, bufs [][]byte) (gone bool) {
 		}
 		if uint64(h.length) > uint64(bufferSize-c.buf.n) {
 			// More than the guest was told there is room for.
-			return reset()
+			return c.reset()
 		}
 		c.buf.write(bufs, int(h.length))
 		c.cond.Broadcast()
@@ -258,14 +279,26 @@ func (c *Conn) packet(h *header, bufs [][]byte) (gone bool) {
 		}
 		return true
 	default:
-		return reset()
+		return c.reset()
 	}
 	return false
+}
+
+// reset ends a stream whose guest broke the protocol: it hears a reset,
+// and the host's Read and Write that the connection was reset.
+//
+// +checklocks:c.mu
+func (c *Conn) reset() bool {
+	c.d.queue(control{h: header{op: opReset}, c: c})
+	c.finish(syscall.ECONNRESET, syscall.ECONNRESET)
+	return true
 }
 
 // finish is the end of the stream by the guest or the device: what Read
 // returns after the bytes that are there, and Write at once, unless they
 // had an end already. The caller holds the lock.
+//
+// +checklocks:c.mu
 func (c *Conn) finish(rerr, werr error) {
 	c.gone = true
 	if c.rerr == nil {

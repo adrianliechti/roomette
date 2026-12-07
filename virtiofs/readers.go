@@ -23,8 +23,10 @@ const maxReaders = 64
 // readers are the files that the server opened to read for the kernel, by
 // the ids of their nodes.
 type readers struct {
-	mu    sync.Mutex
+	mu sync.Mutex
+	// +checklocks:mu
 	files map[uint64]*reader
+	// +checklocks:mu
 	clock uint64
 }
 
@@ -97,6 +99,8 @@ func (d *device) reader(n *node) (*reader, Errno) {
 }
 
 // use counts another user of a reader. The caller holds mu.
+//
+// +checklocks:rs.mu
 func (rs *readers) use(r *reader) {
 	r.users++
 	rs.clock++
@@ -105,6 +109,8 @@ func (rs *readers) use(r *reader) {
 
 // oldest is the id of the reader that was used least recently. The caller
 // holds mu.
+//
+// +checklocks:rs.mu
 func (rs *readers) oldest() uint64 {
 	var id uint64
 	var oldest *reader
@@ -118,6 +124,8 @@ func (rs *readers) oldest() uint64 {
 
 // drop lets go of the reader of a node, and adds its file to closing if no
 // request reads it. The caller holds mu.
+//
+// +checklocks:rs.mu
 func (rs *readers) drop(id uint64, closing []File) []File {
 	r := rs.files[id]
 	if r == nil {

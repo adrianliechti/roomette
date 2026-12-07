@@ -58,8 +58,10 @@ type handle struct {
 	flags OpenFlags
 	// A directory's entries, as they were when the guest began to read
 	// it: a program that reads on gets each file once.
-	mu      sync.Mutex
-	loaded  bool
+	mu sync.Mutex
+	// +checklocks:mu
+	loaded bool
+	// +checklocks:mu
 	entries []Entry
 }
 
@@ -89,6 +91,9 @@ func (d *device) node(id uint64) *node {
 
 // path is the name for the FS of a node, or with name of the file of that
 // name in the node's directory. A node without a place has none: ESTALE.
+// The name is the node's for as long as the tree is held.
+//
+// +checklocksread:d.tree
 func (d *device) path(n *node, name string) (string, Errno) {
 	if name != "" && !valid(name) {
 		return "", EINVAL
@@ -178,6 +183,8 @@ func (d *device) peek(parent *node, name string) uint64 {
 }
 
 // detach takes a node's place in the tree from it. The caller holds mu.
+//
+// +checklocks:d.mu
 func (d *device) detach(n *node) {
 	if n.parent == nil {
 		return
@@ -241,6 +248,13 @@ func (d *device) place(n, parent *node, name string) {
 	if old := parent.children[name]; old != nil && old != n {
 		d.detach(old)
 	}
+	d.link(n, parent, name)
+}
+
+// link puts a node under a name of a directory.
+//
+// +checklocks:d.mu
+func (d *device) link(n, parent *node, name string) {
 	if parent.children == nil {
 		parent.children = map[string]*node{}
 	}
@@ -263,19 +277,11 @@ func (d *device) move(from *node, name string, to *node, toName string, exchange
 			b.parent = nil
 		}
 	}
-	place := func(n *node, parent *node, name string) {
-		if n == nil {
-			return
-		}
-		if parent.children == nil {
-			parent.children = map[string]*node{}
-		}
-		n.parent, n.name = parent, name
-		parent.children[name] = n
+	if a != nil {
+		d.link(a, to, toName)
 	}
-	place(a, to, toName)
-	if exchange {
-		place(b, from, name)
+	if exchange && b != nil {
+		d.link(b, from, name)
 	}
 }
 

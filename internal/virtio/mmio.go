@@ -81,6 +81,8 @@ func (s *slot) features() uint64 {
 
 // queue is what the driver wrote of the queue that it selected, or nil if
 // the device has no such queue. The caller holds mu.
+//
+// +checklocks:s.mu
 func (s *slot) queue() *queueRegisters {
 	r := &s.regs
 	if int(r.queueSel) >= len(s.sizes) {

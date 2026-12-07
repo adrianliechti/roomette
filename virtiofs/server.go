@@ -32,11 +32,16 @@ type device struct {
 	// from everything else that calls a file by its path.
 	tree sync.RWMutex
 	// mu is for the nodes and the handles.
-	mu         sync.Mutex
-	root       *node
-	nodes      map[uint64]*node
-	handles    map[uint64]*handle
-	nextNode   uint64
+	mu sync.Mutex
+	// +checklocks:mu
+	root *node
+	// +checklocks:mu
+	nodes map[uint64]*node
+	// +checklocks:mu
+	handles map[uint64]*handle
+	// +checklocks:mu
+	nextNode uint64
+	// +checklocks:mu
 	nextHandle uint64
 }
 
@@ -625,24 +630,33 @@ func (r *request) link() uint32 {
 		return r.fail(ESTALE)
 	}
 	name, _ := text(r.args[8:])
-	return r.add(name, func(path string) error {
-		from, e := d.path(file, "")
-		if e == ESTALE {
-			// A file without a name, as one of TempFile, gets one through
-			// its open file, and the kernel keeps the file's id for it.
-			if f, ok := d.file(file).(interface{ Link(string) error }); ok {
-				if err := f.Link(path); err != nil {
-					return err
-				}
-				d.place(file, parent, name)
-				return nil
-			}
+	d.tree.RLock()
+	defer d.tree.RUnlock()
+	path, e := d.path(parent, name)
+	if e != 0 {
+		return r.fail(e)
+	}
+	from, e := d.path(file, "")
+	switch {
+	case e == ESTALE:
+		// A file without a name, as one of TempFile, gets one through its
+		// open file, and the kernel keeps the file's id for it.
+		f, ok := d.file(file).(interface{ Link(string) error })
+		if !ok {
+			return r.fail(ESTALE)
 		}
-		if e != 0 {
-			return e
+		if err := f.Link(path); err != nil {
+			return r.fail(errno(err))
 		}
-		return d.fs.Link(from, path)
-	})
+		d.place(file, parent, name)
+	case e != 0:
+		return r.fail(e)
+	default:
+		if err := d.fs.Link(from, path); err != nil {
+			return r.fail(errno(err))
+		}
+	}
+	return r.entry(parent, name, path)
 }
 
 func (r *request) unlink() uint32 {

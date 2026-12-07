@@ -27,11 +27,14 @@ import (
 // processes' IDs, so a task is a number of its own: that of its register
 // frame, which a task that begins after another ended may have again.
 type tracer struct {
-	mu    sync.Mutex
-	w     *bufio.Writer
-	ram   []byte
+	mu sync.Mutex
+	// +checklocks:mu
+	w   *bufio.Writer
+	ram []byte
+	// +checklocks:mu
 	calls map[uint64]*traced // by register frame
-	tasks map[uint64]int     // the number of each register frame
+	// +checklocks:mu
+	tasks map[uint64]int // the number of each register frame
 }
 
 // A traced call is one that the kernel has, until the task runs again.
@@ -175,6 +178,8 @@ func (t *tracer) resume(regs uint64) {
 }
 
 // task is the number of a register frame. The caller holds mu.
+//
+// +checklocks:t.mu
 func (t *tracer) task(regs uint64) int {
 	n, ok := t.tasks[regs]
 	if !ok {
@@ -185,6 +190,8 @@ func (t *tracer) task(regs uint64) int {
 }
 
 // print prints a call that returned. The caller holds mu.
+//
+// +checklocks:t.mu
 func (t *tracer) print(task int, c *traced, result string) {
 	fmt.Fprintf(t.w, "[task %d] %s = %s <%.6f>\n", task, c.text, result, time.Since(c.at).Seconds())
 	t.w.Flush()

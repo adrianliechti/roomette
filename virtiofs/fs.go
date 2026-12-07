@@ -86,9 +86,11 @@ type fsFile struct {
 	at io.ReaderAt
 	// For a file that does not: one read at a time, and the file's data
 	// once it is read whole.
-	mu     sync.Mutex
+	mu sync.Mutex
+	// +checklocks:mu
 	loaded bool
-	data   []byte
+	// +checklocks:mu
+	data []byte
 }
 
 func (f *fsFile) ReadAt(p []byte, offset int64) (int, error) {

@@ -74,10 +74,12 @@ type Network struct {
 	mu     sync.Mutex
 	// closers are the network's services and the host's sockets that
 	// Publish opened.
+	// +checklocks:mu
 	closers []io.Closer
-	closed  bool
-	close   sync.Once
-	stop    func() bool
+	// +checklocks:mu
+	closed bool
+	close  sync.Once
+	stop   func() bool
 }
 
 // address is an IPv4 or IPv6 address for the stack, and which of the two.
@@ -442,15 +444,23 @@ type link struct {
 	features atomic.Uint64
 	// tx and rx let one CPU at a time move packets each way, in their
 	// order.
-	tx, rx  sync.Mutex
-	chain   virtio.Chain // tx
+	tx sync.Mutex
+	rx sync.Mutex
+	// +checklocks:tx
+	chain virtio.Chain // tx
+	// +checklocks:rx
 	buffers virtio.Chain // rx
-	room    [][]byte
-	used    []virtio.Used
+	// +checklocks:rx
+	room [][]byte
+	// +checklocks:rx
+	used []virtio.Used
 
-	mu      sync.Mutex
-	queues  []*virtio.Queue
-	wake    func()
+	mu sync.Mutex
+	// +checklocks:mu
+	queues []*virtio.Queue
+	// +checklocks:mu
+	wake func()
+	// +checklocks:mu
 	pending []*stack.PacketBuffer
 
 	// sent is the guest's frames on their way into the stack, which a
@@ -556,10 +566,13 @@ func (l *link) Serve() { l.fill() }
 func (l *link) send() {
 	l.tx.Lock()
 	defer l.tx.Unlock()
-	if len(l.queues) <= netTransmit {
+	l.mu.Lock()
+	queues := l.queues
+	l.mu.Unlock()
+	if len(queues) <= netTransmit {
 		return
 	}
-	q := l.queues[netTransmit]
+	q := queues[netTransmit]
 	sent := false
 	for q.Pop(&l.chain) {
 		if pkt := l.packet(l.chain.Out); pkt != nil {
@@ -635,6 +648,8 @@ func (l *link) fill() {
 // receive copies a packet to the guest's buffers, and says false if these
 // do not hold it yet. A packet that no buffers of the guest will ever hold
 // is lost.
+//
+// +checklocks:l.rx
 func (l *link) receive(q *virtio.Queue, pkt *stack.PacketBuffer, features uint64) bool {
 	total := netHeaderSize + pkt.Size()
 	l.used, l.room = l.used[:0], l.room[:0]
@@ -674,11 +689,9 @@ func (l *link) receive(q *virtio.Queue, pkt *stack.PacketBuffer, features uint64
 	}
 	binary.LittleEndian.PutUint16(h[10:], uint16(len(l.used)))
 
-	room := l.room
-	write := func(p []byte) { room = virtio.Skip(room, virtio.Write(room, p)) }
-	write(h[:])
+	room := virtio.Skip(l.room, virtio.Write(l.room, h[:]))
 	for _, b := range pkt.AsSlices() {
-		write(b)
+		room = virtio.Skip(room, virtio.Write(room, b))
 	}
 	q.PushAll(l.used)
 	return true
