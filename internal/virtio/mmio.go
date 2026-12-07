@@ -76,7 +76,7 @@ func (b *Bus) at(addr uint64) (*slot, uint64) {
 
 // features is what the device offers, with the transport's features.
 func (s *slot) features() uint64 {
-	return s.dev.Features() | featureVersion1 | featureIndirect
+	return s.dev.Features() | featureVersion1 | featureIndirect | featureEventIdx
 }
 
 // queue is what the driver wrote of the queue that it selected, or nil if

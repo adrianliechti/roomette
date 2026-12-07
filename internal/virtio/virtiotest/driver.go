@@ -6,7 +6,9 @@ package virtiotest
 
 import (
 	"encoding/binary"
+	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"github.com/adrianliechti/roomette/internal/virtio"
 )
@@ -70,6 +72,8 @@ const (
 	statusDriver      = 2
 	statusDriverOK    = 4
 	statusFeaturesOK  = 8
+
+	featureEventIdx = 1 << 29
 )
 
 func (d *Driver) read(off uint64) uint32 { return uint32(d.bus.Read(0, virtio.Base+off, 4)) }
@@ -227,12 +231,36 @@ func (d *Driver) Kick(q int) bool { return d.write(regQueueNotify, uint32(q)) }
 // interrupts.
 func (d *Driver) Poll() bool { return d.bus.Poll() }
 
+// word is the 32 bits of Mem at a multiple of 4, which the device reads
+// and writes at once.
+func (d *Driver) word(at uint64) *uint32 { return (*uint32)(unsafe.Pointer(&d.Mem[at])) }
+
 // Used is the chains that the device returned on queue q since the last
-// call, whose descriptors are free again.
+// call, whose descriptors are free again. With EVENT_IDX it then asks for
+// an interrupt at the next one, as the kernel's driver does once it has
+// taken what there was, and takes what came before the device could see
+// that.
 func (d *Driver) Used(q int) []virtio.Used {
 	vq := d.queues[q]
 	var used []virtio.Used
-	for idx := binary.LittleEndian.Uint16(d.Mem[vq.used+2:]); vq.seen != idx; vq.seen++ {
+	for {
+		idx := uint16(atomic.LoadUint32(d.word(vq.used)) >> 16)
+		if idx == vq.seen && d.Features&featureEventIdx != 0 {
+			// used_event, after the ring; the half word beside it is
+			// the driver's own room.
+			atomic.StoreUint32(d.word(vq.avail+4+2*uint64(vq.n)), uint32(vq.seen))
+			idx = uint16(atomic.LoadUint32(d.word(vq.used)) >> 16)
+		}
+		if idx == vq.seen {
+			return used
+		}
+		used = d.take(vq, idx, used)
+	}
+}
+
+// take adds the chains that the device returned up to idx to used.
+func (d *Driver) take(vq *queue, idx uint16, used []virtio.Used) []virtio.Used {
+	for ; vq.seen != idx; vq.seen++ {
 		at := vq.used + 4 + 8*uint64(vq.seen%vq.n)
 		u := virtio.Used{Head: uint16(binary.LittleEndian.Uint32(d.Mem[at:])), Len: binary.LittleEndian.Uint32(d.Mem[at+4:])}
 		used = append(used, u)

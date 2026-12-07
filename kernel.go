@@ -67,9 +67,6 @@ type Config struct {
 	// the guest and the host, with no network between them (vsock.New).
 	// Without it the guest has no such sockets.
 	Sockets *vsock.Device
-	// Balloon, if set, is how the host asks the guest for memory back
-	// while it runs. Memory that the guest frees comes back without it.
-	Balloon *Balloon
 	// Shares are the file systems of the host that the guest mounts, each
 	// by its tag: mount -t virtiofs TAG DIRECTORY.
 	Shares []Share
@@ -208,6 +205,11 @@ type machine struct {
 	boot     time.Time
 	finished chan error
 }
+
+// monotonic is the guest's monotonic clock, in nanoseconds since boot: the
+// kernel's clocksource, and the counter of its tasks, whose vDSO adds what
+// passed on it to the time that the kernel last took.
+func (m *machine) monotonic() uint64 { return uint64(time.Since(m.boot)) }
 
 func knownDevice(n string) bool {
 	switch n {

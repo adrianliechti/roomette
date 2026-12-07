@@ -1,7 +1,7 @@
 FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS node
 FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS tools
 ENV DEBIAN_FRONTEND=noninteractive
-ARG LLVM_DEB=1:23.1.6~++20261116013850+5b10d2d74929-1~exp1~20261116133903.98
+ARG LLVM_DEB=1:23.1.8~++20261201074025+07d1eed783f3-1~exp1~20261201194036.104
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg && \
     curl -fsSLo /tmp/llvm.key https://apt.llvm.org/llvm-snapshot.gpg.key && \
     gpg --dearmor -o /usr/share/keyrings/llvm.gpg /tmp/llvm.key && \
@@ -19,8 +19,8 @@ RUN git init -q /linux && git -C /linux fetch --depth=1 https://git.kernel.org/p
     git -C /linux checkout -q --detach FETCH_HEAD && test "$(git -C /linux rev-parse HEAD)" = "$LINUX_REV"
 
 FROM tools AS llvm-source
-# llvmorg-23.1.6. Only lld is patched.
-ARG LLVM_REV=5b10d2d74929eae78912771222c9855af97496f4
+# release/23.x at 23.1.8, the commit that apt.llvm.org builds clang-23 from. Only lld is patched.
+ARG LLVM_REV=07d1eed783f3672af9c2d126a13339cad0fe0273
 RUN git init -q /llvm && git -C /llvm remote add origin https://github.com/llvm/llvm-project.git && \
     git -C /llvm sparse-checkout set lld cmake libunwind/include && \
     git -C /llvm fetch --depth=1 --filter=blob:none origin "$LLVM_REV" && git -C /llvm checkout -q --detach FETCH_HEAD && \

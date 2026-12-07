@@ -119,7 +119,9 @@ func main() {
 		// clear}, or null if the browser cannot run them: run(cpu, regs)
 		// and runX64 for cpu_run and cpu_x64_run to call first, and clear
 		// for cpu_clear. A jit of "timed" has the translators measure
-		// their times for jitStats.
+		// their times for jitStats. The sixth argument, a function, is the
+		// kernel's monotonic clock in nanoseconds, which the guest's
+		// counter reads.
 		"attach": js.FuncOf(func(_ js.Value, args []js.Value) any {
 			h.memory = args[0]
 			pager := js.Global().Get("Function").New("memory", pagerJS).Invoke(h.memory)
@@ -128,6 +130,10 @@ func main() {
 			h.ram = make([]byte, size)
 			h.mirror = mmu.NewMirror(size>>12, h.fetch)
 			h.cpu = guest.New(h.ram, h.mirror)
+			if len(args) > 5 && args[5].Type() == js.TypeFunction {
+				monotonic := args[5]
+				h.cpu.SetClock(func() uint64 { return uint64(monotonic.Invoke().Float()) })
+			}
 			if len(args) < 2 || !args[1].Truthy() {
 				return nil
 			}

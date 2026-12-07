@@ -39,6 +39,14 @@ func New(ram []byte, mirror *mmu.Mirror) *CPU {
 	return c
 }
 
+// SetClock makes the guest's counter, CNTVCT_EL0 and the time-stamp
+// counter, read clock: the host's monotonic clock in nanoseconds that the
+// kernel's clocksource reads.
+func (c *CPU) SetClock(clock func() uint64) {
+	c.ref.SetClock(clock)
+	c.x86.SetClock(clock)
+}
+
 // Interpreter is the AArch64 interpreter, for a translator that leaves to
 // it what it does not take; X86 is the x86-64 one.
 func (c *CPU) Interpreter() *a64.Interpreter { return c.ref }

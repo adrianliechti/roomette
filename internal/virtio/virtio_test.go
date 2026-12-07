@@ -1,6 +1,9 @@
 package virtio
 
-import "testing"
+import (
+	"encoding/binary"
+	"testing"
+)
 
 // idle is a device that does nothing but keep the wake it was started with.
 type idle struct {
@@ -46,7 +49,7 @@ func TestRegisters(t *testing.T) {
 	low := read(b, regDeviceFeatures)
 	write(b, regDeviceFeatSel, 1)
 	high := read(b, regDeviceFeatures)
-	if low != 1<<5|featureIndirect || high != 1 {
+	if low != 1<<5|featureIndirect|featureEventIdx || high != 1 {
 		t.Fatalf("features %#x %#x", high, low)
 	}
 	// A feature that the device does not offer is refused.
@@ -148,5 +151,104 @@ func TestWakeAfterClose(t *testing.T) {
 	d.wake()
 	if kicks != 1 {
 		t.Fatalf("a wake after Close kicked a CPU: %d kicks", kicks)
+	}
+}
+
+// ring is a driver's split virtqueue of n entries in mem: the descriptors
+// at 0, the available ring at 4096 and the used ring at 8192.
+type ring struct {
+	mem   []byte
+	n     uint16
+	avail uint16
+}
+
+const ringDesc, ringAvail, ringUsed = 0, 4096, 8192
+
+// add makes a chain of one buffer available, and says whether the driver
+// notifies the device of it: always, or with event indices if the device
+// asked for this one.
+func (r *ring) add(event bool) bool {
+	le := binary.LittleEndian
+	d := uint64(r.avail % r.n)
+	le.PutUint64(r.mem[ringDesc+16*d:], 0x10000)
+	le.PutUint32(r.mem[ringDesc+16*d+8:], 64)
+	le.PutUint16(r.mem[ringAvail+4+2*d:], uint16(d))
+	old := r.avail
+	r.avail++
+	le.PutUint16(r.mem[ringAvail+2:], r.avail)
+	if !event {
+		return true
+	}
+	at := le.Uint16(r.mem[ringUsed+4+8*uint64(r.n):])
+	return r.avail-at-1 < r.avail-old
+}
+
+// usedEvent asks to be interrupted after the used chain of that index.
+func (r *ring) usedEvent(i uint16) {
+	binary.LittleEndian.PutUint16(r.mem[ringAvail+4+2*uint64(r.n):], i)
+}
+
+// With event indices the driver notifies the device of the first chain
+// that it makes available after the device took all, and of no other, and
+// the device interrupts the driver once the chain that it asked about is
+// used.
+func TestEventIndex(t *testing.T) {
+	mem := make([]byte, 1<<17)
+	r := &ring{mem: mem, n: 8}
+	for _, event := range []bool{false, true} {
+		q := &Queue{slot: &slot{}}
+		q.set(mem, uint32(r.n), ringDesc, ringAvail, ringUsed, event)
+		clear(mem[:3*4096])
+		r.avail = 0
+		var c Chain
+		if q.Pop(&c) {
+			t.Fatal("a chain from an empty ring")
+		}
+		// The device took all: the next chain is notified, the one after
+		// it not, until the device took all again.
+		if !r.add(event) || r.add(event) != !event {
+			t.Fatalf("event %v: notified wrongly", event)
+		}
+		for i := 0; i < 2; i++ {
+			if !q.Pop(&c) || c.Head != uint16(i) || len(c.Out) != 1 || len(c.Out[0]) != 64 {
+				t.Fatalf("event %v: chain %d: %+v", event, i, c)
+			}
+		}
+		if q.Pop(&c) || !r.add(event) {
+			t.Fatalf("event %v: the chain after the device took all was not notified", event)
+		}
+		// Undone: the device asks for no chain that it has.
+		q.Pop(&c)
+		q.Undo()
+		if r.add(event) != !event {
+			t.Fatalf("event %v: notified of a chain while the device had one", event)
+		}
+
+		// Interrupts: after the third used chain only.
+		r.usedEvent(2)
+		q.slot.pending.Store(0)
+		interrupted := func() bool {
+			was := q.slot.pending.Load() != 0
+			q.slot.pending.Store(0)
+			return was
+		}
+		for i, want := range []bool{!event, !event, true, !event} {
+			q.Push(uint16(i), 0)
+			q.Interrupt()
+			if interrupted() != want {
+				t.Errorf("event %v: used chain %d: interrupt %v", event, i, !want)
+			}
+		}
+		// Several at once that pass the index: one interrupt.
+		r.usedEvent(5)
+		q.PushAll([]Used{{Head: 4}, {Head: 5}, {Head: 6}})
+		q.Interrupt()
+		if !interrupted() {
+			t.Errorf("event %v: no interrupt for chains that passed the index", event)
+		}
+		q.Interrupt()
+		if interrupted() && event {
+			t.Error("an interrupt without a used chain")
+		}
 	}
 }

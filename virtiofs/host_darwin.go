@@ -2,8 +2,11 @@ package virtiofs
 
 import (
 	"io/fs"
+	"os"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // How the host opens a file without waiting for what a FIFO or a device
@@ -50,3 +53,71 @@ func hostStatFS(path string) (StatFS, error) {
 		FilesFree:       st.Ffree,
 	}, nil
 }
+
+// fd calls f with the descriptor of an open file of the host.
+func fd(file *os.File, f func(fd int) error) error {
+	c, err := file.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var ferr error
+	if err := c.Control(func(fd uintptr) { ferr = f(int(fd)) }); err != nil {
+		return err
+	}
+	return ferr
+}
+
+// hostAllocate allocates with F_PREALLOCATE, which takes storage after the
+// end of what the file has, and then grows the file over it unless mode
+// says to keep its size. macOS frees no range of a file through this:
+// AllocPunchHole and AllocZeroRange are refused.
+func hostAllocate(f *os.File, mode uint32, offset, length int64) error {
+	if mode&^AllocKeepSize != 0 {
+		return EOPNOTSUPP
+	}
+	var st unix.Stat_t
+	if err := fd(f, func(fd int) error { return unix.Fstat(fd, &st) }); err != nil {
+		return err
+	}
+	end := offset + length
+	if more := end - st.Blocks*512; more > 0 {
+		store := unix.Fstore_t{Flags: unix.F_ALLOCATEALL, Posmode: unix.F_PEOFPOSMODE, Length: more}
+		if err := fd(f, func(fd int) error { return unix.FcntlFstore(uintptr(fd), unix.F_PREALLOCATE, &store) }); err != nil {
+			return err
+		}
+	}
+	if mode&AllocKeepSize == 0 && end > st.Size {
+		return f.Truncate(end)
+	}
+	return nil
+}
+
+// hostSeekData is lseek(2) with SEEK_DATA or SEEK_HOLE, whose numbers
+// macOS has the other way round.
+func hostSeekData(f *os.File, offset int64, whence int) (int64, error) {
+	if whence == SeekData {
+		whence = unix.SEEK_DATA
+	} else {
+		whence = unix.SEEK_HOLE
+	}
+	return f.Seek(offset, whence)
+}
+
+// hostCopy has no call of macOS's own: clonefile(2) makes a whole new file,
+// and fcopyfile(3) copies whole files too.
+func hostCopy(dst, src *os.File, offset, srcOffset, n int64) (int64, bool, error) {
+	return 0, false, nil
+}
+
+// hostSync is sync(2): macOS syncs no single file system.
+func hostSync(*os.Root) error { return unix.Sync() }
+
+// The guest's user. attributes are the host's own, which have no
+// namespaces: com.apple.quarantine is user.com.apple.quarantine. Those of
+// the guest's other namespaces have names of their own (xattr_unix.go).
+const (
+	xattrUser    = ""
+	xattrCreate  = unix.XATTR_CREATE
+	xattrReplace = unix.XATTR_REPLACE
+	noXattr      = unix.ENOATTR
+)

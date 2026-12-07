@@ -22,7 +22,7 @@ CONFIG_TASK_IO_ACCOUNTING=y
 # /proc/PID/mem writable without being a ptracer: programs that patch
 # their own code through /proc/self/mem
 CONFIG_PROC_MEM_ALWAYS_FORCE=y
-# time namespaces (unshare -T); the offsets apply in the syscalls (no vDSO)
+# time namespaces (unshare -T); the vDSO leaves their clocks to the syscalls
 CONFIG_TIME_NS=y
 CONFIG_BLK_DEV_INITRD=y
 # CONFIG_RD_BZIP2 is not set

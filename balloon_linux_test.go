@@ -11,9 +11,11 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/adrianliechti/roomette/internal/host"
 	"github.com/adrianliechti/roomette/vsock"
 )
 
@@ -107,7 +109,7 @@ func (patternImage) ReadAt(p []byte, off int64) (int, error) {
 }
 
 // Memory that the guest still uses, its page cache, comes back when the
-// host asks for it.
+// host's memory runs short.
 func TestBalloonReclaimsPageCache(t *testing.T) {
 	if testing.Short() {
 		t.Skip("guest boot")
@@ -120,9 +122,15 @@ func TestBalloonReclaimsPageCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var bal Balloon
-	var cached, reclaimed int
-	var given int64
+	// The host's memory runs short once the guest has its page cache, and
+	// has enough again when the guest gave what it could.
+	var short atomic.Bool
+	given := make(chan int64, 1)
+	memoryShort = short.Load
+	reclaimed = func(n int64) { short.Store(false); given <- n }
+	t.Cleanup(func() { memoryShort, reclaimed = host.MemoryShort, func(int64) {} })
+	var cached, after int
+	var gave int64
 	go func() {
 		c, err := ln.Accept()
 		if err != nil {
@@ -131,11 +139,13 @@ func TestBalloonReclaimsPageCache(t *testing.T) {
 		defer c.Close()
 		bufio.NewReader(c).ReadString('\n')
 		cached = resident(t)
-		given, err = bal.Reclaim(ctx)
-		if err != nil {
-			t.Error(err)
+		short.Store(true)
+		select {
+		case gave = <-given:
+		case <-ctx.Done():
+			return
 		}
-		reclaimed = resident(t)
+		after = resident(t)
 		fmt.Fprintln(c, "seen")
 	}()
 	// The disk stays open: the kernel drops the pages of a disk that no
@@ -153,7 +163,7 @@ echo "left: $(($(busybox awk '/^Buffers:/ { print $2 }' /proc/meminfo) < 100000)
 exec busybox poweroff -f
 `
 	var console bytes.Buffer
-	err = Run(ctx, Config{Kernel: Bundle, Memory: 1 << 30, Sockets: sockets, Console: &console, Balloon: &bal,
+	err = Run(ctx, Config{Kernel: Bundle, Memory: 1 << 30, Sockets: sockets, Console: &console,
 		Disks:     []Disk{{Image: patternImage{}, Size: 400 << 20}},
 		InitFiles: map[string][]byte{"init": []byte(init)}})
 	for _, want := range []string{"held: 1", "left: 1", "read: the same"} {
@@ -161,10 +171,10 @@ exec busybox poweroff -f
 			t.Fatalf("no %q: %v\n%s", want, err, console.String())
 		}
 	}
-	t.Logf("resident: %d MiB with 400 MiB of page cache, %d MiB after the guest gave %d MiB", cached, reclaimed, given>>20)
+	t.Logf("resident: %d MiB with 400 MiB of page cache, %d MiB after the guest gave %d MiB", cached, after, gave>>20)
 	// The guest's kernel gives the last of its page cache slowly, at times,
-	// and Reclaim does not wait for it.
-	if cached-reclaimed < 200 {
-		t.Errorf("of 400 MiB of page cache, %d MiB came back", cached-reclaimed)
+	// and reclaim does not wait for it.
+	if cached-after < 200 {
+		t.Errorf("of 400 MiB of page cache, %d MiB came back", cached-after)
 	}
 }

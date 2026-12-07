@@ -236,10 +236,10 @@ func (s *Interpreter) readSysreg(reg uint32) (uint64, bool) {
 		return 0x8444c004, true
 	case RegDCZID: // DC ZVA clears 64 bytes
 		return 4, true
-	case RegCNTFRQ: // the counter counts instructions, at a nominal 1 GHz
+	case RegCNTFRQ: // the counter counts nanoseconds
 		return 1_000_000_000, true
 	case regCNTVCT:
-		return s.count, true
+		return s.clock(), true
 	}
 	// The ID registers, which Linux emulates for user code.
 	switch reg {

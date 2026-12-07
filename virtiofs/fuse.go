@@ -8,6 +8,12 @@ import (
 // The FUSE protocol, as include/uapi/linux/fuse.h has it. The server speaks
 // 7.38: what came after is the pass-through of files to the kernel's own and
 // statx, neither of which a host across a virtqueue has a use for.
+//
+// The kernel does without what the server answers ENOSYS to, and does not
+// ask for it again: the locks of files, which hold among the guest's
+// programs, the flush at each close, the access checks, which it makes
+// itself from the modes and owners, and what an FS does not have, such as
+// extended attributes.
 const (
 	protocolMajor = 7
 	protocolMinor = 38
@@ -33,6 +39,10 @@ const (
 	opStatfs      = 17
 	opRelease     = 18
 	opFsync       = 20
+	opSetxattr    = 21
+	opGetxattr    = 22
+	opListxattr   = 23
+	opRemovexattr = 24
 	opInit        = 26
 	opOpendir     = 27
 	opReaddir     = 28
@@ -41,8 +51,12 @@ const (
 	opCreate      = 35
 	opDestroy     = 38
 	opBatchForget = 42
+	opFallocate   = 43
 	opReaddirplus = 44
 	opRename2     = 45
+	opLseek       = 46
+	opCopyRange   = 47
+	opSyncfs      = 50
 )
 
 // The sizes of the protocol's structures.
@@ -57,6 +71,10 @@ const (
 	initOutSize   = 64
 	statfsSize    = 80
 	direntSize    = 24
+	xattrInSize   = 8
+	allocateSize  = 32
+	lseekInSize   = 24
+	copyInSize    = 56
 )
 
 // The flags of INIT that the server answers with.
@@ -71,6 +89,10 @@ const (
 	initParallelDirops  = 1 << 18 // lookups and reads of one directory at once
 	initMaxPages        = 1 << 22
 	initCacheSymlinks   = 1 << 23
+	// The server takes set-user-ID, set-group-ID and capabilities from a
+	// file that is written, truncated or given away, which spares the
+	// kernel asking for the file's capabilities at every write.
+	initKillPrivV2 = 1 << 28
 )
 
 // What the server tells the kernel of its limits: a request reads or writes
@@ -96,6 +118,14 @@ const (
 	// A write of pages that the kernel had of a mapped file, not of what
 	// a program writes now.
 	writeCache = 1 << 0
+
+	// The writer, the program that truncates or the owner that changes
+	// is not to keep set-user-ID and set-group-ID (initKillPrivV2): of
+	// WRITE's write_flags, SETATTR's valid and OPEN's and CREATE's
+	// open_flags.
+	writeKill = 1 << 2
+	setKill   = 1 << 11
+	openKill  = 1 << 0
 
 	// The pages that the kernel has of a file stay over an open: they go
 	// when the file's time or size says that it changed (initAutoInval).

@@ -2,6 +2,7 @@ package virtiofs
 
 import (
 	"io/fs"
+	"os"
 	"strings"
 	"syscall"
 	"time"
@@ -51,3 +52,12 @@ func hostStatFS(path string) (StatFS, error) {
 		BlocksAvailable: available / block,
 	}, nil
 }
+
+// On Windows the guest does without these. Windows has them in forms of its
+// own (FileAllocationInfo, FSCTL_QUERY_ALLOCATED_RANGES, block cloning on
+// ReFS), which a share does not use, and syncs a volume only for an
+// administrator.
+func hostAllocate(*os.File, uint32, int64, int64) error          { return ENOSYS }
+func hostSeekData(*os.File, int64, int) (int64, error)           { return 0, ENOSYS }
+func hostCopy(_, _ *os.File, _, _, _ int64) (int64, bool, error) { return 0, false, nil }
+func hostSync(*os.Root) error                                    { return ENOSYS }

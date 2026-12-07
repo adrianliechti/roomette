@@ -8,18 +8,11 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/adrianliechti/roomette/internal/virtio"
-	"github.com/containers/gvisor-tap-vsock/pkg/services/dhcp"
-	"github.com/containers/gvisor-tap-vsock/pkg/services/dns"
-	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
-	"github.com/containers/gvisor-tap-vsock/pkg/tap"
-	"github.com/containers/gvisor-tap-vsock/pkg/types"
-	"github.com/inetaf/tcpproxy"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -72,10 +65,17 @@ const (
 // and from the stack into the guest's memory, with nothing between. A
 // Network is for one guest at a time.
 type Network struct {
-	stack   *stack.Stack
-	link    *link
-	ports   *forwarder.PortsForwarder
+	stack *stack.Stack
+	link  *link
+	// ctx ends with the network, and with it the connections and flows
+	// that it made for the guest.
+	ctx    context.Context
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	// closers are the network's services and the host's sockets that
+	// Publish opened.
 	closers []io.Closer
+	closed  bool
 	close   sync.Once
 	stop    func() bool
 }
@@ -165,14 +165,42 @@ func (c packetConn) WriteTo(b []byte, to net.Addr) (int, error) {
 
 // Publish forwards a host TCP or UDP address to the guest until Close.
 func (n *Network) Publish(protocol, hostAddress string, guestPort uint16) error {
-	if protocol != "tcp" && protocol != "udp" {
+	switch protocol {
+	case "tcp":
+		ln, err := net.Listen("tcp", hostAddress)
+		if err != nil {
+			return fmt.Errorf("publish %s/%s: %w", hostAddress, protocol, err)
+		}
+		if !n.keep(ln) {
+			return fmt.Errorf("publish %s/%s: %w", hostAddress, protocol, net.ErrClosed)
+		}
+		go n.publishTCP(ln, guestPort)
+	case "udp":
+		c, err := net.ListenPacket("udp", hostAddress)
+		if err != nil {
+			return fmt.Errorf("publish %s/%s: %w", hostAddress, protocol, err)
+		}
+		if !n.keep(c) {
+			return fmt.Errorf("publish %s/%s: %w", hostAddress, protocol, net.ErrClosed)
+		}
+		go n.publishUDP(c, guestPort)
+	default:
 		return fmt.Errorf("unsupported protocol %q", protocol)
 	}
-	guest := net.JoinHostPort(GuestIP, strconv.Itoa(int(guestPort)))
-	if err := n.ports.Expose(types.TransportProtocol(protocol), hostAddress, guest); err != nil {
-		return fmt.Errorf("publish %s/%s: %w", hostAddress, protocol, err)
-	}
 	return nil
+}
+
+// keep has Close close c, or closes c now and says false if the network is
+// closed already.
+func (n *Network) keep(c io.Closer) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed {
+		c.Close()
+		return false
+	}
+	n.closers = append(n.closers, c)
+	return true
 }
 
 // NewNetwork returns a network for a guest. It ends with Close, or when
@@ -198,6 +226,7 @@ func NewNetwork(parent context.Context) (*Network, error) {
 		Clock:              networkClock(),
 	})
 	n := &Network{stack: s, link: l}
+	n.ctx, n.cancel = context.WithCancel(context.Background())
 	fail := func(err error) (*Network, error) {
 		n.Close()
 		return nil, err
@@ -239,92 +268,46 @@ func NewNetwork(parent context.Context) (*Network, error) {
 	// that address, and to the host's loopback for the host's addresses.
 	// The stack hands its handlers what no socket of its own takes: on
 	// the gateway's addresses that is a port that nothing listens on,
-	// which is refused (reachable). Neither map changes, so the handlers
-	// read them without the forwarders' lock.
+	// which is refused (reachable). Neither map changes.
 	loopback := map[tcpip.Address][]string{host: {"127.0.0.1", "::1"}, host6: {"::1", "127.0.0.1"}}
-	nat := map[tcpip.Address]tcpip.Address{host: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), host6: tcpip.AddrFrom16([16]byte{15: 1})}
-	var natLock sync.Mutex
-	s.SetTransportProtocolHandler(tcp.ProtocolNumber, forwardTCP(s, loopback).HandlePacket)
-	datagrams := forwarder.UDP(s, nat, &natLock, false)
-	s.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
-		to, ok := nat[id.LocalAddress]
-		if !ok {
-			// A datagram to a group (multicast or broadcast) is
-			// dropped: it is not for a connected socket of the host,
-			// and no error answers it. One to another address that is
-			// not the guest's to reach is refused, as by a host where
-			// nothing listens on the port (false: the stack answers
-			// that the port is unreachable).
-			if !reachable(id.LocalAddress) {
-				return group(id.LocalAddress) || pkt.NetworkPacketInfo.LocalAddressBroadcast
-			}
-			to = id.LocalAddress
-		}
-		// One to where the host has no way, as over IPv6 from a host
-		// without it, is refused: the forwarder would log each of them
-		// and leave the guest to wait.
-		probe, err := net.Dial("udp", net.JoinHostPort(to.String(), strconv.Itoa(int(id.LocalPort))))
-		if err != nil {
-			return false
-		}
-		probe.Close()
-		return datagrams.HandlePacket(id, pkt)
-	})
-	// Pings over IPv4 to an address that is not the guest's to reach go
-	// nowhere; the gateway answers those to its own address itself.
-	pings := forwarder.ICMP(s, nat, &natLock)
-	s.SetTransportProtocolHandler(icmp.ProtocolNumber4, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
-		if _, ok := nat[id.LocalAddress]; !ok && !reachable(id.LocalAddress) {
-			return true
-		}
-		return pings.HandlePacket(id, pkt)
-	})
-	n.ports = forwarder.NewPortsForwarder(s)
+	loopbackOf := map[tcpip.Address]tcpip.Address{host: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), host6: tcpip.AddrFrom16([16]byte{15: 1})}
+	s.SetTransportProtocolHandler(tcp.ProtocolNumber, n.forwardTCP(loopback).HandlePacket)
+	s.SetTransportProtocolHandler(udp.ProtocolNumber, n.forwardUDP(loopbackOf))
+	s.SetTransportProtocolHandler(icmp.ProtocolNumber4, n.forwardPing(loopbackOf))
 
 	// DNS, at the gateway's addresses: the names of the gateway and the
 	// host, and for all others what the host resolves them to. The
 	// guest's resolv.conf names the IPv4 address; a guest that sets its
 	// own may name either.
-	internal := []types.Record{{Name: "gateway", IP: net.ParseIP(GatewayIP)}, {Name: "host", IP: net.ParseIP(HostIP)}}
-	zones := []types.Zone{{Name: "containers.internal.", Records: internal}, {Name: "docker.internal.", Records: internal}}
+	names := newDNSServer(net.DefaultResolver, map[string]netip.Addr{
+		"gateway": netip.MustParseAddr(GatewayIP), "host": netip.MustParseAddr(HostIP)})
 	for _, ip := range []string{GatewayIP, GatewayIPv6} {
 		addr, protocol, _ := address(ip)
 		at := tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: 53}
-		names, e := gonet.DialUDP(s, &at, nil, protocol)
+		datagrams, e := gonet.DialUDP(s, &at, nil, protocol)
 		if e != nil {
 			return fail(e)
 		}
-		n.closers = append(n.closers, names)
+		n.keep(datagrams)
 		streams, e := gonet.ListenTCP(s, at, protocol)
 		if e != nil {
 			return fail(e)
 		}
-		n.closers = append(n.closers, streams)
-		resolver, e := dns.New(names, streams, zones)
-		if e != nil {
-			return fail(e)
-		}
-		go resolver.Serve()
-		go resolver.ServeTCP()
+		n.keep(streams)
+		go names.serveUDP(n.ctx, datagrams)
+		go names.serveTCP(n.ctx, streams)
 	}
 
-	// DHCP: the guest's address, its gateway and its name server.
-	config := &types.Configuration{Subnet: netSubnet, GatewayIP: GatewayIP, GatewayMacAddress: netGatewayMAC, MTU: netMTU,
-		DHCPStaticLeases: map[string]string{GuestIP: netGuestMAC}}
-	pool, e := tap.NewIPPool(netSubnet)
+	// DHCP: the guest's address, its gateway and its name server, for a
+	// guest that asks for them rather than taking them from the kernel's
+	// command line.
+	leases, e := dhcpListen(s)
 	if e != nil {
 		return fail(e)
 	}
-	for ip, mac := range map[string]string{GatewayIP: netGatewayMAC, GuestIP: netGuestMAC} {
-		if e := pool.Reserve(ip, mac); e != nil {
-			return fail(e)
-		}
-	}
-	leases, e := dhcp.New(config, s, pool)
-	if e != nil {
-		return fail(e)
-	}
-	go leases.Serve()
+	n.keep(leases)
+	go (&dhcpServer{mac: l.guest, ip: netip.MustParseAddr(GuestIP), gateway: netip.MustParseAddr(GatewayIP),
+		mask: netip.MustParseAddr(netMask), mtu: netMTU}).serve(n.ctx, leases)
 
 	n.stop = context.AfterFunc(parent, n.Close)
 	return n, nil
@@ -369,50 +352,6 @@ func group(a tcpip.Address) bool {
 	return ok && (ip.IsMulticast() || ip == netip.AddrFrom4([4]byte{255, 255, 255, 255}))
 }
 
-// forwardTCP makes a connection of the guest to an address one of this
-// process to that address. One to the host's addresses is to what listens
-// on the host's loopback, at the first of the addresses of loopback that
-// takes it, so that the guest reaches a service whether it listens on
-// 127.0.0.1 or on ::1. One to an address that is not the guest's to reach
-// is refused.
-func forwardTCP(s *stack.Stack, loopback map[tcpip.Address][]string) *tcp.Forwarder {
-	const (
-		inFlight = 128 // connections that the guest has opening at once
-		timeout  = 30 * time.Second
-	)
-	return tcp.NewForwarder(s, 0, inFlight, func(r *tcp.ForwarderRequest) {
-		id := r.ID()
-		to := loopback[id.LocalAddress]
-		if to == nil {
-			if !reachable(id.LocalAddress) {
-				r.Complete(true)
-				return
-			}
-			to = []string{id.LocalAddress.String()}
-		}
-		var outbound net.Conn
-		var err error
-		for _, ip := range to {
-			if outbound, err = net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(int(id.LocalPort))), timeout); err == nil {
-				break
-			}
-		}
-		if err != nil {
-			r.Complete(true) // refused, as the host's was
-			return
-		}
-		var wq waiter.Queue
-		ep, e := r.CreateEndpoint(&wq)
-		r.Complete(false)
-		if e != nil {
-			outbound.Close()
-			return
-		}
-		proxy := tcpproxy.DialProxy{DialContext: func(context.Context, string, string) (net.Conn, error) { return outbound, nil }}
-		proxy.HandleConn(gonet.NewTCPConn(&wq, ep))
-	})
-}
-
 // Close ends the network: its services, and the connections that it made
 // for the guest.
 func (n *Network) Close() {
@@ -420,14 +359,36 @@ func (n *Network) Close() {
 		if n.stop != nil {
 			n.stop()
 		}
-		if n.ports != nil {
-			n.ports.Close()
+		n.mu.Lock()
+		n.closed = true
+		closers := n.closers
+		n.closers = nil
+		n.mu.Unlock()
+		if n.cancel != nil {
+			n.cancel()
 		}
-		for _, c := range n.closers {
+		for _, c := range closers {
 			c.Close()
 		}
 		n.stack.Destroy()
 	})
+}
+
+// dhcpListen is the gateway's DHCP socket: port 67 at any address of the
+// guest's link, so that it takes the requests that a guest without an
+// address sends to all (broadcast), and may answer to all.
+func dhcpListen(s *stack.Stack) (net.PacketConn, error) {
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		return nil, errors.New(err.String())
+	}
+	ep.SocketOptions().SetBroadcast(true)
+	if err := ep.Bind(tcpip.FullAddress{NIC: netNIC, Port: dhcpServerPort}); err != nil {
+		ep.Close()
+		return nil, errors.New(err.String())
+	}
+	return packetConn{gonet.NewUDPConn(&wq, ep)}, nil
 }
 
 // The guest's Ethernet device is virtio-net (virtio 1.2, 5.1), which the

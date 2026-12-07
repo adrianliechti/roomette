@@ -167,7 +167,11 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
   const pages = memoryMiB * 16; // of 64 KiB
   memory = new WebAssembly.Memory({ initial: pages, maximum: pages });
   view = new Uint8Array(memory.buffer);
-  const translator = cpu.attach(memory, jit, hot, spec, options);
+  // The guest's monotonic clock in nanoseconds: the kernel's clocksource,
+  // and what the guest CPU's counter reads.
+  const started = performance.now();
+  const monotonic = () => Math.round((performance.now() - started) * 1e6);
+  const translator = cpu.attach(memory, jit, hot, spec, options, monotonic);
   // Whether the runtimes were flushed since the guest CPU last ran.
   let flushedSince = false;
   const takeFlushed = () => {
@@ -202,7 +206,6 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
   globalThis.roometteStats = () => cpu.jitStats();
 
   const args = ["vmlinux", cmdline].map((a) => new TextEncoder().encode(a + "\0"));
-  const boot = performance.now();
   const files = new Map(); // descriptor to position in the initramfs
   let nextFile = 4;
 
@@ -290,7 +293,7 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
     clock_time_get(id, _precision, out) {
       let ns;
       if (id === 0) ns = BigInt(Date.now()) * 1000000n;
-      else if (id <= 3) ns = BigInt(Math.round((performance.now() - boot) * 1e6));
+      else if (id <= 3) ns = BigInt(monotonic());
       else return WASI.inval;
       data().setBigUint64(out, ns, true);
       return WASI.ok;
@@ -307,7 +310,7 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
         let ns = d.getBigUint64(s + 24, true);
         if (d.getUint16(s + 40, true) & 1) {
           const now = d.getUint32(s + 16, true) === 0 ? BigInt(Date.now()) * 1000000n
-            : BigInt(Math.round((performance.now() - boot) * 1e6));
+            : BigInt(monotonic());
           ns = ns > now ? ns - now : 0n;
         }
         const ms = Number(ns) / 1e6;
