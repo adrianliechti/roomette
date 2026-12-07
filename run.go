@@ -235,6 +235,9 @@ func Run(parent context.Context, c Config) error {
 	if size < MinMemory || size > MaxMemory || size%(64<<10) != 0 {
 		return fmt.Errorf("roomette: memory of %d bytes: it must be a multiple of 64 KiB from %d MiB to %d GiB", size, MinMemory>>20, MaxMemory>>30)
 	}
+	if err := x64.CheckLevel(); err != nil {
+		return fmt.Errorf("roomette: %w", err)
+	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	mod, err := kernel.Decode(c.Kernel)

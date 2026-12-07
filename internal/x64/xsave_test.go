@@ -16,13 +16,27 @@ var hostISA = SupportedISA
 func init() { SupportedISA = baseISA | V3ISA }
 
 // Guests are offered x86-64-v3, and x86-64-v4 on an x86-64 host with
-// AVX-512, where translated code runs it as it is.
+// AVX-512, where translated code runs it as it is, but for the level that
+// ROOMETTE_X64_LEVEL names.
 func TestHostLevel(t *testing.T) {
-	if want := baseISA | V3ISA | hostV4ISA(); hostISA != want {
+	host := levelISA("")
+	if want := baseISA | V3ISA | hostV4ISA(); host != want {
+		t.Errorf("guests are offered %#x, want %#x", host, want)
+	}
+	if host&V4ISA != 0 && runtime.GOARCH != "amd64" {
+		t.Error("guests are offered x86-64-v4 on a host that does not run it as it is")
+	}
+	if levelISA("v3") != baseISA|V3ISA || levelISA("v4") != baseISA|V3ISA|V4ISA || levelISA("v5") != host {
+		t.Error("ROOMETTE_X64_LEVEL does not name the level")
+	}
+	if want := levelISA(os.Getenv("ROOMETTE_X64_LEVEL")); hostISA != want {
 		t.Errorf("guests are offered %#x, want %#x", hostISA, want)
 	}
-	if hostISA&V4ISA != 0 && runtime.GOARCH != "amd64" {
-		t.Error("guests are offered x86-64-v4 on a host that does not run it as it is")
+	for level, ok := range map[string]bool{"": true, "v3": true, "v4": true, "V4": false, "v2": false} {
+		t.Setenv("ROOMETTE_X64_LEVEL", level)
+		if err := CheckLevel(); (err == nil) != ok {
+			t.Errorf("ROOMETTE_X64_LEVEL=%s: %v", level, err)
+		}
 	}
 }
 

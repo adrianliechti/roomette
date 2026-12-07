@@ -1,8 +1,10 @@
 package x64
 
 import (
+	"fmt"
 	"hash/crc32"
 	"math/bits"
+	"os"
 
 	x "golang.org/x/arch/x86/x86asm"
 )
@@ -54,8 +56,32 @@ const (
 // there does offering it cost programs that know nothing of it nothing:
 // glibc picks its EVEX string functions for every program once it sees
 // AVX-512, and where translated code computes those with other
-// instructions they are slower than its AVX2 ones.
-var SupportedISA = baseISA | V3ISA | hostV4ISA()
+// instructions they are slower than its AVX2 ones. ROOMETTE_X64_LEVEL=v4
+// offers x86-64-v4 on any host, and v3 offers x86-64-v3 on any host.
+var SupportedISA = levelISA(os.Getenv("ROOMETTE_X64_LEVEL"))
+
+// levelISA is the features of a level that ROOMETTE_X64_LEVEL names, or
+// the host's (SupportedISA) for none or one that it does not know.
+func levelISA(level string) uint64 {
+	switch level {
+	case "v3":
+		return baseISA | V3ISA
+	case "v4":
+		return baseISA | V3ISA | V4ISA
+	}
+	return baseISA | V3ISA | hostV4ISA()
+}
+
+// CheckLevel reports a ROOMETTE_X64_LEVEL that names no level, which
+// SupportedISA takes for none.
+func CheckLevel() error {
+	switch level := os.Getenv("ROOMETTE_X64_LEVEL"); level {
+	case "", "v3", "v4":
+		return nil
+	default:
+		return fmt.Errorf("ROOMETTE_X64_LEVEL=%s: the levels are v3 and v4", level)
+	}
+}
 
 // isaClosure drops the features of mask whose prerequisites it lacks, as
 // the kernel does: AVX, XSAVEOPT and XSAVEC need XSAVE; FMA, F16C, AVX2 and
