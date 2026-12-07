@@ -1,5 +1,5 @@
-FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS node
-FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS tools
+FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS node
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS tools
 ENV DEBIAN_FRONTEND=noninteractive
 ARG LLVM_DEB=1:23.1.8~++20261201074025+07d1eed783f3-1~exp1~20261201194036.104
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg && \
@@ -13,8 +13,8 @@ ENV PATH="/usr/lib/llvm-23/bin:$PATH"
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 
 FROM tools AS linux-source
-# Linux stable v7.3.7.
-ARG LINUX_REV=c75c928bb4af01748aa107d9fb254e7ac79c49a9
+# Linux stable v7.3.8.
+ARG LINUX_REV=5c986616994475d0e5f56f22dfddd2fadcd2c07b
 RUN git init -q /linux && git -C /linux fetch --depth=1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git "$LINUX_REV" && \
     git -C /linux checkout -q --detach FETCH_HEAD && test "$(git -C /linux rev-parse HEAD)" = "$LINUX_REV"
 

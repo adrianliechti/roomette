@@ -17,10 +17,12 @@ The GPL parts below are under [GPL version 2](LICENSE), or a later version where
 - **Linux** 7.3, GPL-2.0-only with the Linux syscall exception: the stable tag from kernel.org with Roomette's [patch series](../tools/kernel/patches/linux/series). The `arch/wasm` port grew from linux-wasm and was developed further in unkernel by Pooya Parsa, Jeremy Su and contributors; each patch keeps its author. [Linux licensing rules](https://docs.kernel.org/process/license-rules.html)
 - **CPU ABI and adapter** — [`kw_emu.h`](../tools/kernel/include/kw_emu.h), from unkernel, and [`cpu.c`](../tools/kernel/cpu.c), both GPL-2.0-or-later.
 - **Kernel configuration** — [`roomette_defconfig`](../tools/kernel/roomette_defconfig), GPL-2.0-only, adapted from unkernel's `kw_defconfig`.
-- **BusyBox** 1.37, GPL version 2: Alpine Linux's `busybox-static` package. [Alpine recipe and patches](https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.24-stable/main/busybox) · [busybox.net](https://busybox.net)
+- **BusyBox** 1.38, GPL version 2: Alpine Linux's `busybox-static` package. [Alpine recipe and patches](https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.25-stable/main/busybox) · [busybox.net](https://busybox.net)
 
 The initramfs's `/init`, the scripts under `/usr/lib/kw/`, `kw-overlay` and `kwbox` ([tools/kernel/guest](../tools/kernel/guest)) are Roomette's own, under MIT.
 
 ## Build tools
 
 These run during the kernel build and do not end up in the bundle: LLVM with Roomette's [wasm-ld patches](../tools/kernel/patches/llvm) (Apache-2.0 WITH LLVM-exception), Binaryen (Apache-2.0), and the Kbuild toolchain shim [`llvm-wrapper.py`](../tools/kernel/llvm-wrapper.py), adapted from linux-wasm (GPL-2.0-only).
+
+[tools/syscalls](../tools/syscalls) builds and runs gVisor's system call tests (Apache-2.0) with abseil, googletest and benchmark (Apache-2.0), which it fetches when it runs: none of them is part of Roomette or of its repository.

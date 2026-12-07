@@ -9,6 +9,8 @@ func TestNodes(t *testing.T) {
 	d.init("test", nil, Options{})
 	path := func(n *node, name string) string {
 		t.Helper()
+		d.tree.RLock()
+		defer d.tree.RUnlock()
 		p, e := d.path(n, name)
 		if e != 0 {
 			return e.Error()

@@ -842,6 +842,7 @@ type stubs struct {
 	task    int
 	copy    int
 	fill    int
+	fault   int
 	imports []int
 }
 
@@ -922,6 +923,15 @@ func (m *machine) preamble(imports int) (s stubs) {
 	m.movImm(tmpReg, exitTrap)
 	m.movTo(true, ctxWord(ctxExit), tmpReg)
 	m.jmpTo(exit)
+
+	// A memory fault of the code continues here (fault.go): the handler of
+	// the signal leaves where it was in R11, and the instruction that made
+	// it in R10.
+	s.fault = m.pos()
+	m.movTo(true, ctxWord(ctxFaultAddr), tmpReg)
+	m.movTo(true, ctxWord(ctxFaultPC), tmpReg2)
+	m.movImm(rax, trapFault)
+	m.jmpTo(m.trapAt)
 
 	// A task begins: the function in the context, called with the
 	// arguments there, the fifth to eighth on the stack.

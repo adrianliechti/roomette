@@ -17,9 +17,17 @@ import (
 // on the guest's CPUs, on as many as have requests, and what a request
 // reads or writes it reads or writes in the guest's memory.
 type device struct {
-	tag     string
-	fs      FS
+	tag string
+	fs  FS
+	// files is how the server names the files of fs: by an at, and to a
+	// holder by the directories that it holds.
+	files   atFS
+	holds   holder
 	timeout time.Duration
+	// readOnly is a share that the kernel opens nothing of: the server
+	// reads the files that it names (readers.go).
+	readOnly bool
+	readers  readers
 
 	queues []*virtio.Queue
 	work   sync.Pool
@@ -28,16 +36,29 @@ type device struct {
 	// from everything else that calls a file by its path.
 	tree sync.RWMutex
 	// mu is for the nodes and the handles.
-	mu         sync.Mutex
-	root       *node
-	nodes      map[uint64]*node
-	handles    map[uint64]*handle
-	nextNode   uint64
+	mu sync.Mutex
+	// +checklocks:mu
+	root *node
+	// +checklocks:mu
+	nodes map[uint64]*node
+	// +checklocks:mu
+	handles map[uint64]*handle
+	// +checklocks:mu
+	nextNode uint64
+	// +checklocks:mu
 	nextHandle uint64
+	// held is how many directories the nodes hold.
+	// +checklocks:mu
+	held int
 }
 
 func (d *device) init(tag string, fs FS, o Options) {
 	d.tag, d.fs, d.timeout = tag, fs, o.Timeout
+	_, d.readOnly = fs.(readOnlyFS)
+	d.files = atOf(fs)
+	if h, ok := d.files.(holder); ok && holdDirs {
+		d.holds = h
+	}
 	d.work.New = func() any { return new(work) }
 	d.reset()
 }
@@ -75,6 +96,7 @@ func (d *device) clear() {
 			h.file.Close()
 		}
 	}
+	d.clearReaders()
 }
 
 // Kick answers the requests of a queue.
@@ -109,8 +131,9 @@ type request struct {
 	data [][]byte
 	// in is where the answer goes.
 	in [][]byte
-	// out is room for the answers that are a structure.
-	out [entryOutSize + openOutSize]byte
+	// out is room for the answers that are a structure, of which statx's
+	// is the largest.
+	out [statxOutSize]byte
 }
 
 // The most that a request has after its header, a write's data aside: two
@@ -156,6 +179,8 @@ func (d *device) serve(c *virtio.Chain, scratch []byte) uint32 {
 		return 0
 	case opGetattr:
 		return r.getattr()
+	case opStatx:
+		return r.statx()
 	case opSetattr:
 		return r.setattr()
 	case opReadlink:
@@ -181,6 +206,8 @@ func (d *device) serve(c *virtio.Chain, scratch []byte) uint32 {
 		return r.open()
 	case opCreate:
 		return r.create()
+	case opTmpfile:
+		return r.tmpfile()
 	case opRead:
 		return r.read()
 	case opWrite:
@@ -311,8 +338,8 @@ func (r *request) owner() Owner { return Owner{UID: r.uid, GID: r.gid} }
 
 // entry answers with the file under a name in a directory, which the kernel
 // knows by the answer's id from then on.
-func (r *request) entry(parent *node, name, path string) uint32 {
-	a, err := r.d.fs.Stat(path)
+func (r *request) entry(parent *node, name string, place at) uint32 {
+	a, err := r.d.files.statAt(place)
 	if err != nil {
 		return r.fail(errno(err))
 	}
@@ -340,11 +367,11 @@ func (r *request) lookup() uint32 {
 	name, _ := text(r.args)
 	d.tree.RLock()
 	defer d.tree.RUnlock()
-	path, e := d.path(parent, name)
+	place, e := d.at(parent, name)
 	if e != 0 {
 		return r.fail(e)
 	}
-	a, err := d.fs.Stat(path)
+	a, err := d.files.statAt(place)
 	if err != nil {
 		e := errno(err)
 		if e != ENOENT || d.timeout <= 0 {
@@ -372,37 +399,56 @@ func (r *request) batchForget() {
 	}
 }
 
+// births is an FS that knows when its files were made only when it is
+// asked: Dir on Linux, which takes another system call for it.
+type births interface {
+	birth(name string) time.Time
+}
+
 // stat is a node's attributes: those of the file under its name, if that is
-// the node's file still, else what an open file of the node says.
-func (d *device) stat(n *node) (Attr, Errno) {
+// the node's file still, else what an open file of the node says, and then
+// nameless. With birth they have when the file was made, where the FS
+// knows.
+func (d *device) stat(n *node, birth bool) (a Attr, nameless bool, e Errno) {
 	d.tree.RLock()
-	path, e := d.path(n, "")
-	var a Attr
+	var place at
+	place, e = d.at(n, "")
 	if e == 0 {
 		var err error
-		if a, err = d.fs.Stat(path); err != nil {
+		if a, err = d.files.statAt(place); err != nil {
 			e = errno(err)
 		} else if !n.is(&a) {
 			e = ESTALE
+		} else if birth && a.Btime.IsZero() {
+			a.Btime = d.files.birthAt(place)
 		}
 	}
 	d.tree.RUnlock()
 	if e == ENOENT || e == ESTALE {
 		if f, ok := d.file(n).(interface{ Stat() (Attr, error) }); ok {
 			a, err := f.Stat()
-			return a, errno(err)
+			return a, true, errno(err)
 		}
 	}
-	return a, e
+	return a, false, e
+}
+
+// noLinks has attributes that putAttr stored say that the file has no name,
+// where it has none: a file without a name has no links, not Attr's 1 for 0.
+func noLinks(attr []byte, a *Attr, nameless bool) {
+	if nameless && a.Nlink == 0 {
+		le.PutUint32(attr[64:], 0)
+	}
 }
 
 func (r *request) attr(n *node) uint32 {
-	a, e := r.d.stat(n)
+	a, nameless, e := r.d.stat(n, false)
 	if e != 0 {
 		return r.fail(e)
 	}
 	b := r.out[:attrOutSize]
 	putAttrOut(b, n.id, &a, r.d.timeout)
+	noLinks(b[16:], &a, nameless)
 	return r.reply(b)
 }
 
@@ -412,6 +458,28 @@ func (r *request) getattr() uint32 {
 		return r.fail(ESTALE)
 	}
 	return r.attr(n)
+}
+
+// statx is GETATTR with the time that the file was made: what the kernel
+// asks when a program wants that time (statx(2) with STATX_BTIME).
+func (r *request) statx() uint32 {
+	n := r.d.node(r.node)
+	if n == nil {
+		return r.fail(ESTALE)
+	}
+	if len(r.args) < statxInSize {
+		return r.fail(EINVAL)
+	}
+	a, nameless, e := r.d.stat(n, true)
+	if e != 0 {
+		return r.fail(e)
+	}
+	b := r.out[:statxOutSize]
+	putStatx(b, n.id, &a, r.d.timeout)
+	if nameless && a.Nlink == 0 {
+		le.PutUint32(b[32+16:], 0)
+	}
+	return r.reply(b)
 }
 
 func (r *request) setattr() uint32 {
@@ -467,21 +535,21 @@ func (r *request) setattr() uint32 {
 		}
 	}
 	d.tree.RLock()
-	path, e := d.path(n, "")
+	place, e := d.at(n, "")
 	if e == ESTALE {
 		// A file without a name is changed through an open file of it.
 		if file == nil {
 			file = d.file(n)
 		}
 		if file != nil {
-			path, e = "", 0
+			place, e = at{}, 0
 		}
 	}
 	if e == 0 {
-		e = errno(d.fs.SetAttr(path, file, set))
+		e = errno(d.files.setAttrAt(place, file, set))
 	}
 	if e == 0 && valid&setKill != 0 {
-		r.kill(n, path, file)
+		r.kill(n, place, file)
 	}
 	d.tree.RUnlock()
 	if e != 0 {
@@ -497,11 +565,11 @@ func (r *request) readlink() uint32 {
 		return r.fail(ESTALE)
 	}
 	d.tree.RLock()
-	path, e := d.path(n, "")
+	place, e := d.at(n, "")
 	var target string
 	if e == 0 {
 		var err error
-		target, err = d.fs.Readlink(path)
+		target, err = d.files.readlinkAt(place)
 		e = errno(err)
 	}
 	d.tree.RUnlock()
@@ -514,9 +582,9 @@ func (r *request) readlink() uint32 {
 	return r.header(0, len(target))
 }
 
-// add is the requests that make a file in a directory: f makes it under the
-// path it is given, and the answer is the new file.
-func (r *request) add(name string, f func(path string) error) uint32 {
+// add is the requests that make a file in a directory: f makes it where it
+// is told, and the answer is the new file.
+func (r *request) add(name string, f func(place at) error) uint32 {
 	d := r.d
 	parent := d.node(r.node)
 	if parent == nil {
@@ -524,20 +592,20 @@ func (r *request) add(name string, f func(path string) error) uint32 {
 	}
 	d.tree.RLock()
 	defer d.tree.RUnlock()
-	path, e := d.path(parent, name)
+	place, e := d.at(parent, name)
 	if e != 0 {
 		return r.fail(e)
 	}
-	if err := f(path); err != nil {
+	if err := f(place); err != nil {
 		return r.fail(errno(err))
 	}
-	return r.entry(parent, name, path)
+	return r.entry(parent, name, place)
 }
 
 func (r *request) symlink() uint32 {
 	name, rest := text(r.args)
 	target, _ := text(rest)
-	return r.add(name, func(path string) error { return r.d.fs.Symlink(target, path, r.owner()) })
+	return r.add(name, func(place at) error { return r.d.files.symlinkAt(target, place, r.owner()) })
 }
 
 func (r *request) mknod() uint32 {
@@ -551,7 +619,7 @@ func (r *request) mknod() uint32 {
 	default:
 		return r.fail(EINVAL)
 	}
-	return r.add(name, func(path string) error { return r.d.fs.Mknod(path, mode, rdev, r.owner()) })
+	return r.add(name, func(place at) error { return r.d.files.mknodAt(place, mode, rdev, r.owner()) })
 }
 
 func (r *request) mkdir() uint32 {
@@ -560,7 +628,7 @@ func (r *request) mkdir() uint32 {
 	}
 	mode := le.Uint32(r.args) & 0o7777
 	name, _ := text(r.args[8:])
-	return r.add(name, func(path string) error { return r.d.fs.Mkdir(path, mode, r.owner()) })
+	return r.add(name, func(place at) error { return r.d.files.mkdirAt(place, mode, r.owner()) })
 }
 
 func (r *request) link() uint32 {
@@ -568,18 +636,39 @@ func (r *request) link() uint32 {
 		return r.fail(EINVAL)
 	}
 	d := r.d
-	file := d.node(le.Uint64(r.args))
-	if file == nil {
+	file, parent := d.node(le.Uint64(r.args)), d.node(r.node)
+	if file == nil || parent == nil {
 		return r.fail(ESTALE)
 	}
 	name, _ := text(r.args[8:])
-	return r.add(name, func(path string) error {
-		from, e := d.path(file, "")
-		if e != 0 {
-			return e
+	d.tree.RLock()
+	defer d.tree.RUnlock()
+	place, e := d.at(parent, name)
+	if e != 0 {
+		return r.fail(e)
+	}
+	path := place.path
+	from, e := d.path(file, "")
+	switch {
+	case e == ESTALE:
+		// A file without a name, as one of TempFile, gets one through its
+		// open file, and the kernel keeps the file's id for it.
+		f, ok := d.file(file).(interface{ Link(string) error })
+		if !ok {
+			return r.fail(ESTALE)
 		}
-		return d.fs.Link(from, path)
-	})
+		if err := f.Link(path); err != nil {
+			return r.fail(errno(err))
+		}
+		d.place(file, parent, name)
+	case e != 0:
+		return r.fail(e)
+	default:
+		if err := d.fs.Link(from, path); err != nil {
+			return r.fail(errno(err))
+		}
+	}
+	return r.entry(parent, name, place)
 }
 
 func (r *request) unlink() uint32 {
@@ -591,15 +680,15 @@ func (r *request) unlink() uint32 {
 	name, _ := text(r.args)
 	d.tree.RLock()
 	defer d.tree.RUnlock()
-	path, e := d.path(parent, name)
+	place, e := d.at(parent, name)
 	if e != 0 {
 		return r.fail(e)
 	}
 	var err error
 	if r.opcode == opRmdir {
-		err = d.fs.Rmdir(path)
+		err = d.files.rmdirAt(place)
 	} else {
-		err = d.fs.Unlink(path)
+		err = d.files.unlinkAt(place)
 	}
 	if err != nil {
 		return r.fail(errno(err))
@@ -647,6 +736,10 @@ func (r *request) opened(b []byte, h *handle, flags uint32) {
 
 func (r *request) open() uint32 {
 	d := r.d
+	if d.readOnly {
+		// The kernel opens the share's files itself from now on.
+		return r.fail(ENOSYS)
+	}
 	n := d.node(r.node)
 	if n == nil {
 		return r.fail(ESTALE)
@@ -656,15 +749,15 @@ func (r *request) open() uint32 {
 	}
 	flags := OpenFlags(le.Uint32(r.args))
 	d.tree.RLock()
-	path, e := d.path(n, "")
+	place, e := d.at(n, "")
 	var f File
 	if e == 0 {
 		var err error
-		f, err = d.fs.Open(path, flags)
+		f, err = d.files.openAt(place, flags)
 		e = errno(err)
 	}
 	if e == 0 && flags&Truncate != 0 && le.Uint32(r.args[4:])&openKill != 0 {
-		r.kill(n, path, f)
+		r.kill(n, place, f)
 	}
 	d.tree.RUnlock()
 	if e != 0 {
@@ -674,9 +767,6 @@ func (r *request) open() uint32 {
 	r.opened(b, d.open(n, f, flags), openKeepCache)
 	return r.reply(b)
 }
-
-// The flag of an open that makes a file: fail if there is one.
-const openExclusive = 0o200
 
 func (r *request) create() uint32 {
 	d := r.d
@@ -691,22 +781,22 @@ func (r *request) create() uint32 {
 	name, _ := text(r.args[16:])
 	d.tree.RLock()
 	defer d.tree.RUnlock()
-	path, e := d.path(parent, name)
+	place, e := d.at(parent, name)
 	if e != 0 {
 		return r.fail(e)
 	}
-	f, err := d.fs.Create(path, flags, mode, r.owner())
-	if err != nil && errno(err) == EEXIST && flags&openExclusive == 0 {
+	f, err := d.files.createAt(place, flags, mode, r.owner())
+	if err != nil && errno(err) == EEXIST && flags&Exclusive == 0 {
 		// Made since the kernel looked.
-		f, err = d.fs.Open(path, flags)
+		f, err = d.files.openAt(place, flags)
 		if err == nil && flags&Truncate != 0 && le.Uint32(r.args[12:])&openKill != 0 {
-			r.kill(nil, path, f)
+			r.kill(nil, place, f)
 		}
 	}
 	if err != nil {
 		return r.fail(errno(err))
 	}
-	a, err := d.fs.Stat(path)
+	a, err := d.files.statAt(place)
 	if err != nil {
 		f.Close()
 		return r.fail(errno(err))
@@ -714,6 +804,54 @@ func (r *request) create() uint32 {
 	n := d.child(parent, name, &a)
 	b := r.out[:entryOutSize+openOutSize]
 	putEntry(b, n.id, &a, d.timeout)
+	r.opened(b[entryOutSize:], d.open(n, f, flags), openKeepCache)
+	return r.reply(b)
+}
+
+// tmpfile makes a file without a name in a directory, for O_TMPFILE: what
+// CREATE answers, of a node that has no place in the tree until the guest
+// links the file (link). The kernel asks with the name "/".
+func (r *request) tmpfile() uint32 {
+	d := r.d
+	t, ok := d.fs.(interface {
+		TempFile(dir string, flags OpenFlags, mode uint32, as Owner) (File, error)
+	})
+	if !ok {
+		return r.fail(ENOSYS)
+	}
+	parent := d.node(r.node)
+	if parent == nil {
+		return r.fail(ESTALE)
+	}
+	if len(r.args) < 16 {
+		return r.fail(EINVAL)
+	}
+	flags, mode := OpenFlags(le.Uint32(r.args)), le.Uint32(r.args[4:])&0o7777
+	d.tree.RLock()
+	path, e := d.path(parent, "")
+	var f File
+	if e == 0 {
+		var err error
+		f, err = t.TempFile(path, flags, mode, r.owner())
+		e = errno(err)
+	}
+	d.tree.RUnlock()
+	if e != 0 {
+		return r.fail(e)
+	}
+	var a Attr
+	err := error(EIO)
+	if s, ok := f.(interface{ Stat() (Attr, error) }); ok {
+		a, err = s.Stat()
+	}
+	if err != nil {
+		f.Close()
+		return r.fail(errno(err))
+	}
+	n := d.nameless(&a)
+	b := r.out[:entryOutSize+openOutSize]
+	putEntry(b, n.id, &a, d.timeout)
+	noLinks(b[40:], &a, true)
 	r.opened(b[entryOutSize:], d.open(n, f, flags), openKeepCache)
 	return r.reply(b)
 }
@@ -732,17 +870,19 @@ func (r *request) io() (*handle, int64, int, Errno) {
 
 // read reads from the host's file into the guest's pages.
 func (r *request) read() uint32 {
-	h, offset, size, e := r.io()
-	if e == 0 && h.file == nil {
-		e = EBADF
+	if len(r.args) < 20 {
+		return r.fail(EINVAL)
 	}
+	f, done, e := r.file(0)
 	if e != 0 {
 		return r.fail(e)
 	}
+	defer done()
+	offset, size := int64(le.Uint64(r.args[8:])), int(le.Uint32(r.args[16:]))
 	total := 0
 	var err error
 	span(r.in, outHeaderSize, outHeaderSize+size, func(p []byte) bool {
-		n, e := h.file.ReadAt(p, offset+int64(total))
+		n, e := f.ReadAt(p, offset+int64(total))
 		total += n
 		if e != nil && e != io.EOF {
 			err = e
@@ -762,6 +902,9 @@ func (r *request) read() uint32 {
 // writes of a mapped file's pages has its place, whichever open file it
 // comes through.
 func (r *request) write() uint32 {
+	if r.d.readOnly {
+		return r.fail(EROFS)
+	}
 	h, offset, size, e := r.io()
 	if e == 0 && h.file == nil {
 		e = EBADF
@@ -811,6 +954,10 @@ func (r *request) fsync() uint32 {
 	if len(r.args) < 8 {
 		return r.fail(EINVAL)
 	}
+	if r.d.readOnly {
+		// Nothing was written.
+		return r.reply(nil)
+	}
 	h := r.d.handle(le.Uint64(r.args))
 	if h == nil || h.file == nil {
 		return r.fail(EBADF)
@@ -834,13 +981,28 @@ func (r *request) syncfs() uint32 {
 	return r.reply(nil)
 }
 
-// file is the open file of a handle in the request's arguments.
-func (r *request) file(at int) (File, Errno) {
-	h := r.d.handle(le.Uint64(r.args[at:]))
-	if h == nil || h.file == nil {
-		return nil, EBADF
+// file is the open file of the handle in the request's arguments, and what
+// to call when the request is done with it. On a share that the kernel
+// opens nothing of, the handle is 0, and the file is the server's own of
+// the node that the request names (readers.go).
+func (r *request) file(at int) (File, func(), Errno) {
+	id := le.Uint64(r.args[at:])
+	if id == 0 && r.d.readOnly {
+		n := r.d.node(r.node)
+		if n == nil {
+			return nil, nil, ESTALE
+		}
+		rd, e := r.d.reader(n)
+		if e != 0 {
+			return nil, nil, e
+		}
+		return rd.file, func() { r.d.done(rd) }, 0
 	}
-	return h.file, 0
+	h := r.d.handle(id)
+	if h == nil || h.file == nil {
+		return nil, nil, EBADF
+	}
+	return h.file, func() {}, 0
 }
 
 // allocate is fallocate(2): the kernel sends the modes that the File's
@@ -849,10 +1011,14 @@ func (r *request) allocate() uint32 {
 	if len(r.args) < allocateSize {
 		return r.fail(EINVAL)
 	}
-	f, e := r.file(0)
+	if r.d.readOnly {
+		return r.fail(EROFS)
+	}
+	f, done, e := r.file(0)
 	if e != 0 {
 		return r.fail(e)
 	}
+	defer done()
 	a, ok := f.(interface {
 		Allocate(mode uint32, offset, length int64) error
 	})
@@ -875,10 +1041,11 @@ func (r *request) lseek() uint32 {
 	if len(r.args) < lseekInSize {
 		return r.fail(EINVAL)
 	}
-	f, e := r.file(0)
+	f, done, e := r.file(0)
 	if e != 0 {
 		return r.fail(e)
 	}
+	defer done()
 	s, ok := f.(interface {
 		SeekData(offset int64, whence int) (int64, error)
 	})
@@ -908,14 +1075,19 @@ func (r *request) copyRange() uint32 {
 	if len(r.args) < copyInSize {
 		return r.fail(EINVAL)
 	}
-	src, e := r.file(0)
+	if r.d.readOnly {
+		return r.fail(EROFS)
+	}
+	src, srcDone, e := r.file(0)
 	if e != 0 {
 		return r.fail(e)
 	}
-	dst, e := r.file(24)
+	defer srcDone()
+	dst, dstDone, e := r.file(24)
 	if e != 0 {
 		return r.fail(e)
 	}
+	defer dstDone()
 	srcOffset, offset := int64(le.Uint64(r.args[8:])), int64(le.Uint64(r.args[32:]))
 	n, flags := min(le.Uint64(r.args[40:]), copyMax), le.Uint64(r.args[48:])
 	if srcOffset < 0 || offset < 0 || flags != 0 {
@@ -972,8 +1144,14 @@ func (r *request) opendir() uint32 {
 	if n == nil {
 		return r.fail(ESTALE)
 	}
+	// With a timeout, the kernel keeps what it read of the directory
+	// until the directory's time says that it changed.
+	var flags uint32
+	if r.d.timeout > 0 {
+		flags = openKeepCache | openCacheDir
+	}
 	b := r.out[:openOutSize]
-	r.opened(b, r.d.open(n, nil, 0), 0)
+	r.opened(b, r.d.open(n, nil, 0), flags)
 	return r.reply(b)
 }
 
@@ -996,12 +1174,12 @@ func (r *request) readdir(plus bool) uint32 {
 	defer d.tree.RUnlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	path, e := d.path(dir, "")
+	place, e := d.within(dir)
 	if e != 0 {
 		return r.fail(e)
 	}
 	if !h.loaded || offset == 0 {
-		entries, err := d.fs.ReadDir(path)
+		entries, err := d.files.readDirAt(place)
 		if err != nil {
 			return r.fail(errno(err))
 		}
@@ -1045,14 +1223,14 @@ func (r *request) readdir(plus bool) uint32 {
 		if len(b)+entryOutSize+(direntSize+len(entry.Name)+7)&^7 > limit {
 			break
 		}
-		at := len(b)
+		off := len(b)
 		b = append(b, make([]byte, entryOutSize)...)
 		if i >= 2 {
 			// An entry without an id is one that the kernel asks about
 			// when it needs to.
-			if a, err := d.fs.Stat(join(path, entry.Name)); err == nil {
+			if a, err := d.files.statAt(place.child(entry.Name)); err == nil {
 				n := d.child(dir, entry.Name, &a)
-				putEntry(b[at:], n.id, &a, d.timeout)
+				putEntry(b[off:], n.id, &a, d.timeout)
 				if entry.Ino = a.Ino; entry.Ino == 0 {
 					entry.Ino = n.id
 				}
@@ -1104,8 +1282,13 @@ func (r *request) init() uint32 {
 	// What an earlier mount left is no longer anyone's.
 	d.clear()
 
-	want := uint32(initAsyncRead | initAtomicTrunc | initBigWrites | initAutoInval | initAsyncDIO |
+	want := uint32(initAsyncRead | initBigWrites | initAutoInval | initAsyncDIO |
 		initParallelDirops | initMaxPages | initKillPrivV2)
+	if !d.readOnly {
+		// A share that the kernel does not open truncates with SETATTR,
+		// which a share that is only read refuses.
+		want |= initAtomicTrunc
+	}
 	if d.timeout > 0 {
 		// What the kernel may keep, it is worth giving it ahead of time.
 		want |= initReaddirplus | initReaddirplusAuto | initCacheSymlinks

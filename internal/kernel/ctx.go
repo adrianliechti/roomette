@@ -5,21 +5,23 @@ package kernel
 // What compiled code reaches through its context register: a block of
 // 64-bit words. These are their indexes.
 const (
-	ctxGoSP     = iota // the host's stack pointer while compiled code runs
-	ctxGoLR            // and where it continues (AArch64)
-	ctxSP              // the compiled code's stack pointer while the host runs
-	ctxLimit           // the lowest address its stack may reach
-	ctxMem             // the address of the memory
-	ctxMemBytes        // its size
-	ctxMemPages        // and in pages
-	ctxMemMask         // the bits of a 64-bit address that count
-	ctxExit            // why compiled code left: exit*
-	ctxExitArg         // which import or hook, or which trap; a hook's answer
-	ctxTarget          // the function a task starts with
-	ctxTable           // the address of the table
-	ctxTableLen        // and its length
-	ctxArgs            // 8 general and 8 floating-point arguments, the result in the first
-	ctxGlobals  = ctxArgs + 16
+	ctxGoSP      = iota // the host's stack pointer while compiled code runs
+	ctxGoLR             // and where it continues (AArch64)
+	ctxSP               // the compiled code's stack pointer while the host runs
+	ctxLimit            // the lowest address its stack may reach
+	ctxMem              // the address of the memory
+	ctxMemBytes         // its size
+	ctxMemPages         // and in pages
+	ctxMemMask          // the bits of a 64-bit address that count
+	ctxExit             // why compiled code left: exit*
+	ctxExitArg          // which import or hook, or which trap; a hook's answer
+	ctxTarget           // the function a task starts with
+	ctxTable            // the address of the table
+	ctxTableLen         // and its length
+	ctxFaultAddr        // where a memory fault of the code was (fault.go)
+	ctxFaultPC          // and the code's address that made it
+	ctxArgs             // 8 general and 8 floating-point arguments, the result in the first
+	ctxGlobals   = ctxArgs + 16
 )
 
 const (
@@ -38,7 +40,8 @@ const (
 	trapStack
 	trapMemory
 	trapAtomic
+	trapFault
 )
 
 var trapNames = [...]string{"unreachable executed", "integer divide by zero", "integer overflow", "indirect call of nothing, or of another type", "stack exhausted", "memory access out of bounds",
-	"wait or notification at an address that is not aligned or not in the memory"}
+	"wait or notification at an address that is not aligned or not in the memory", "memory fault"}

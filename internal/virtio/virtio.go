@@ -105,7 +105,8 @@ type Bus struct {
 	// closing keeps the wakes that are under way apart from Close, after
 	// which nothing of the guest is there to wake: its memory may be gone.
 	closing sync.RWMutex
-	closed  bool
+	// +checklocks:closing
+	closed bool
 }
 
 type slot struct {
@@ -114,11 +115,14 @@ type slot struct {
 	// mu keeps the driver's changes of the device (a reset, a queue) apart
 	// from the device's work on it, which several CPUs do at once. It also
 	// keeps the registers below.
-	mu     sync.RWMutex
-	sizes  []uint16
+	mu    sync.RWMutex
+	sizes []uint16
+	// +checklocks:mu
 	queues []*Queue
-	live   bool
-	regs   registers
+	// +checklocks:mu
+	live bool
+	// +checklocks:mu
+	regs registers
 	// pending is the interrupt status that the kernel's handler takes;
 	// irq, that no CPU was told of it yet; work, that the device called
 	// wake; generation, how often the configuration changed.
@@ -144,6 +148,8 @@ func NewBus(mem []byte, devices []Device, kick func(cpu int)) *Bus {
 }
 
 // start has the device work: the driver set it up. The caller holds mu.
+//
+// +checklocks:s.mu
 func (s *slot) start() {
 	for len(s.queues) < len(s.sizes) {
 		s.queues = append(s.queues, &Queue{slot: s})
@@ -154,6 +160,8 @@ func (s *slot) start() {
 
 // reset is the device as it was before the driver found it. The caller
 // holds mu.
+//
+// +checklocks:s.mu
 func (s *slot) reset() {
 	if s.live {
 		s.live = false
@@ -182,9 +190,14 @@ func (s *slot) wake() {
 	b.kick(int(s.last.Load()))
 }
 
+// within says whether length bytes at at are in a memory of size bytes.
+func within(at, length, size uint64) bool { return length <= size && at <= size-length }
+
 // setQueue has queue q of n entries and its rings at these addresses of
 // the guest's memory, or with n 0 no longer in use, and says whether the
 // driver's values make a queue. The caller holds mu.
+//
+// +checklocks:s.mu
 func (s *slot) setQueue(q int, n uint32, desc, avail, used uint64) bool {
 	if q >= len(s.sizes) || s.live && n != 0 {
 		return false
@@ -198,7 +211,6 @@ func (s *slot) setQueue(q int, n uint32, desc, avail, used uint64) bool {
 	}
 	mem := s.bus.mem
 	size := uint64(len(mem))
-	in := func(at, length uint64) bool { return length <= size && at <= size-length }
 	// With event indices each ring has 16 bits more, which the host reads
 	// and writes in the word that has them.
 	event := s.regs.accepted&featureEventIdx != 0
@@ -207,7 +219,7 @@ func (s *slot) setQueue(q int, n uint32, desc, avail, used uint64) bool {
 		more = 4
 	}
 	if n > uint32(s.sizes[q]) || n&(n-1) != 0 || desc%8 != 0 || avail%4 != 0 || used%4 != 0 ||
-		!in(desc, 16*uint64(n)) || !in(avail, 4+more+2*uint64(n)) || !in(used, 4+more+8*uint64(n)) {
+		!within(desc, 16*uint64(n), size) || !within(avail, 4+more+2*uint64(n), size) || !within(used, 4+more+8*uint64(n), size) {
 		return false
 	}
 	s.queues[q].set(mem, n, desc, avail, used, event)

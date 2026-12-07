@@ -16,8 +16,10 @@ import (
 // /dev/random and getrandom() are seeded by the host for as long as the
 // guest runs, not only at boot.
 type entropy struct {
-	mu    sync.Mutex
+	mu sync.Mutex
+	// +checklocks:mu
 	queue *virtio.Queue
+	// +checklocks:mu
 	chain virtio.Chain
 }
 

@@ -13,3 +13,15 @@ tasks:
     cmds:
       - python3 tools/cpu/generate.py --min-coverage 90
       - go test -count=1 -run 'TestCPUConformance|TestAMD64Guest' -v .
+
+  checklocks:
+    desc: Check the lock annotations of the fields and functions with gVisor's checklocks
+    dir: '{{.TASKFILE_DIR}}'
+    cmds:
+      - python3 tools/checklocks/run.py
+
+  syscalls:
+    desc: Run gVisor's system call tests in guests (arguments go to tools/syscalls/run.py)
+    dir: '{{.TASKFILE_DIR}}'
+    cmds:
+      - python3 tools/syscalls/run.py {{.CLI_ARGS}}

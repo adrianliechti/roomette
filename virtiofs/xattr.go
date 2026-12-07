@@ -10,27 +10,21 @@ const capsXattr = "security.capability"
 // 64 KiB, the most that Linux has.
 const maxXattrArgs = xattrInSize + 256 + 64<<10
 
-// xattrs is the share's FS if it has extended attributes, and the name of
-// a request's node for it, with the tree held for reading: the caller
-// releases it. A node without a name has none.
-func (r *request) xattrs() (XattrFS, *node, string, Errno) {
+// xattrs is the share's FS if it has extended attributes, and the node of
+// a request for it.
+func (r *request) xattrs() (XattrFS, *node, Errno) {
 	x, ok := r.d.fs.(XattrFS)
 	if !ok {
-		return nil, nil, "", ENOSYS
+		return nil, nil, ENOSYS
 	}
 	n := r.d.node(r.node)
 	if n == nil {
-		return nil, nil, "", ESTALE
+		return nil, nil, ESTALE
 	}
 	if len(r.args) < xattrInSize && r.opcode != opRemovexattr {
-		return nil, nil, "", EINVAL
+		return nil, nil, EINVAL
 	}
-	r.d.tree.RLock()
-	path, e := r.d.path(n, "")
-	if e != 0 {
-		r.d.tree.RUnlock()
-	}
-	return x, n, path, e
+	return x, n, 0
 }
 
 // sized answers with a value of which the kernel takes up to size bytes,
@@ -49,16 +43,23 @@ func (r *request) sized(value []byte, size uint32) uint32 {
 }
 
 func (r *request) getxattr() uint32 {
-	x, n, path, e := r.xattrs()
+	x, n, e := r.xattrs()
+	if e != 0 {
+		return r.fail(e)
+	}
+	// The name stays the node's while the tree is held. A node without
+	// one has no attributes.
+	r.d.tree.RLock()
+	defer r.d.tree.RUnlock()
+	path, e := r.d.path(n, "")
 	switch {
-	case e == ESTALE && n != nil:
+	case e == ESTALE:
 		return r.fail(ENODATA)
 	case e != 0:
 		return r.fail(e)
 	}
 	attr, _ := text(r.args[xattrInSize:])
 	value, err := x.Xattr(path, attr)
-	r.d.tree.RUnlock()
 	if err != nil {
 		return r.fail(errno(err))
 	}
@@ -66,15 +67,20 @@ func (r *request) getxattr() uint32 {
 }
 
 func (r *request) listxattr() uint32 {
-	x, n, path, e := r.xattrs()
+	x, n, e := r.xattrs()
+	if e != 0 {
+		return r.fail(e)
+	}
+	r.d.tree.RLock()
+	defer r.d.tree.RUnlock()
+	path, e := r.d.path(n, "")
 	switch {
-	case e == ESTALE && n != nil:
+	case e == ESTALE:
 		return r.sized(nil, le.Uint32(r.args))
 	case e != 0:
 		return r.fail(e)
 	}
 	names, err := x.Xattrs(path)
-	r.d.tree.RUnlock()
 	if err != nil {
 		return r.fail(errno(err))
 	}
@@ -91,18 +97,22 @@ func (r *request) listxattr() uint32 {
 }
 
 func (r *request) setxattr() uint32 {
-	x, n, path, e := r.xattrs()
+	x, n, e := r.xattrs()
+	if e != 0 {
+		return r.fail(e)
+	}
+	r.d.tree.RLock()
+	defer r.d.tree.RUnlock()
+	path, e := r.d.path(n, "")
 	if e != 0 {
 		return r.fail(e)
 	}
 	size, flags := le.Uint32(r.args), le.Uint32(r.args[4:])
 	attr, value := text(r.args[xattrInSize:])
 	if uint32(len(value)) < size {
-		r.d.tree.RUnlock()
 		return r.fail(EINVAL)
 	}
 	err := x.SetXattr(path, attr, value[:size], int(flags))
-	r.d.tree.RUnlock()
 	if err != nil {
 		return r.fail(errno(err))
 	}
@@ -113,13 +123,18 @@ func (r *request) setxattr() uint32 {
 }
 
 func (r *request) removexattr() uint32 {
-	x, n, path, e := r.xattrs()
+	x, n, e := r.xattrs()
+	if e != 0 {
+		return r.fail(e)
+	}
+	r.d.tree.RLock()
+	defer r.d.tree.RUnlock()
+	path, e := r.d.path(n, "")
 	if e != 0 {
 		return r.fail(e)
 	}
 	attr, _ := text(r.args)
 	err := x.RemoveXattr(path, attr)
-	r.d.tree.RUnlock()
 	if attr == capsXattr && (err == nil || errno(err) == ENODATA) {
 		r.d.setCaps(n, capsNone)
 	}
@@ -158,17 +173,18 @@ func (d *device) setCaps(n *node, c capsState) {
 // (initKillPrivV2), which spares it asking for the file's capabilities at
 // every write.
 //
-// The caller holds the tree for reading. path is the file's name, or ""
-// for a file that has none, and n its node, if it has one yet.
-func (r *request) kill(n *node, path string, file File) {
+// The caller holds the tree for reading. place is the file's, with no path
+// for a file that has no name, and n its node, if it has one yet.
+func (r *request) kill(n *node, place at, file File) {
 	d := r.d
+	path := place.path
 	var a Attr
 	var err error
 	switch f, ok := file.(interface{ Stat() (Attr, error) }); {
 	case ok:
 		a, err = f.Stat()
 	case path != "":
-		a, err = d.fs.Stat(path)
+		a, err = d.files.statAt(place)
 	default:
 		return
 	}
@@ -181,7 +197,7 @@ func (r *request) kill(n *node, path string, file File) {
 		keep &^= 0o2000
 	}
 	if keep != mode {
-		d.fs.SetAttr(path, file, SetAttr{Mode: &keep})
+		d.files.setAttrAt(place, file, SetAttr{Mode: &keep})
 	}
 
 	x, ok := d.fs.(XattrFS)
@@ -213,9 +229,9 @@ func (r *request) killWritten(h *handle) {
 	d := r.d
 	d.tree.RLock()
 	defer d.tree.RUnlock()
-	path, e := d.path(h.node, "")
+	place, e := d.at(h.node, "")
 	if e != 0 {
-		path = ""
+		place = at{}
 	}
-	r.kill(h.node, path, h.file)
+	r.kill(h.node, place, h.file)
 }

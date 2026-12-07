@@ -109,11 +109,13 @@ func (d *Device) Close() error {
 
 // A Listener is a port of the host that the guest connects to.
 type Listener struct {
-	d      *device
-	port   uint32
-	mu     sync.Mutex
-	cond   sync.Cond
-	queue  []*Conn
+	d    *device
+	port uint32
+	mu   sync.Mutex
+	cond sync.Cond
+	// +checklocks:mu
+	queue []*Conn
+	// +checklocks:mu
 	closed bool
 }
 

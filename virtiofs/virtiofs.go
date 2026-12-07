@@ -54,9 +54,15 @@ import (
 // fs.ErrPermission, a syscall.Errno of the host) or an Errno, which is
 // Linux's number for it; anything else reaches the guest as EIO.
 //
-// An FS may have more: extended attributes (XattrFS), and Sync() error,
-// which has what was written to any of its files reach their storage when
-// a guest's program syncs the whole file system (sync(1), syncfs(2)).
+// An FS may have more: extended attributes (XattrFS); Sync() error, which
+// has what was written to any of its files reach their storage when a
+// guest's program syncs the whole file system (sync(1), syncfs(2)); and
+// TempFile(dir string, flags OpenFlags, mode uint32, as Owner) (File, error),
+// which makes a regular file without a name in a directory, as O_TMPFILE
+// does, and opens it: a File that the guest may give a name later (Link).
+// Without TempFile, or where it returns ENOSYS, a guest's program that asks
+// for such a file finds that the share has none (EOPNOTSUPP), and makes one
+// with a name.
 type FS interface {
 	// Stat is a file's attributes: the link's, if it is a symbolic link.
 	Stat(name string) (Attr, error)
@@ -123,6 +129,8 @@ type FS interface {
 //     host's file system shares blocks. Without it the server copies with
 //     ReadAt and WriteAt, which is still the host's copy: the data does
 //     not pass through the guest.
+//   - Link(name string) error gives a file of TempFile a name in the FS,
+//     as linkat(2) does for one of O_TMPFILE.
 //
 // A method that the FS cannot do on this host returns ENOSYS: the guest's
 // kernel then does without it and does not ask again.
@@ -135,15 +143,18 @@ type File interface {
 }
 
 // OpenFlags is how a guest's program opens a file: Linux's flags, of which
-// the access mode and O_TRUNC are what an FS acts on.
+// the access mode and O_TRUNC are what an FS acts on, and O_EXCL for
+// TempFile.
 type OpenFlags uint32
 
-// The access modes, the flag that an FS acts on, and the one that has the
-// server write at the end of the file.
+// The access modes, the flags that an FS acts on, and the one that has the
+// server write at the end of the file. Exclusive is O_EXCL, which for
+// TempFile is that the file is never to have a name.
 const (
 	ReadOnly  OpenFlags = 0
 	WriteOnly OpenFlags = 1
 	ReadWrite OpenFlags = 2
+	Exclusive OpenFlags = 0o200
 	Truncate  OpenFlags = 0o1000
 	Append    OpenFlags = 0o2000
 )
@@ -267,6 +278,9 @@ type Attr struct {
 	// what Size needs.
 	Blocks              uint64
 	Atime, Mtime, Ctime time.Time
+	// Btime is when the file was made, what statx(2) has as its birth,
+	// if the FS knows; zero if not.
+	Btime time.Time
 }
 
 // An Entry is a file in a directory: its name, and its type as the type
@@ -389,10 +403,11 @@ type Options struct {
 	// it from the host again.
 	//
 	// With more, it asks that often at most, and keeps what it read of a
-	// file until the file's time or size say that it changed. Work on
-	// many files is several times faster, and a change by the host's
-	// programs shows that much later. A second is what the shares of
-	// other virtual machines commonly have.
+	// file until the file's time or size say that it changed, and what it
+	// read of a directory until the directory's time does. Work on many
+	// files is several times faster, and a change by the host's programs
+	// shows that much later. A second is what the shares of other virtual
+	// machines commonly have.
 	//
 	// What the guest's own programs change, the guest knows either way.
 	Timeout time.Duration

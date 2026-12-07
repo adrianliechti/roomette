@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Mon, 7 Dec 2026 18:00:00 +0000
+Subject: [PATCH] wasm: map a program's data without execute permission
+
+The port left VMA_DATA_DEFAULT_FLAGS at mm.h's default, which makes the
+data mappings that the kernel sets up for a program executable: its bss
+past the file's data, its brk, and, through VMA_STACK_DEFAULT_FLAGS, its
+stack where the program has no PT_GNU_STACK. /proc/PID/maps read rwxp
+where Linux on arm64 and x86-64, whose programs the port runs, has rw-p.
+Take VMA_DATA_FLAGS_TSK_EXEC, as those architectures do: executable only
+for a personality with READ_IMPLIES_EXEC, which a program can ask for with
+personality() and exec never gives (elf_read_implies_exec() is the generic
+0, as for their 64-bit programs).
+
+diff --git a/arch/wasm/include/asm/page.h b/arch/wasm/include/asm/page.h
+--- a/arch/wasm/include/asm/page.h
++++ b/arch/wasm/include/asm/page.h
+@@ -73,6 +73,13 @@ extern unsigned long memory_end;
+ #include <asm-generic/memory_model.h>
+ #include <asm-generic/getorder.h>
+ 
++/*
++ * A program's data, bss, brk and stack are not executable unless its
++ * personality has READ_IMPLIES_EXEC, as on arm64 and x86-64, whose
++ * programs these are: the generic default makes them executable.
++ */
++#define VMA_DATA_DEFAULT_FLAGS	VMA_DATA_FLAGS_TSK_EXEC
++
+ #endif /* !__ASSEMBLER__ */
+ 
+ #endif /* _ASM_WASM_PAGE_H */

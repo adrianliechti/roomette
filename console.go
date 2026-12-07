@@ -64,14 +64,19 @@ type console struct {
 	out *consoleOut
 	// in has what readConsole read of Config.ConsoleInput, a read at a
 	// time; nil without input.
-	in     <-chan []byte
-	mu     sync.Mutex
+	in <-chan []byte
+	mu sync.Mutex
+	// +checklocks:mu
 	queues []*virtio.Queue
-	wake   func()
-	chain  virtio.Chain
+	// +checklocks:mu
+	wake func()
+	// +checklocks:mu
+	chain virtio.Chain
 	// pending is the rest of a read that the driver had no room for yet.
+	// +checklocks:mu
 	pending []byte
 	// open: the guest runs programs, and input may go to it (begin).
+	// +checklocks:mu
 	open bool
 }
 
@@ -147,6 +152,8 @@ func (c *console) Serve() {
 
 // fill copies the input that the host has to the buffers that the driver
 // keeps ready, as far as these go. The caller holds mu.
+//
+// +checklocks:c.mu
 func (c *console) fill() {
 	if !c.open || len(c.queues) <= consoleReceive {
 		return

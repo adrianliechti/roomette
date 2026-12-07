@@ -104,31 +104,44 @@ type control struct {
 // the transmit queue (txmu). The locks nest in the order mu, Conn.mu, qmu,
 // and no other way.
 type device struct {
-	mu        sync.Mutex
-	conns     map[key]*Conn
+	mu sync.Mutex
+	// +checklocks:mu
+	conns map[key]*Conn
+	// +checklocks:mu
 	listeners map[uint32]*Listener
-	next      uint32        // the port that the host takes next
-	up        chan struct{} // closed while the guest's driver has the device
-	closed    bool
+	// +checklocks:mu
+	next uint32 // the port that the host takes next
+	// +checklocks:mu
+	up chan struct{} // closed while the guest's driver has the device
+	// +checklocks:mu
+	closed bool
 	// wake has a CPU of the guest call Serve, while the driver has the
 	// device.
 	wake atomic.Pointer[func()]
 
 	// What the host has for the guest: packets without data, and the
 	// streams whose writers wait. Each stream is in ready once.
-	qmu   sync.Mutex
-	ctl   []control
+	qmu sync.Mutex
+	// +checklocks:qmu
+	ctl []control
+	// +checklocks:qmu
 	ready []*Conn
 
 	rxmu sync.Mutex
-	rx   *virtio.Queue
+	// +checklocks:rxmu
+	rx *virtio.Queue
+	// +checklocks:rxmu
 	in   virtio.Chain
 	txmu sync.Mutex
-	tx   *virtio.Queue
-	out  virtio.Chain
+	// +checklocks:txmu
+	tx *virtio.Queue
+	// +checklocks:txmu
+	out virtio.Chain
 }
 
 func (d *device) init() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.conns = map[key]*Conn{}
 	d.listeners = map[uint32]*Listener{}
 	d.next = firstPort
@@ -216,6 +229,8 @@ func (d *device) close() {
 }
 
 // port takes a port of the host that nothing uses. The caller holds mu.
+//
+// +checklocks:d.mu
 func (d *device) port() uint32 {
 	for {
 		p := d.next
@@ -285,13 +300,16 @@ func (d *device) dial(ctx context.Context, port uint32) (*Conn, error) {
 				return fail(ctx.Err())
 			}
 		}
-		c := newConn(d, d.port(), port)
-		c.dialing = make(chan error, 1)
+		// The stream is new: nobody else has its lock.
+		c, dialing := newConn(d, d.port(), port), make(chan error, 1)
+		c.mu.Lock()
+		c.dialing = dialing
+		c.mu.Unlock()
 		d.conns[c.key()] = c
 		d.mu.Unlock()
 		d.send(control{h: header{op: opRequest}, c: c})
 		select {
-		case err := <-c.dialing:
+		case err := <-dialing:
 			if err != nil {
 				return fail(err)
 			}
@@ -439,8 +457,11 @@ func (d *device) packet(bufs [][]byte) {
 			d.reply(&h)
 			return
 		}
+		// The stream is new: nobody else has its lock.
 		c = newConn(d, h.dstPort, h.srcPort)
+		c.mu.Lock()
 		c.peerAlloc, c.peerFwd = h.bufAlloc, h.fwdCnt
+		c.mu.Unlock()
 		d.conns[c.key()] = c
 		l.queue = append(l.queue, c)
 		l.cond.Signal()

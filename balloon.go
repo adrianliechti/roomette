@@ -129,17 +129,28 @@ type balloon struct {
 	// mem is the guest's memory, which the balloon's page numbers are in,
 	// and held has a bit for each of its pages that the guest gave: what
 	// the guest says counts once, and only of its memory.
-	mem     []byte
+	// +checklocks:mu
+	mem []byte
+	// +checklocks:mu
 	release func([]byte)
-	held    []uint64
-	queues  []*virtio.Queue
-	chain   virtio.Chain
-	pages   []uint32
-	wake    func()
+	// +checklocks:mu
+	held []uint64
+	// +checklocks:mu
+	queues []*virtio.Queue
+	// +checklocks:mu
+	chain virtio.Chain
+	// +checklocks:mu
+	pages []uint32
+	// +checklocks:mu
+	wake func()
 	// target is how many pages the host asks for, and given how many the
 	// guest gave; changed, that the driver has to read target again.
-	target, given uint32
-	changed       bool
+	// +checklocks:mu
+	target uint32
+	// +checklocks:mu
+	given uint32
+	// +checklocks:mu
+	changed bool
 }
 
 // attach gives the balloon the memory of the guest that it is for.
@@ -232,11 +243,8 @@ func (b *balloon) Kick(i int) {
 	q := b.queues[i]
 	for q.Pop(&b.chain) {
 		switch i {
-		case balloonInflate:
-			width := uint32(os.Getpagesize() / balloonPage)
-			b.runs(func(first, n uint32) { b.inflate(first, n, width, b.release) })
-		case balloonDeflate:
-			b.runs(func(first, n uint32) { b.mark(first, n, false) })
+		case balloonInflate, balloonDeflate:
+			b.runs(i == balloonInflate)
 		case balloonReports:
 			for _, free := range b.chain.In {
 				host.Discard(free)
@@ -247,6 +255,7 @@ func (b *balloon) Kick(i int) {
 	}
 }
 
+// +checklocks:b.mu
 func (b *balloon) inflate(first, n, width uint32, discard func([]byte)) {
 	b.mark(first, n, true)
 	// A host page may contain several balloon pages, which can arrive in
@@ -263,6 +272,7 @@ func (b *balloon) inflate(first, n, width uint32, discard func([]byte)) {
 	}
 }
 
+// +checklocks:b.mu
 func (b *balloon) holdsPage(first, width uint32) bool {
 	if uint64(first+width)*balloonPage > uint64(len(b.mem)) {
 		return false
@@ -275,46 +285,57 @@ func (b *balloon) holdsPage(first, width uint32) bool {
 	return true
 }
 
-// runs calls f for the pages that the chain names, as runs of pages that
-// follow each other: first and how many. The page numbers are the guest's,
-// any 32 bits and any number of them. Those beyond the memory count for
-// nothing, a batch of them is sorted at a time, as the driver sends them in
-// no order, and no more are read than the memory has pages: a chain with
-// more names some twice.
-func (b *balloon) runs(f func(first, n uint32)) {
+// runs has the pages that the chain names given, or taken back, as runs of
+// pages that follow each other. The page numbers are the guest's, any 32
+// bits and any number of them. Those beyond the memory count for nothing, a
+// batch of them is sorted at a time, as the driver sends them in no order,
+// and no more are read than the memory has pages: a chain with more names
+// some twice.
+//
+// +checklocks:b.mu
+func (b *balloon) runs(given bool) {
 	pages := uint32(len(b.mem) / balloonPage)
 	if b.held == nil {
 		b.held = make([]uint64, (pages+63)/64)
 	}
 	batch := b.pages[:0]
-	flush := func() {
-		slices.Sort(batch)
-		for i := 0; i < len(batch); {
-			j := i + 1
-			for j < len(batch) && batch[j] == batch[j-1]+1 {
-				j++
-			}
-			f(batch[i], uint32(j-i))
-			i = j
-		}
-		batch = batch[:0]
-	}
 	left := pages
 	for _, buf := range b.chain.Out {
 		for ; len(buf) >= 4 && left > 0; buf, left = buf[4:], left-1 {
 			if p := binary.LittleEndian.Uint32(buf); p < pages {
 				if batch = append(batch, p); len(batch) == balloonBatch {
-					flush()
+					batch = b.flush(batch, given)
 				}
 			}
 		}
 	}
-	flush()
-	b.pages = batch
+	b.pages = b.flush(batch, given)
+}
+
+// flush is runs for a batch of pages: it returns the batch emptied.
+//
+// +checklocks:b.mu
+func (b *balloon) flush(batch []uint32, given bool) []uint32 {
+	width := uint32(os.Getpagesize() / balloonPage)
+	slices.Sort(batch)
+	for i := 0; i < len(batch); {
+		j := i + 1
+		for j < len(batch) && batch[j] == batch[j-1]+1 {
+			j++
+		}
+		if given {
+			b.inflate(batch[i], uint32(j-i), width, b.release)
+		} else {
+			b.mark(batch[i], uint32(j-i), false)
+		}
+		i = j
+	}
+	return batch[:0]
 }
 
 // mark has the n pages from first given, or taken back, and counts those
 // that were not so before.
+// +checklocks:b.mu
 func (b *balloon) mark(first, n uint32, given bool) {
 	for p := first; p < first+n; p++ {
 		word, bit := &b.held[p/64], uint64(1)<<(p%64)

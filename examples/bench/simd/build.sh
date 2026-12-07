@@ -10,7 +10,7 @@
 set -eu
 out=$(mkdir -p "$1" && cd "$1" && pwd)
 src=$(cd "$(dirname "$0")" && pwd)
-docker run --rm -v "$src:/src:ro" -v "$out:/out" ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b sh -euc '
+docker run --rm -v "$src:/src:ro" -v "$out:/out" ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 sh -euc '
 apt-get update -qq >/dev/null
 apt-get install -y -qq --no-install-recommends gcc libc6-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross >/dev/null
 cc="gcc -O3 -static -fno-tree-loop-distribute-patterns"

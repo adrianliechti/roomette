@@ -119,6 +119,8 @@ type Module struct {
 	Customs map[string][]byte
 
 	ImportedFuncs, ImportedGlobals int
+
+	names names
 }
 
 // A reader walks the bytes of a module. A read past the end, or of a number

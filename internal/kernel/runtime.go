@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"unsafe"
 
 	"github.com/adrianliechti/roomette/internal/host"
@@ -69,15 +70,17 @@ type Instance struct {
 	Module *Module
 	mem    []byte
 	code   []byte
-	ctx    []uint64
-	table  []tableEntry
-	starts []uintptr // the address of every function
-	resume uintptr
-	task   uintptr
-	host   []HostFunc // of the imports
-	hooks  []HostFunc
-	stack  int
-	next   *Task // what a host function switched to
+	// unwatch ends the recovery from the code's memory faults.
+	unwatch func()
+	ctx     []uint64
+	table   []tableEntry
+	starts  []uintptr // the address of every function
+	resume  uintptr
+	task    uintptr
+	host    []HostFunc // of the imports
+	hooks   []HostFunc
+	stack   int
+	next    *Task // what a host function switched to
 
 	// For a shared memory: who waits at its addresses, with the instance's
 	// own place among them, and the data segments it has dropped.
@@ -180,6 +183,14 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 		inst.starts = append(inst.starts, base+uintptr(s*unit))
 	}
 	inst.resume, inst.task = base+uintptr(st.resume*unit), base+uintptr(st.task*unit)
+	if host.PerfMap {
+		inst.nameCode(base, base+uintptr(len(code)))
+	}
+	if len(c.starts) > m.ImportedFuncs {
+		// The functions' code, after the stubs, to its end: a fault of a
+		// stub is not one to go on from.
+		inst.unwatch = watchFaults(base+uintptr(c.starts[m.ImportedFuncs]*unit), base+uintptr(len(code)), base+uintptr(st.fault*unit))
+	}
 
 	inst.ctx = make([]uint64, ctxGlobals+len(m.Globals))
 	inst.ctx[ctxMem] = uint64(uintptr(unsafe.Pointer(unsafe.SliceData(o.Memory))))
@@ -221,6 +232,29 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 		return nil, err
 	}
 	return inst, nil
+}
+
+// nameCode names the code from base to end in the host's perf map: the
+// stubs and each function.
+func (inst *Instance) nameCode(base, end uintptr) {
+	m := inst.Module
+	own := inst.starts[m.ImportedFuncs:]
+	host.NameCodes(func(add func(uintptr, int, string)) {
+		if len(own) > 0 {
+			add(base, int(own[0]-base), "kernel:stubs")
+		}
+		for i, start := range own {
+			next := end
+			if i+1 < len(own) {
+				next = own[i+1]
+			}
+			name := m.FuncName(m.ImportedFuncs + i)
+			if name == "" {
+				name = fmt.Sprintf("function%d", m.ImportedFuncs+i)
+			}
+			add(start, int(next-start), "kernel:"+name)
+		}
+	})
 }
 
 // resolve asks for the host's function for each of the module's imports.
@@ -267,6 +301,10 @@ func (inst *Instance) constant(c Const) (uint64, error) {
 
 // Close gives the code's memory back. No task may be running.
 func (inst *Instance) Close() {
+	if inst.unwatch != nil {
+		inst.unwatch()
+		inst.unwatch = nil
+	}
 	if inst.code != nil {
 		host.UnmapCode(inst.code)
 		inst.code = nil
@@ -311,14 +349,55 @@ func (t *Task) words(at uintptr) []uint64 {
 	return unsafe.Slice((*uint64)(unsafe.Pointer(&b[0])), len(b)/8)
 }
 
-// A Trap is a fault of the module's code.
-type Trap struct{ Code int }
+// A Trap is a fault of the module's code. A memory fault is one that the
+// host's processor raised, of an access that the code does not check: one
+// beyond the memory, into the address space that it reserves (fault.go).
+type Trap struct {
+	Code int
+	// Addr is where a memory fault was: an address of the module's
+	// memory, or with Host one of the host's. Func is the function whose
+	// code made it, by its name or its index.
+	Addr uint64
+	Host bool
+	Func string
+}
 
 func (t *Trap) Error() string {
+	s := "kernel: trap"
 	if t.Code < len(trapNames) {
-		return "kernel: " + trapNames[t.Code]
+		s = "kernel: " + trapNames[t.Code]
 	}
-	return "kernel: trap"
+	if t.Code == trapFault {
+		where := "memory"
+		if t.Host {
+			where = "host"
+		}
+		s += fmt.Sprintf(" at %s address %#x in %s", where, t.Addr, t.Func)
+	}
+	return s
+}
+
+// trap is a trap of the code, with what the context says of a memory
+// fault.
+func (inst *Instance) trap(code int) *Trap {
+	t := &Trap{Code: code}
+	if code != trapFault {
+		return t
+	}
+	t.Addr = inst.ctx[ctxFaultAddr]
+	if mem := inst.ctx[ctxMem]; t.Addr-mem < uint64(cap(inst.mem)) {
+		t.Addr -= mem
+	} else {
+		t.Host = true
+	}
+	// The functions follow each other in the order of their indexes.
+	pc, m := uintptr(inst.ctx[ctxFaultPC]), inst.Module
+	own := inst.starts[m.ImportedFuncs:]
+	fn := m.ImportedFuncs + sort.Search(len(own), func(i int) bool { return own[i] > pc }) - 1
+	if t.Func = m.FuncName(fn); t.Func == "" {
+		t.Func = fmt.Sprintf("function %d", fn)
+	}
+	return t
 }
 
 // begin puts the frame of a call of fn below sp: the task's saved registers,
@@ -328,7 +407,7 @@ func (t *Task) begin(sp uintptr, fn int, args []uint64) (uintptr, error) {
 		return 0, errors.New("kernel: no such function, or too many arguments")
 	}
 	if sp < uintptr(unsafe.Pointer(&t.stack[0]))+stackReserve+savedFrame {
-		return 0, &Trap{trapStack}
+		return 0, &Trap{Code: trapStack}
 	}
 	sp -= savedFrame
 	frame := t.words(sp)[:savedFrame/8]
@@ -413,7 +492,7 @@ func (inst *Instance) run(t *Task, target uint64, a [16]uint64, top bool) (uint6
 		case exitImport:
 			if own := int(which) - len(inst.host); own >= 0 {
 				if code := inst.own(own, a[:]); code >= 0 {
-					return 0, &Trap{code}
+					return 0, &Trap{Code: code}
 				}
 				continue
 			}
@@ -438,7 +517,7 @@ func (inst *Instance) run(t *Task, target uint64, a [16]uint64, top bool) (uint6
 				ctx[ctxExitArg] = 1
 			}
 		default:
-			return 0, &Trap{int(which)}
+			return 0, inst.trap(int(which))
 		}
 	}
 }
