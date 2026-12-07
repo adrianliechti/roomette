@@ -51,7 +51,7 @@ func main() {
 ```
 
 ```
-hello from Linux 7.3.7+ aarch64
+hello from Linux 7.3.8+ aarch64
 ```
 
 `Run` blocks until the guest powers off or the context is cancelled. If the guest ends another way it returns an `*ExitError`, whose `Code` says how: `ExitHalt` when it halts, which is how a guest reports failure, `ExitRestart` when it restarts, and `ExitPanic` when its kernel panics. A fault of the kernel's own code is an error that starts with `kernel:`.

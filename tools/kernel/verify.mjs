@@ -22,6 +22,14 @@ if (most !== (bits === 64 ? 128 : 4) << 14) {
 if (!!(flags & 2) !== several) {
     throw new Error(`a kernel for ${flags & 2 ? "several CPUs" : "one CPU"}, not for ${process.argv[4]}`);
 }
+// The kernel for several CPUs keeps its full barriers: smp_mb(), and the
+// acquire and release accesses built on it, are atomic.fence, which
+// Binaryen 133 took for an instruction that does nothing and removed. A
+// CPU's store can then pass its later load, and a task that waits misses
+// its wakeup. The kernel has thousands of them.
+if (several && fences(bytes) < 1000) {
+    throw new Error(`a kernel for several CPUs with ${fences(bytes)} memory barriers`);
+}
 const imports = WebAssembly.Module.imports(wasm);
 const cpus = several ? ["wasm_cpu_count", "wasm_cpu_start", "wasm_stack_drop", "wasm_init_flag"] : [];
 for (const name of ["cpu_run", "cpu_x64_run", "cpu_x64_isa_supported", "cpu_x64_set_isa", "cpu_x64_load_segment", "cpu_flush", "cpu_clear", "cpu_set_isa", ...cpus]) {
@@ -67,4 +75,32 @@ if (WebAssembly.Module.customSections(wasm, ".modinfo").length) {
 for (const name of ["roomette.initrd", "roomette.datadisk", "roomette.cmdline"]) {
     const sections = WebAssembly.Module.customSections(wasm, name);
     if (sections.length !== 1 || !sections[0].byteLength) throw new Error(`missing ${name}`);
+}
+
+// fences counts the bytes of atomic.fence (0xfe 0x03 0x00) in the module's
+// code. An immediate can have them too, so the count is an estimate, which
+// for a module with no barrier comes out at none.
+function fences(b) {
+    let p = 8;
+    const number = () => {
+        let v = 0, shift = 1, byte;
+        do {
+            byte = b[p++];
+            v += (byte & 127) * shift;
+            shift *= 128;
+        } while (byte & 128);
+        return v;
+    };
+    while (p < b.length) {
+        const id = b[p++], size = number(), end = p + size;
+        if (id === 10) {
+            let n = 0;
+            for (let i = p; i + 2 < end; i++) {
+                if (b[i] === 0xfe && b[i + 1] === 0x03 && b[i + 2] === 0x00) n++;
+            }
+            return n;
+        }
+        p = end;
+    }
+    return 0;
 }

@@ -1,6 +1,6 @@
 # The Linux patches
 
-Linux 7.3.7 with the 24 patches of [`series`](series), which the build applies in that order with `git am`. This page says what each one does, why Roomette needs it and what could take its place, and then what the port itself consists of. The scripts and the helper that run in the guest, and the build's own files, are in [the build's README](../../README.md).
+Linux 7.3.8 with the 24 patches of [`series`](series), which the build applies in that order with `git am`. This page says what each one does, why Roomette needs it and what could take its place, and then what the port itself consists of. The scripts and the helper that run in the guest, and the build's own files, are in [the build's README](../../README.md).
 
 Twelve patches are the port and Roomette's changes to it; twelve touch the rest of the kernel. Outside `arch/wasm` the series adds one file, `mm/vmalloc-flat.c`, and 515 lines to 20 files that Linux has.
 
