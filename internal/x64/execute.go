@@ -232,8 +232,9 @@ func (c *CPU) step() bool {
 	case x.CPUID:
 		c.cpuid()
 	case x.RDTSC, x.RDTSCP:
-		c.write(x.EAX, 4, c.count)
-		c.write(x.EDX, 4, c.count>>32)
+		tsc := c.clock()
+		c.write(x.EAX, 4, tsc)
+		c.write(x.EDX, 4, tsc>>32)
 		if op == x.RDTSCP {
 			c.write(x.ECX, 4, 0)
 		}

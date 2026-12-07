@@ -17,12 +17,13 @@ type mirrorTier struct {
 	cpu       *guest.CPU
 }
 
-func newMirrorTier(mem []byte) *mirrorTier {
+func newMirrorTier(mem []byte, clock func() uint64) *mirrorTier {
 	t := &mirrorTier{mem: mem, copy: make([]byte, len(mem))}
 	t.mirror = mmu.NewMirror(uint64(len(mem))>>12, func(p uint64) {
 		copy(t.copy[p<<12:][:1<<12], t.mem[p<<12:])
 	})
 	t.cpu = guest.New(t.copy, t.mirror)
+	t.cpu.SetClock(clock)
 	return t
 }
 

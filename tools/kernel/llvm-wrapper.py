@@ -234,6 +234,20 @@ def rewrite_objcopy(original_args):
     return args
 
 
+# The ELF targets of the tasks' ISAs, which the kernel builds its vDSOs for
+# (arch/wasm/vdso): clang and lld take them as they are.
+ELF_TARGETS = ("--target=aarch64-", "--target=x86_64-")
+ELF_EMULATIONS = ("aarch64linux", "elf_x86_64")
+
+
+def elf_target(tool, args):
+    if tool == "clang":
+        return any(arg.startswith(ELF_TARGETS) for arg in args)
+    if tool == "ld.lld":
+        return any(a == "-m" and b in ELF_EMULATIONS for a, b in zip(args, args[1:]))
+    return False
+
+
 def main():
     real_bin_dir = os.environ.get("REAL_LLVM")
     if not real_bin_dir:
@@ -241,7 +255,9 @@ def main():
 
     args = sys.argv[1:]
     tool = Path(sys.argv[0]).name
-    if tool == "clang":
+    if elf_target(tool, args):
+        pass
+    elif tool == "clang":
         args = rewrite_clang(args)
     elif tool == "ld.lld":
         tool = "wasm-ld"

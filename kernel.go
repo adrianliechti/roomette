@@ -209,6 +209,11 @@ type machine struct {
 	finished chan error
 }
 
+// monotonic is the guest's monotonic clock, in nanoseconds since boot: the
+// kernel's clocksource, and the counter of its tasks, whose vDSO adds what
+// passed on it to the time that the kernel last took.
+func (m *machine) monotonic() uint64 { return uint64(time.Since(m.boot)) }
+
 func knownDevice(n string) bool {
 	switch n {
 	case "wasm_switch_to", "wasm_dump_stacktrace", "wasm_mmio_read", "wasm_mmio_write":

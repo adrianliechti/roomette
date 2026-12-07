@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"github.com/adrianliechti/roomette/internal/mmu"
+	"time"
 	"unsafe"
 
 	x "golang.org/x/arch/x86/x86asm"
@@ -75,8 +76,10 @@ type CPU struct {
 	cache                          [4096]decoded
 	inst                           *x.Inst
 	next, addr, detail, count, isa uint64
-	event                          int
-	access                         uint32
+	// clock is what RDTSC reads (SetClock).
+	clock  func() uint64
+	event  int
+	access uint32
 	// The registers and the instruction on which a VEX instruction runs
 	// the SSE instruction of each of its lanes (avx.go), and the
 	// exceptions of floating point that they found.
@@ -196,8 +199,19 @@ func (c *CPU) stepAtomic() bool {
 }
 
 func New(ram []byte, mem Memory) *CPU {
-	return &CPU{ram: ram, mem: mem, isa: SupportedISA, shared: shareAll}
+	return &CPU{ram: ram, mem: mem, isa: SupportedISA, shared: shareAll, clock: monotonic}
 }
+
+// SetClock makes the time-stamp counter read clock: the host's clock that
+// the kernel's clocksource reads, in nanoseconds. The vDSO adds what
+// passed on it to the time that the kernel last took from it.
+func (c *CPU) SetClock(clock func() uint64) { c.clock = clock }
+
+// started is where the counter of a CPU without a clock of its host's
+// (SetClock) counts from.
+var started = time.Now()
+
+func monotonic() uint64 { return uint64(time.Since(started)) }
 
 // shareAll makes every CPU one of several (Share): the tests set it, to
 // run all of them that way too.

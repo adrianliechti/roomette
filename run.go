@@ -450,7 +450,7 @@ func Run(parent context.Context, c Config) error {
 	// The guest's first program: its console's input may go to it now.
 	firstUser := sync.OnceFunc(cons.begin)
 	newCPU := func(id int) (*vcpu, error) {
-		tier, err := newTier(mem)
+		tier, err := newTier(mem, m.monotonic)
 		if err != nil {
 			return nil, fmt.Errorf("guest CPU: %w", err)
 		}
@@ -523,7 +523,7 @@ func Run(parent context.Context, c Config) error {
 		if cpus > 1 {
 			return errors.New("roomette: ROOMETTE_MIRROR is for a guest with one CPU")
 		}
-		mt = newMirrorTier(mem)
+		mt = newMirrorTier(mem, m.monotonic)
 	}
 	var imports func(v *vcpu) func(module, name string, ft kernel.FuncType) kernel.HostFunc
 	var importFor func(v *vcpu, module, name string, ft kernel.FuncType) kernel.HostFunc
@@ -739,7 +739,7 @@ func Run(parent context.Context, c Config) error {
 				case 0:
 					ns = time.Now().UnixNano()
 				case 1, 2, 3:
-					ns = time.Since(m.boot).Nanoseconds()
+					ns = int64(m.monotonic())
 				default:
 					s[0] = wasiInvalid
 					return

@@ -17,6 +17,8 @@ for tool in clang llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-ranlib llvm-rea
     ln -s /build/llvm-wrapper.py "$wrap/$tool"
 done
 ln -s /lld/bin/lld "$real/wasm-ld"
+# The vDSOs are ELF, for arm64 and x86-64 (arch/wasm/vdso).
+ln -s /lld/bin/lld "$real/ld.lld"
 ln -s /build/llvm-wrapper.py "$wrap/ld.lld"
 # Kbuild links its native helper programs with HOSTCC and -fuse-ld=lld.
 ln -s /lld/bin/lld /usr/local/bin/ld.lld

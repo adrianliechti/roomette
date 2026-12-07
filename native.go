@@ -641,7 +641,9 @@ func (n *native) alone(f func()) {
 	s.lone.Unlock()
 }
 
-func newTier(ram []byte) (*native, error) {
+// newTier makes a CPU's tier on the guest's memory, whose counter reads
+// clock (a64.Interpreter.SetClock).
+func newTier(ram []byte, clock func() uint64) (*native, error) {
 	n := &native{ram: ram, fullISA: true, timed: os.Getenv("ROOMETTE_NATIVE_STATS") != "", began: time.Now()}
 	if os.Getenv("ROOMETTE_NATIVE") != "0" && nativeAvailable() {
 		size := a64.CodeSize
@@ -663,6 +665,8 @@ func newTier(ram []byte) (*native, error) {
 	}
 	n.ref = a64.NewInterpreter(ram, n.fast)
 	n.x86 = x64.New(ram, n.ref.Space())
+	n.ref.SetClock(clock)
+	n.x86.SetClock(clock)
 	if n.fast != nil {
 		n.x86.EnableNative()
 		n.x86.Timed(n.timed, os.Getenv("ROOMETTE_NATIVE_STATS") == "2")

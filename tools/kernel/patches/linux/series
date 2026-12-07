@@ -10,7 +10,6 @@ eventpoll-pack-the-events-of-arch-wasm-s-x86-64-task.patch
 seccomp-let-an-arch-pick-a-task-s-strict-mode-syscal.patch
 wasm-add-the-Wasm-WebAssembly-architecture.patch
 wasm-run-x86-64-user-space-beside-arm64.patch
-wasm-version-the-x86-64-vdso-symbols.patch
 wasm-emit-module-info-as-a-custom-section.patch
 wasm-no-flush-for-a-PTE-that-only-gains-access.patch
 wasm-let-the-host-keep-the-translations-of-recent-ad.patch
@@ -22,3 +21,4 @@ wasm-the-host-s-devices-are-virtio-mmio-devices.patch
 wasm-build-with-LLVM-23.patch
 wasm-arm64-tasks-have-SVE.patch
 wasm-x86-64-tasks-have-AVX-512-state.patch
+wasm-a-vDSO-for-every-task-that-reads-the-clock.patch
