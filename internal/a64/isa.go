@@ -30,6 +30,7 @@ const (
 	IsaPAuth   = 1 << 26 // pointer authentication, with a code that is always zero
 	IsaBF16    = 1 << 27 // BFCVT, BFDOT, BFMMLA, BFMLALB, BFMLALT
 	IsaAFP     = 1 << 30 // FPCR.FIZ, AH and NEP
+	IsaSVE     = 1 << 31 // SVE with vectors of 128 bits, and its forms of BF16 with BF16
 )
 
 // isaV86 are the extensions of ARMv8.1 to ARMv8.6 whose instructions
@@ -40,7 +41,7 @@ const isaV86 = IsaRDM | IsaDotProd | IsaLRCPC | IsaLRCPC2 | isaDPB | isaDPB2 | i
 const isaV86FP = IsaFP16 | IsaFHM | isaJSCVT | IsaFCMA | IsaFRINTTS | IsaBF16 | IsaAFP
 
 // SupportedISA is every feature that the interpreter implements.
-const SupportedISA uint64 = IsaAES | IsaPMULL | IsaSHA1 | IsaSHA2 | IsaCRC32 | IsaLSE | IsaSHA512 | IsaSHA3 | isaV86 | isaV86FP
+const SupportedISA uint64 = IsaAES | IsaPMULL | IsaSHA1 | IsaSHA2 | IsaCRC32 | IsaLSE | IsaSHA512 | IsaSHA3 | isaV86 | isaV86FP | IsaSVE
 
 // isaRequires pairs each feature with the one it cannot be had without.
 var isaRequires = [...][2]uint64{
@@ -50,6 +51,7 @@ var isaRequires = [...][2]uint64{
 	{IsaLRCPC2, IsaLRCPC},
 	{isaDPB2, isaDPB},
 	{isaFlagM2, isaFlagM},
+	{IsaSVE, IsaFP16},
 }
 
 // isaConsistent drops from mask the features that it lacks the base of.
@@ -64,9 +66,9 @@ func isaConsistent(mask uint64) uint64 {
 
 // Translates says whether translated code may run for a guest with the
 // features in mask: it has to have all those that the translators take for
-// granted, and asks about the others itself.
+// granted, and asks about the others itself, SVE among them.
 func Translates(mask uint64) bool {
-	need := SupportedISA &^ isaV86
+	need := SupportedISA &^ isaV86 &^ IsaSVE
 	return mask&need == need
 }
 

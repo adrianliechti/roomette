@@ -50,9 +50,9 @@ func snippet(t *testing.T, at uint64, src string, rwx, undefined bool, event uin
 						t.Errorf("register %d: %#x, the interpreter's is %#x", g, rn.gpr[g], ri.gpr[g])
 					}
 				}
-				for x := range ri.ymm {
-					if ri.ymm[x] != rn.ymm[x] {
-						t.Errorf("ymm%d: %x, the interpreter's is %x", x, rn.ymm[x], ri.ymm[x])
+				for x := range ri.zmm {
+					if ri.zmm[x] != rn.zmm[x] {
+						t.Errorf("ymm%d: %x, the interpreter's is %x", x, rn.zmm[x], ri.zmm[x])
 					}
 				}
 				t.Fatalf("seed %d round %d: rip %#x flags %#x mxcsr %#x, the interpreter's are %#x %#x %#x",
@@ -275,4 +275,28 @@ func TestSnippetControlWord(t *testing.T) {
 	// fistp dword [rsp+24]; mov ebx,[rsp+24]; fldcw [rsp+8]
 	snippet(t, 0, `d9 7c 24 08  66 8b 44 24 08  80 cc 0c  66 89 44 24 0a  d9 6c 24 0a  d9 7c 24 0c
 		dd 44 24 10  db 5c 24 18  8b 5c 24 18  d9 6c 24 08`, false, false, 0)
+}
+
+// evexGroupSnippets are accesses of AVX-512 through one register, which
+// share a look at the table like any others: in one page, in two, and
+// with a fault at the third access, which the first's look does not see.
+var evexGroupSnippets = []struct {
+	name, code string
+	event      uint64
+}{
+	// vmovdqu64 ymm17,[rdx+0x20]; vpminub ymm18,ymm17,[rdx+0x40]; vpaddb ymm19,ymm18,[rdx+0x60];
+	// vmovdqu64 [rdx+0x80],ymm19; vptestnmb k1,ymm19,ymm19; kmovd eax,k1; mov rbx,[rdx+0x80]
+	{"one page", `62 e1 fe 28 6f 4a 01  62 e1 75 20 da 52 02  62 e1 6d 20 fc 5a 03  62 e1 fe 28 7f 5a 04
+		62 b2 66 20 26 cb  c5 fb 93 c1  48 8b 9a 80 00 00 00`, 0},
+	// lea rdx,[rdx+0xfe0]; vmovdqu64 ymm17,[rdx]; vpaddb ymm19,ymm17,[rdx+0x20]; vmovdqu64 [rdx-0x20],ymm19
+	{"two pages", `48 8d 92 e0 0f 00 00  62 e1 fe 28 6f 0a  62 e1 75 20 fc 5a 01  62 e1 fe 28 7f 5a ff`, 0},
+	// vmovdqu64 ymm17,[rsp+0x20]; vpaddb ymm19,ymm17,[rsp+0xc0]; vmovdqu64 ymm20,[rsp+0x100]
+	{"a fault in the second page", `62 e1 fe 28 6f 4c 24 01  62 e1 75 20 fc 5c 24 06  62 e1 fe 28 6f 64 24 08`, fault},
+}
+
+func TestSnippetEVEXGroups(t *testing.T) {
+	withV4(t)
+	for _, s := range evexGroupSnippets {
+		t.Run(s.name, func(t *testing.T) { snippet(t, 0, s.code, false, false, s.event) })
+	}
 }

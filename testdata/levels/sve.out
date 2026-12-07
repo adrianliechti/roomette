@@ -1,0 +1,10 @@
+abi        ok
+sigframe   ok
+ptrace     ok
+firstfault ok
+int        ok
+permute    ok
+predicate  ok
+fp         ok
+memory     ok
+auto       ok

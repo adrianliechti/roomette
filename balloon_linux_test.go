@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"strconv"
@@ -88,5 +89,82 @@ exec busybox poweroff -f
 	}
 	if filled-freed < 400 {
 		t.Errorf("of the %d MiB that the guest took, %d MiB came back", filled-booted, filled-freed)
+	}
+}
+
+// patternImage is a disk whose every eight bytes say where they are, so
+// that a page of zeros in place of one of its pages shows.
+type patternImage struct{}
+
+func (patternImage) ReadAt(p []byte, off int64) (int, error) {
+	for i := 0; i < len(p); {
+		at := off + int64(i)
+		var word [8]byte
+		binary.LittleEndian.PutUint64(word[:], uint64(at&^7)*0x9e3779b97f4a7c15+0x1234567)
+		i += copy(p[i:], word[at&7:])
+	}
+	return len(p), nil
+}
+
+// Memory that the guest still uses, its page cache, comes back when the
+// host asks for it.
+func TestBalloonReclaimsPageCache(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	sockets := vsock.New()
+	defer sockets.Close()
+	ln, err := sockets.Listen(1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bal Balloon
+	var cached, reclaimed int
+	var given int64
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		bufio.NewReader(c).ReadString('\n')
+		cached = resident(t)
+		given, err = bal.Reclaim(ctx)
+		if err != nil {
+			t.Error(err)
+		}
+		reclaimed = resident(t)
+		fmt.Fprintln(c, "seen")
+	}()
+	// The disk stays open: the kernel drops the pages of a disk that no
+	// program has open. What the guest reads of it afterwards is what it
+	// read before, whether from the pages that it kept or from the disk.
+	const init = `#!/bin/busybox sh
+busybox mount -t proc proc /proc
+busybox mount -t devtmpfs dev /dev
+exec 9< /dev/vda
+sum=$(busybox sha256sum < /dev/vda)
+echo "held: $(($(busybox awk '/^Buffers:/ { print $2 }' /proc/meminfo) > 300000))"
+kwbox vsock open 3=1024 -- busybox sh -c "echo cached >&3; busybox head -n1 <&3" > /dev/null
+echo "left: $(($(busybox awk '/^Buffers:/ { print $2 }' /proc/meminfo) < 100000))"
+[ "$(busybox sha256sum < /dev/vda)" = "$sum" ] && echo "read: the same"
+exec busybox poweroff -f
+`
+	var console bytes.Buffer
+	err = Run(ctx, Config{Kernel: Bundle, Memory: 1 << 30, Sockets: sockets, Console: &console, Balloon: &bal,
+		Disks:     []Disk{{Image: patternImage{}, Size: 400 << 20}},
+		InitFiles: map[string][]byte{"init": []byte(init)}})
+	for _, want := range []string{"held: 1", "left: 1", "read: the same"} {
+		if err != nil || !strings.Contains(console.String(), want) {
+			t.Fatalf("no %q: %v\n%s", want, err, console.String())
+		}
+	}
+	t.Logf("resident: %d MiB with 400 MiB of page cache, %d MiB after the guest gave %d MiB", cached, reclaimed, given>>20)
+	// The guest's kernel gives the last of its page cache slowly, at times,
+	// and Reclaim does not wait for it.
+	if cached-reclaimed < 200 {
+		t.Errorf("of 400 MiB of page cache, %d MiB came back", cached-reclaimed)
 	}
 }

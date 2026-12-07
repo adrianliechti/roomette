@@ -58,8 +58,8 @@ func TestPackedStringCompare(t *testing.T) {
 					for k := range 2 {
 						r := regs[k]
 						snippetRegisters(r, 0, uint64(round))
-						copy(r.ymm[0][:16], s[0][:])
-						copy(r.ymm[1][:16], s[1][:])
+						copy(r.zmm[0][:16], s[0][:])
+						copy(r.zmm[1][:16], s[1][:])
 						copy(mems[k].page[2][:16], s[1][:])
 						r.gpr[0], r.gpr[2] = lengths[0], 0x2000
 						if modrm == 0xc1 {
@@ -70,10 +70,10 @@ func TestPackedStringCompare(t *testing.T) {
 						}
 					}
 					ri, rn := regs[0], regs[1]
-					if ri.gpr != rn.gpr || ri.ymm[0] != rn.ymm[0] || ri.flags != rn.flags {
+					if ri.gpr != rn.gpr || ri.zmm[0] != rn.zmm[0] || ri.flags != rn.flags {
 						t.Fatalf("%s %#x modrm %#x: %x and %x, lengths %d %d:\nrcx %#x xmm0 %x flags %#x\nthe interpreter's rcx %#x xmm0 %x flags %#x",
 							op.name, control, modrm, s[0], s[1], int64(lengths[0]), int64(lengths[1]),
-							rn.gpr[1], rn.ymm[0][:16], rn.flags, ri.gpr[1], ri.ymm[0][:16], ri.flags)
+							rn.gpr[1], rn.zmm[0][:16], rn.flags, ri.gpr[1], ri.zmm[0][:16], ri.flags)
 					}
 				}
 			}

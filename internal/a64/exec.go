@@ -21,8 +21,10 @@ func (s *Interpreter) execute(i uint32) bool {
 		return s.dpRegister(i)
 	case op0&7 == 7: // x111
 		return s.simdFP(i)
+	case op0 == 2: // 0010
+		return s.has(IsaSVE) && s.sve(i)
 	}
-	// Reserved, SME, SVE and unallocated: UDF among them.
+	// Reserved, SME and unallocated: UDF among them.
 	return false
 }
 

@@ -1,0 +1,709 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sun, 6 Dec 2026 14:35:22 +0000
+Subject: [PATCH] wasm: x86-64 tasks have AVX-512 state
+
+kwemu runs AVX-512 (x86-64-v4: AVX512F, AVX512DQ, AVX512CD, AVX512BW and
+AVX512VL) where the host offers it. struct kw_x64_regs then has the 32
+ZMM registers in place of the 16 YMM ones, and the opmask registers
+k0-k7, and XCR0 enables their state (0xe7).
+
+A signal frame and NT_X86_XSTATE hold the XSAVE image of what XCR0
+enables in the standard format, with the opmask, ZMM_Hi256 and Hi16_ZMM
+components at the offsets of CPUID leaf 0xD, and the frame's
+software-reserved bytes give its size and features. sigreturn takes a
+frame as x86's does: without such bytes, the FXSAVE image alone, the rest
+initial; with them, FP_XSTATE_MAGIC2 after the image, a header that XRSTOR
+takes and an MXCSR without reserved bits, or the task gets SIGSEGV. A
+component that the frame's features or its XSTATE_BV leave out starts
+initial, x87's and SSE's too.
+
+AT_MINSIGSTKSZ is what a frame takes of an alternate stack at most, as
+x86's is. sigaltstack() takes from an x86-64 task a stack of x86-64's
+MINSIGSTKSZ, 2048 bytes, and holds an arm64 task to arm64's
+(DYNAMIC_SIGFRAME); a frame that would leave the alternate stack is not
+written, and the task gets SIGSEGV. The frame of a handler that enters an
+alternate stack starts at its top, without a red zone.
+
+/proc/cpuinfo lists avx512f, avx512dq, avx512cd, avx512bw and avx512vl,
+which kw.x86isa= takes too, and names the CPU without a level. AVX512F needs AVX, the others AVX512F, as in
+Linux's cpuid-deps.c.
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -71,6 +71,8 @@ config SMP
+ config WASM_X86
+ 	bool "x86-64 user space beside arm64"
+ 	default y
++	# sigaltstack()'s least stack is the task's ABI's (asm/signal.h).
++	select DYNAMIC_SIGFRAME
+ 	help
+ 	  Run x86-64 Linux ELF programs too, on kwemu's x86 front end
+ 	  (kw_x64_run in include/kw_emu.h): each task runs arm64 or x86-64
+diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
+--- a/arch/wasm/include/asm/kw_emu.h
++++ b/arch/wasm/include/asm/kw_emu.h
+@@ -341,11 +341,14 @@ struct kw_x64_regs {
+ 	uint64_t fpu_rip;
+ 	uint64_t fpu_rdp;
+ 	struct kw_x64_st st[8];
+-	uint64_t ymm[16][4] __attribute__((aligned(32)));
++	/* ZMM0-31; XMMn and YMMn are the low 16 and 32 bytes of ZMMn. */
++	uint64_t zmm[32][8] __attribute__((aligned(64)));
++	/* The opmask registers k0-k7 of AVX-512. */
++	uint64_t k[8];
+ 	/* MOV/POP SS and LSS inhibit interrupts/debug traps until the next instruction. */
+ 	uint64_t interrupt_shadow;
+-	uint64_t _debug_pad[3];
+-} __attribute__((aligned(32)));
++	uint64_t _debug_pad[7];
++} __attribute__((aligned(64)));
+ 
+ /* x86 KW_EV_SYSCALL: ev.insn is how it was entered. */
+ #define KW_SYSCALL_64       0
+@@ -402,6 +405,11 @@ uint64_t kw_x64_load_segment(struct kw_x64_regs *regs, uint32_t segment, uint32_
+ #define KW_X64_ISA_XSAVEC    (1ULL << 22)
+ #define KW_X64_ISA_FSGSBASE  (1ULL << 23)
+ #define KW_X64_ISA_IA32      (1ULL << 24)
++#define KW_X64_ISA_AVX512F   (1ULL << 25)
++#define KW_X64_ISA_AVX512DQ  (1ULL << 26)
++#define KW_X64_ISA_AVX512CD  (1ULL << 27)
++#define KW_X64_ISA_AVX512BW  (1ULL << 28)
++#define KW_X64_ISA_AVX512VL  (1ULL << 29)
+ 
+ /* The KW_X64_ISA_* features this build implements (0: no x86 front end),
+  * and their enabled set, as kw_isa_supported() and kw_set_isa() for A64. */
+diff --git a/arch/wasm/include/asm/signal.h b/arch/wasm/include/asm/signal.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/signal.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __ASM_WASM_SIGNAL_H
++#define __ASM_WASM_SIGNAL_H
++
++#include <uapi/asm/signal.h>
++
++/*
++ * uapi's MINSIGSTKSZ is arm64's. With x86-64 tasks, the least stack that
++ * sigaltstack() takes from any task is x86-64's, and an arm64 task is held
++ * to arm64's by sigaltstack_size_valid() (x86_signal.c).
++ */
++#ifdef CONFIG_WASM_X86
++enum { ARM64_MINSIGSTKSZ = MINSIGSTKSZ };
++#undef MINSIGSTKSZ
++#define MINSIGSTKSZ	2048
++#endif
++
++#endif
+diff --git a/arch/wasm/include/asm/x86.h b/arch/wasm/include/asm/x86.h
+--- a/arch/wasm/include/asm/x86.h
++++ b/arch/wasm/include/asm/x86.h
+@@ -111,16 +111,6 @@ struct _fpstate_64 {
+ 	};
+ };
+ 
+-struct _header {
+-	__u64 xfeatures;
+-	__u64 reserved1[2];
+-	__u64 reserved2[5];
+-};
+-
+-struct _ymmh_state {
+-	__u32 ymmh_space[64];
+-};
+-
+ struct sigcontext_64 {
+ 	__u64 r8;
+ 	__u64 r9;
+@@ -222,7 +212,7 @@ extern void * const x86_sys_call_table[];
+ extern unsigned long kw_x86_elf_hwcap;
+ extern unsigned long kw_x86_elf_hwcap2;
+ extern unsigned long x86_signal_minsigstksz;
+-/* XCR0 an x86 task starts with (x87, SSE, and AVX when enabled). */
++/* XCR0 an x86 task starts with (x87, SSE, and AVX and AVX-512 when enabled). */
+ extern u64 kw_xcr0_default;
+ 
+ void kw_x86_isa_init(struct kw_cpu *cpu);
+@@ -242,6 +232,9 @@ void x86_show_regs(struct pt_regs *regs);
+ /* x86_fpu.c */
+ void kw_save_fxsave(const struct kw_x64_regs *r, struct user_fpregs_struct *fx);
+ void kw_restore_fxsave(struct kw_x64_regs *r, const struct user_fpregs_struct *fx);
++unsigned int kw_xstate_size(u64 xcr0);
++void kw_save_xstate(const struct kw_x64_regs *r, void *buf);
++void kw_restore_xstate(struct kw_x64_regs *r, const void *buf);
+ 
+ /* Load only the selectors in mask (ES CS SS DS FS GS: bits 0..5). */
+ static inline u64 kw_reload_segment_caches(struct kw_x64_regs *r, unsigned int mask)
+diff --git a/arch/wasm/kernel/x86_cpu.c b/arch/wasm/kernel/x86_cpu.c
+--- a/arch/wasm/kernel/x86_cpu.c
++++ b/arch/wasm/kernel/x86_cpu.c
+@@ -53,8 +53,13 @@ static const struct kw_x86_ext kw_x86_exts[] = {
+ 	{ "avx2",	KW_X64_ISA_AVX2 },
+ 	{ "bmi2",	KW_X64_ISA_BMI2 },
+ 	{ "erms",	0 },
++	{ "avx512f",	KW_X64_ISA_AVX512F },
++	{ "avx512dq",	KW_X64_ISA_AVX512DQ },
+ 	{ "rdseed",	KW_X64_ISA_RDSEED },
++	{ "avx512cd",	KW_X64_ISA_AVX512CD },
+ 	{ "sha_ni",	KW_X64_ISA_SHA },
++	{ "avx512bw",	KW_X64_ISA_AVX512BW },
++	{ "avx512vl",	KW_X64_ISA_AVX512VL },
+ 	{ "xsaveopt",	KW_X64_ISA_XSAVEOPT },
+ 	{ "xsavec",	KW_X64_ISA_XSAVEC },
+ };
+@@ -62,8 +67,9 @@ static const struct kw_x86_ext kw_x86_exts[] = {
+ /*
+  * A feature that builds on another is off without it, as Linux's
+  * cpuid-deps.c turns it off: AVX needs the XSAVE state the kernel enables
+- * in XCR0, XSAVEOPT and XSAVEC need XSAVE, and FMA, AVX2 and F16C need
+- * AVX (F16C's VEX encodings raise #UD unless XCR0 has the AVX state).
++ * in XCR0, XSAVEOPT and XSAVEC need XSAVE, FMA, AVX2, F16C and AVX512F
++ * need AVX (F16C's VEX encodings raise #UD unless XCR0 has the AVX state),
++ * and the other AVX-512 extensions need AVX512F.
+  */
+ static const struct {
+ 	u64 kw, needs;
+@@ -74,6 +80,11 @@ static const struct {
+ 	{ KW_X64_ISA_FMA,	KW_X64_ISA_AVX },
+ 	{ KW_X64_ISA_F16C,	KW_X64_ISA_AVX },
+ 	{ KW_X64_ISA_AVX2,	KW_X64_ISA_AVX },
++	{ KW_X64_ISA_AVX512F,	KW_X64_ISA_AVX },
++	{ KW_X64_ISA_AVX512DQ,	KW_X64_ISA_AVX512F },
++	{ KW_X64_ISA_AVX512CD,	KW_X64_ISA_AVX512F },
++	{ KW_X64_ISA_AVX512BW,	KW_X64_ISA_AVX512F },
++	{ KW_X64_ISA_AVX512VL,	KW_X64_ISA_AVX512F },
+ };
+ 
+ /* x86's AT_HWCAP2 bit for FSGSBASE (arch/x86/include/uapi/asm/hwcap2.h). */
+@@ -162,8 +173,14 @@ void __init kw_x86_isa_init(struct kw_cpu *cpu)
+ 	if (kw_x86_deps_met(got) != got)
+ 		got = kw_x64_set_isa(cpu, kw_x86_deps_met(got));
+ 	kw_x86_got = got;
+-	/* x87 and SSE, and the upper YMM halves with AVX (which has XSAVE). */
+-	kw_xcr0_default = got & KW_X64_ISA_AVX ? 0x7 : 0x3;
++	/*
++	 * x87 and SSE, the upper YMM halves with AVX (which has XSAVE), and
++	 * with AVX-512 its opmask, ZMM_Hi256 and Hi16_ZMM states.
++	 */
++	if (got & KW_X64_ISA_AVX512F)
++		kw_xcr0_default = 0xe7;
++	else
++		kw_xcr0_default = got & KW_X64_ISA_AVX ? 0x7 : 0x3;
+ 	kw_x86_elf_hwcap2 = got & KW_X64_ISA_FSGSBASE ? X86_HWCAP2_FSGSBASE : 0;
+ 
+ 	p += scnprintf(p, end - p,
+@@ -187,7 +204,7 @@ int x86_cpuinfo_show(struct seq_file *m, unsigned long cpu_id)
+ 	seq_puts(m, "vendor_id\t: GenuineIntel\n");
+ 	seq_puts(m, "cpu family\t: 6\n");
+ 	seq_puts(m, "model\t\t: 167\n");
+-	seq_puts(m, "model name\t: Roomette x86-64-v3 CPU\n");
++	seq_puts(m, "model name\t: Roomette x86-64 CPU\n");
+ 	seq_puts(m, "stepping\t: 1\n");
+ 	seq_puts(m, "cpu MHz\t\t: 3000.000\n");
+ 	seq_puts(m, "cache size\t: 16384 KB\n");
+diff --git a/arch/wasm/kernel/x86_fpu.c b/arch/wasm/kernel/x86_fpu.c
+--- a/arch/wasm/kernel/x86_fpu.c
++++ b/arch/wasm/kernel/x86_fpu.c
+@@ -1,12 +1,14 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * x86 tasks (CONFIG_WASM_X86): the FXSAVE image of struct kw_x64_regs, for
+- * signal frames (x86_signal.c).
++ * x86 tasks (CONFIG_WASM_X86): the FXSAVE and XSAVE images of struct
++ * kw_x64_regs, for signal frames (x86_signal.c) and ptrace (x86_ptrace.c).
+  *
+  * Copyright (C) 2026 Jeremy Su
+  */
+ 
++#include <linux/array_size.h>
+ #include <linux/bits.h>
++#include <linux/stddef.h>
+ #include <linux/string.h>
+ #include <asm/x86.h>
+ 
+@@ -41,7 +43,7 @@ void kw_save_fxsave(const struct kw_x64_regs *r, struct user_fpregs_struct *fx)
+ 		memcpy((u8 *)&fx->st_space[i * 4] + 8, &r->st[phys].exp, 2);
+ 	}
+ 	for (i = 0; i < 16; i++)
+-		memcpy(&fx->xmm_space[i * 4], &r->ymm[i][0], 16);
++		memcpy(&fx->xmm_space[i * 4], &r->zmm[i][0], 16);
+ }
+ 
+ void kw_restore_fxsave(struct kw_x64_regs *r, const struct user_fpregs_struct *fx)
+@@ -64,5 +66,90 @@ void kw_restore_fxsave(struct kw_x64_regs *r, const struct user_fpregs_struct *f
+ 			r->fpu_tw &= ~(3U << (phys * 2));
+ 	}
+ 	for (i = 0; i < 16; i++)
+-		memcpy(&r->ymm[i][0], &fx->xmm_space[i * 4], 16);
++		memcpy(&r->zmm[i][0], &fx->xmm_space[i * 4], 16);
++}
++
++/*
++ * The components of the XSAVE image past its header, at the offsets of the
++ * standard format that CPUID leaf 0xD gives (Intel's): the upper halves of
++ * YMM0-15 (YMM_Hi128), and with AVX-512 the opmask registers k0-7, the
++ * upper halves of ZMM0-15 (ZMM_Hi256) and ZMM16-31 (Hi16_ZMM). MPX's
++ * components would be in the hole at 832. Each is in struct kw_x64_regs
++ * as parts of 64 bytes apart: of the ZMM registers, or k0-7 as one.
++ */
++struct kw_xstate_component {
++	u64 feature;		/* its XCR0 bit */
++	unsigned int offset;	/* in the image */
++	unsigned int parts;
++	unsigned int size;	/* of each part */
++	unsigned int at;	/* where the first part is in struct kw_x64_regs */
++};
++
++static const struct kw_xstate_component kw_xstate_components[] = {
++	{ BIT(2), 576, 16, 16, offsetof(struct kw_x64_regs, zmm[0][2]) },
++	{ BIT(5), 1088, 1, 64, offsetof(struct kw_x64_regs, k) },
++	{ BIT(6), 1152, 16, 32, offsetof(struct kw_x64_regs, zmm[0][4]) },
++	{ BIT(7), 1664, 16, 64, offsetof(struct kw_x64_regs, zmm[16]) },
++};
++
++/* The bytes of the standard-format XSAVE image of what xcr0 enables. */
++unsigned int kw_xstate_size(u64 xcr0)
++{
++	const struct kw_xstate_component *c;
++	unsigned int size = 576;
++
++	for (c = kw_xstate_components; c < kw_xstate_components + ARRAY_SIZE(kw_xstate_components); c++)
++		if (xcr0 & c->feature)
++			size = c->offset + c->parts * c->size;
++	return size;
++}
++
++/*
++ * buf, of kw_xstate_size(r->xcr0) bytes: the image as XSAVE writes it in
++ * the standard format, with all that XCR0 enables (XSTATE_BV = XCR0). The
++ * software-reserved bytes of the FXSAVE image and the hole are zeros.
++ */
++void kw_save_xstate(const struct kw_x64_regs *r, void *buf)
++{
++	const struct kw_xstate_component *c;
++	u8 *x = buf;
++	int j;
++
++	kw_save_fxsave(r, buf);
++	memset(x + 512, 0, kw_xstate_size(r->xcr0) - 512);
++	memcpy(x + 512, &r->xcr0, sizeof(r->xcr0));
++	for (c = kw_xstate_components; c < kw_xstate_components + ARRAY_SIZE(kw_xstate_components); c++) {
++		if (!(r->xcr0 & c->feature))
++			continue;
++		for (j = 0; j < c->parts; j++)
++			memcpy(x + c->offset + j * c->size, (const u8 *)r + c->at + j * 64, c->size);
++	}
++}
++
++/*
++ * The registers from buf, a standard-format image of kw_xstate_size(r->xcr0)
++ * bytes, as XRSTOR loads it: a component of XCR0 that its XSTATE_BV leaves
++ * out is in its initial state, zeros. The FXSAVE image is always loaded.
++ */
++void kw_restore_xstate(struct kw_x64_regs *r, const void *buf)
++{
++	const struct kw_xstate_component *c;
++	const u8 *x = buf;
++	u64 bv;
++	int j;
++
++	kw_restore_fxsave(r, buf);
++	memcpy(&bv, x + 512, sizeof(bv));
++	for (c = kw_xstate_components; c < kw_xstate_components + ARRAY_SIZE(kw_xstate_components); c++) {
++		if (!(r->xcr0 & c->feature))
++			continue;
++		for (j = 0; j < c->parts; j++) {
++			u8 *reg = (u8 *)r + c->at + j * 64;
++
++			if (bv & c->feature)
++				memcpy(reg, x + c->offset + j * c->size, c->size);
++			else
++				memset(reg, 0, c->size);
++		}
++	}
+ }
+diff --git a/arch/wasm/kernel/x86_ptrace.c b/arch/wasm/kernel/x86_ptrace.c
+--- a/arch/wasm/kernel/x86_ptrace.c
++++ b/arch/wasm/kernel/x86_ptrace.c
+@@ -2,8 +2,7 @@
+ /*
+  * x86 tasks (CONFIG_WASM_X86): x86-64's ptrace regsets (NT_PRSTATUS with
+  * user_regs_struct, NT_PRFPREG with the FXSAVE image, NT_X86_XSTATE with
+- * the upper YMM halves), for PTRACE_GETREGSET, PTRACE_SETREGSET and core
+- * dumps. ptrace.c's task_user_regset_view() picks this view for them.
++ * the XSAVE image), for PTRACE_GETREGSET, PTRACE_SETREGSET and core dumps. ptrace.c's task_user_regset_view() picks this view for them.
+  *
+  * Copyright (C) 2026 Jeremy Su
+  */
+@@ -12,6 +11,7 @@
+ #include <linux/ptrace.h>
+ #include <linux/regset.h>
+ #include <linux/sched/task_stack.h>
++#include <linux/slab.h>
+ #include <linux/string.h>
+ #include <asm/syscall.h>
+ #include <asm/x86.h>
+@@ -135,31 +135,33 @@ static int fpr64_set(struct task_struct *target,
+ 
+ /*
+  * NT_X86_XSTATE: the standard-format XSAVE image of what XCR0 enables (x87,
+- * SSE and, with AVX, the upper YMM halves), XSTATE_BV = XCR0. As x86's
++ * SSE, and AVX and AVX-512 with them), XSTATE_BV = XCR0. As x86's
+  * xstateregs_get(), the first word of the software-reserved bytes holds
+  * XCR0 (USER_XSTATE_XCR0_WORD: gdb reads it there), and a task without
+- * XSAVE has no such regset (-ENODEV).
++ * XSAVE has no such regset (-ENODEV). The regset has room for the image
++ * with AVX-512, X86_XSTATE_MAX bytes.
+  */
+ #define X86_XSTATE_XCR0_OFFSET	464
++#define X86_XSTATE_MAX		2688
+ 
+ static int xstateregs_get(struct task_struct *target,
+ 			  const struct user_regset *regset, struct membuf to)
+ {
+ 	const struct kw_x64_regs *r = &task_pt_regs(target)->x86;
+-	struct user_fpregs_struct fx;
+-	u64 hdr[8] = { r->xcr0, 0 };
+-	u8 ymmh[256];
+-	int i;
++	unsigned int size = kw_xstate_size(r->xcr0);
++	u8 *x;
++	int ret;
+ 
+ 	if (!(kw_x86_isa_enabled() & KW_X64_ISA_XSAVE))
+ 		return -ENODEV;
+-	kw_save_fxsave(r, &fx);
+-	memcpy((u8 *)&fx + X86_XSTATE_XCR0_OFFSET, &r->xcr0, sizeof(r->xcr0));
+-	membuf_write(&to, &fx, sizeof(fx));
+-	membuf_write(&to, hdr, sizeof(hdr));
+-	for (i = 0; i < 16; i++)
+-		memcpy(ymmh + i * 16, &r->ymm[i][2], 16);
+-	return membuf_write(&to, ymmh, sizeof(ymmh));
++	x = kmalloc(size, GFP_KERNEL);
++	if (!x)
++		return -ENOMEM;
++	kw_save_xstate(r, x);
++	memcpy(x + X86_XSTATE_XCR0_OFFSET, &r->xcr0, sizeof(r->xcr0));
++	ret = membuf_write(&to, x, size);
++	kfree(x);
++	return ret;
+ }
+ 
+ static int xstateregs_set(struct task_struct *target,
+@@ -168,34 +170,27 @@ static int xstateregs_set(struct task_struct *target,
+ 			  const void __user *ubuf)
+ {
+ 	struct kw_x64_regs *r = &task_pt_regs(target)->x86;
+-	struct {
+-		struct user_fpregs_struct fx;
+-		u64 hdr[8];
+-		u8 ymmh[256];
+-	} buf;
+-	int ret, i;
++	unsigned int size = kw_xstate_size(r->xcr0);
++	u64 hdr[8];
++	u8 *x;
++	int ret;
+ 
+ 	if (!(kw_x86_isa_enabled() & KW_X64_ISA_XSAVE))
+ 		return -ENODEV;
+-	kw_save_fxsave(r, &buf.fx);
+-	memset(buf.hdr, 0, sizeof(buf.hdr));
+-	buf.hdr[0] = r->xcr0;
+-	for (i = 0; i < 16; i++)
+-		memcpy(buf.ymmh + i * 16, &r->ymm[i][2], 16);
+-	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &buf, 0, sizeof(buf));
+-	if (ret)
+-		return ret;
++	x = kmalloc(size, GFP_KERNEL);
++	if (!x)
++		return -ENOMEM;
++	kw_save_xstate(r, x);
++	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, x, 0, size);
++	memcpy(hdr, x + 512, sizeof(hdr));
+ 	/* As x86's validate_user_xstate_header(): XCR0's features, standard format. */
+-	if ((buf.hdr[0] & ~r->xcr0) ||
+-	    memchr_inv(&buf.hdr[1], 0, sizeof(buf.hdr) - sizeof(buf.hdr[0])))
+-		return -EINVAL;
+-	kw_restore_fxsave(r, &buf.fx);
+-	/* A component missing from XSTATE_BV is in its initial state. */
+-	if (!(buf.hdr[0] & 4))
+-		memset(buf.ymmh, 0, sizeof(buf.ymmh));
+-	for (i = 0; i < 16; i++)
+-		memcpy(&r->ymm[i][2], buf.ymmh + i * 16, 16);
+-	return 0;
++	if (!ret && ((hdr[0] & ~r->xcr0) ||
++		     memchr_inv(&hdr[1], 0, sizeof(hdr) - sizeof(hdr[0]))))
++		ret = -EINVAL;
++	if (!ret)
++		kw_restore_xstate(r, x);
++	kfree(x);
++	return ret;
+ }
+ 
+ static const struct user_regset x86_64_regsets[] = {
+@@ -217,7 +212,7 @@ static const struct user_regset x86_64_regsets[] = {
+ 	},
+ 	{
+ 		USER_REGSET_NOTE_TYPE(X86_XSTATE),
+-		.n = 832 / sizeof(u64),
++		.n = X86_XSTATE_MAX / sizeof(u64),
+ 		.size = sizeof(u64),
+ 		.align = sizeof(u64),
+ 		.regset_get = xstateregs_get,
+diff --git a/arch/wasm/kernel/x86_signal.c b/arch/wasm/kernel/x86_signal.c
+--- a/arch/wasm/kernel/x86_signal.c
++++ b/arch/wasm/kernel/x86_signal.c
+@@ -1,9 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * x86 tasks (CONFIG_WASM_X86): x86-64's rt signal frame (siginfo,
+- * ucontext with sigcontext_64, and the xsave area: x87, SSE and the upper
+- * YMM halves), rt_sigreturn, and syscall restart. arm64 tasks use
+- * signal.c, which hands x86 ones here.
++ * ucontext with sigcontext_64, and the XSAVE image of what XCR0 enables:
++ * x87, SSE, AVX and AVX-512), rt_sigreturn, and syscall restart. arm64
++ * tasks use signal.c, which hands x86 ones here.
+  *
+  * Copyright (C) 2026 Jeremy Su
+  */
+@@ -14,6 +14,7 @@
+ #include <linux/rseq.h>
+ #include <linux/sched/signal.h>
+ #include <linux/signal.h>
++#include <linux/slab.h>
+ #include <linux/syscalls.h>
+ #include <linux/uaccess.h>
+ #include <asm/kw_emu.h>
+@@ -29,81 +30,99 @@ struct x86_rt_sigframe {
+ 
+ unsigned long x86_signal_minsigstksz __ro_after_init;
+ 
+-struct kw_xstate_64 {
+-	struct _fpstate_64 fpstate;
+-	struct _header hdr;
+-	struct _ymmh_state ymmh;
+-	u32 magic2;
+-};
+-
++/*
++ * The frame's XSAVE image is in the standard format, as x86's XSAVE writes
++ * it, and the software-reserved bytes of its FXSAVE image say so: the size
++ * and the features (XCR0), and that FP_XSTATE_MAGIC2 follows the image.
++ */
+ static int save_xstate_to_user(void __user *fp, const struct kw_x64_regs *r)
+ {
+-	struct user_fpregs_struct fx;
+-	struct kw_xstate_64 x64;
+-	struct _fpx_sw_bytes sw;
+-	struct _header hdr;
+-	u64 xfeat = r->xcr0 & 7ULL;
+-	int i;
+-
+-	kw_save_fxsave(r, &fx);
+-	memset(&sw, 0, sizeof(sw));
+-	sw.magic1 = FP_XSTATE_MAGIC1;
+-	sw.extended_size = offsetof(struct kw_xstate_64, magic2) + 4;
+-	sw.xfeatures = xfeat;
+-	sw.xstate_size = 512 + 64 + 256;
+-
+-	memset(&hdr, 0, sizeof(hdr));
+-	hdr.xfeatures = xfeat;
+-
+-	memset(&x64, 0, sizeof(x64));
+-	memcpy(&x64.fpstate, &fx, sizeof(fx));
+-	x64.fpstate.sw_reserved = sw;
+-	x64.hdr = hdr;
+-	for (i = 0; i < 16; i++)
+-		memcpy(&x64.ymmh.ymmh_space[i * 4], &r->ymm[i][2], 16);
+-	x64.magic2 = FP_XSTATE_MAGIC2;
+-	return copy_to_user(fp, &x64, sizeof(x64)) ? -EFAULT : 0;
++	unsigned int size = kw_xstate_size(r->xcr0);
++	struct _fpx_sw_bytes *sw;
++	u8 *x;
++	int err;
++
++	x = kmalloc(size + 4, GFP_KERNEL);
++	if (!x)
++		return -ENOMEM;
++	kw_save_xstate(r, x);
++	sw = &((struct _fpstate_64 *)x)->sw_reserved;
++	sw->magic1 = FP_XSTATE_MAGIC1;
++	sw->extended_size = size + 4;
++	sw->xfeatures = r->xcr0;
++	sw->xstate_size = size;
++	*(u32 *)(x + size) = FP_XSTATE_MAGIC2;
++	err = copy_to_user(fp, x, size + 4) ? -EFAULT : 0;
++	kfree(x);
++	return err;
+ }
+ 
++/*
++ * As x86's check_xstate_in_sigframe() and what it restores then. A frame
++ * whose software-reserved bytes do not describe an XSAVE image has the
++ * FXSAVE image alone. One that does has FP_XSTATE_MAGIC2 after the image,
++ * which must be there to read, and a header that XRSTOR takes: of XCR0's
++ * features, in the standard format. A component that the frame's features
++ * or its XSTATE_BV leave out starts initial, x87's and SSE's too, and MXCSR
++ * has no reserved bit, as XRSTOR and FXRSTOR insist.
++ */
+ static int restore_xstate_from_user(struct kw_x64_regs *r, const void __user *fp)
+ {
+ 	const struct _fpstate_64 __user *fp64 = fp;
+-	const size_t xsz = offsetof(struct kw_xstate_64, magic2) + 4;
+-	struct user_fpregs_struct fx;
++	unsigned int size = kw_xstate_size(r->xcr0), n = 512;
++	u64 features = 3, bv = 3, hdr[8];
+ 	struct _fpx_sw_bytes sw;
+-	struct _header hdr;
+-	u32 ymmh[64];
+-	u32 magic2 = 0;
+-	int i;
++	u32 magic2, mxcsr;
++	u8 *x;
++	int err;
+ 
+ 	if (!fp)
+ 		return 0;
+-	if (copy_from_user(&fx, fp64, 512))
+-		return -EFAULT;
+ 	if (copy_from_user(&sw, &fp64->sw_reserved, sizeof(sw)))
+ 		return -EFAULT;
+-
+-	kw_restore_fxsave(r, &fx);
+-	if (sw.magic1 == FP_XSTATE_MAGIC1 && sw.extended_size >= xsz) {
+-		const char __user *base = (const char __user *)fp + offsetof(struct kw_xstate_64, hdr);
+-
+-		if (copy_from_user(&hdr, base, sizeof(hdr)))
++	if (sw.magic1 == FP_XSTATE_MAGIC1 && sw.xstate_size >= 576 &&
++	    sw.xstate_size <= size && sw.xstate_size <= sw.extended_size) {
++		if (get_user(magic2, (const u32 __user *)((const char __user *)fp + sw.xstate_size)))
+ 			return -EFAULT;
+-		if (get_user(magic2, (const u32 __user *)((const char __user *)fp + sw.extended_size - 4)))
+-			return -EFAULT;
+-		if (magic2 != FP_XSTATE_MAGIC2)
+-			return -EINVAL;
+-		if (hdr.xfeatures & 4ULL) {
+-			if (copy_from_user(ymmh, base + sizeof(hdr), sizeof(ymmh)))
+-				return -EFAULT;
+-			for (i = 0; i < 16; i++)
+-				memcpy(&r->ymm[i][2], &ymmh[i * 4], 16);
+-		} else {
+-			for (i = 0; i < 16; i++)
+-				r->ymm[i][2] = r->ymm[i][3] = 0;
++		if (magic2 == FP_XSTATE_MAGIC2) {
++			n = sw.xstate_size;
++			features = sw.xfeatures;
+ 		}
+ 	}
+-	return 0;
++
++	x = kzalloc(size, GFP_KERNEL);
++	if (!x)
++		return -ENOMEM;
++	err = copy_from_user(x, fp, n) ? -EFAULT : 0;
++	if (!err && n > 512) {
++		memcpy(hdr, x + 512, sizeof(hdr));
++		if ((hdr[0] & ~r->xcr0) ||
++		    memchr_inv(&hdr[1], 0, sizeof(hdr) - sizeof(hdr[0])))
++			err = -EFAULT;
++		bv = hdr[0] & features;
++	}
++	if (!err) {
++		/* MXCSR is SSE's and AVX's, whatever XSTATE_BV says of them. */
++		if (!(features & 6))
++			*(u32 *)(x + 24) = 0x1f80;
++		mxcsr = *(u32 *)(x + 24);
++		if (mxcsr & ~0xffffU)
++			err = -EFAULT;
++	}
++	if (!err) {
++		if (!(bv & 1)) {
++			/* x87's initial state: FCW 0x37f, the registers empty. */
++			memset(x, 0, 24);
++			*(u16 *)x = 0x037f;
++			memset(x + 32, 0, 128);
++		}
++		if (!(bv & 2))
++			memset(x + 160, 0, 256);
++		*(u64 *)(x + 512) = bv;
++		kw_restore_xstate(r, x);
++	}
++	kfree(x);
++	return err;
+ }
+ 
+ /* A signal handler starts with the architectural initial FP state. The
+@@ -118,24 +137,38 @@ static void clear_signal_xstate(struct kw_x64_regs *r)
+ 	r->fpu_rip = 0;
+ 	r->fpu_rdp = 0;
+ 	memset(r->st, 0, sizeof(r->st));
+-	memset(r->ymm, 0, sizeof(r->ymm));
++	memset(r->zmm, 0, sizeof(r->zmm));
++	memset(r->k, 0, sizeof(r->k));
+ }
+ 
+ static int setup_rt_frame_64(struct ksignal *ksig, sigset_t *set, struct pt_regs *regs)
+ {
+ 	struct x86_rt_sigframe __user *frame;
++	unsigned int xsize = kw_xstate_size(regs->x86.xcr0) + 4;
++	bool nested = on_sig_stack(regs->x86.gpr[X64_RSP]), entering = false;
+ 	struct sigcontext_64 sc;
+ 	void __user *fp;
+ 	unsigned long sp;
+ 	int err = 0;
+ 
+-	sp = sigsp(regs->x86.gpr[X64_RSP], ksig) - 128;
+-	sp = round_down(sp - sizeof(struct kw_xstate_64), 64);
++	/*
++	 * As x86's get_sigframe(): below the red zone, or at the top of the
++	 * alternate stack that the handler asks for; and a frame that would
++	 * leave the alternate stack is none, for which the task gets SIGSEGV.
++	 */
++	sp = regs->x86.gpr[X64_RSP] - 128;
++	if ((ksig->ka.sa.sa_flags & SA_ONSTACK) && !sas_ss_flags(sp)) {
++		sp = current->sas_ss_sp + current->sas_ss_size;
++		entering = true;
++	}
++	sp = round_down(sp - xsize, 64);
+ 	fp = (void __user *)sp;
+ 	sp = round_down(sp - sizeof(struct x86_rt_sigframe), 16) - 8;
+ 	frame = (struct x86_rt_sigframe __user *)sp;
++	if ((nested || entering) && !__on_sig_stack(sp))
++		return -EFAULT;
+ 
+-	if (!access_ok(frame, sizeof(*frame)) || !access_ok(fp, sizeof(struct kw_xstate_64)))
++	if (!access_ok(frame, sizeof(*frame)) || !access_ok(fp, xsize))
+ 		return -EFAULT;
+ 
+ 	if (save_xstate_to_user(fp, &regs->x86))
+@@ -310,10 +343,25 @@ void x86_do_signal_or_restart(struct pt_regs *regs)
+ 	restore_saved_sigmask();
+ }
+ 
++/*
++ * AT_MINSIGSTKSZ, as x86's get_sigframe_size(): what a frame takes of an
++ * alternate stack at most. That is the XSAVE image with FP_XSTATE_MAGIC2,
++ * the frame, and what aligning them skips: up to 63 bytes above the image,
++ * and up to 15 and 8 more above the frame.
++ */
+ static int __init x86_init_signal_minsigstksz(void)
+ {
+-	x86_signal_minsigstksz = round_up(sizeof(struct x86_rt_sigframe) +
+-					  sizeof(struct kw_xstate_64) + 128 + 64, 16);
++	x86_signal_minsigstksz = round_up(kw_xstate_size(kw_xcr0_default) + 4 + 63 +
++					  sizeof(struct x86_rt_sigframe) + 15 + 8, 16);
+ 	return 0;
+ }
++
++/*
++ * sigaltstack()'s least stack is that of the task's ABI: MINSIGSTKSZ is
++ * x86-64's here, which the caller has checked, and arm64's is larger.
++ */
++bool sigaltstack_size_valid(size_t ss_size)
++{
++	return test_thread_flag(TIF_X86) || ss_size >= ARM64_MINSIGSTKSZ;
++}
+ arch_initcall(x86_init_signal_minsigstksz);

@@ -150,6 +150,7 @@ const (
 
 type exitDesc struct {
 	kind   uint8
+	span   uint32  // xMiss: what span found of the instruction (spanForm)
 	k      int     // instructions of the block retired before the exit
 	refund uint64  // instructions charged and not retired
 	pc     int64   // from the start of the block's page
@@ -341,10 +342,12 @@ func (e *engine) install(b []byte) uintptr {
 	return uintptr(unsafe.Pointer(&p[0]))
 }
 
-// Where the register frame has the general registers and the XMM registers.
+// Where the register frame has the general registers, the vector registers
+// and the opmask registers.
 const (
 	frameGPR = 0
 	frameXMM = 448
+	frameK   = 2496
 )
 
 // reset forgets every block.
@@ -1134,13 +1137,13 @@ type storePager interface{ StorePage(va uint64) []byte }
 
 // fill makes the table hold the page that the access of d missed and
 // returns where translated code goes on, or 0 if the access is the
-// interpreter's to make: it may fault, span two pages or be misaligned.
+// interpreter's to make: it may fault, span two pages (but see span) or be
+// misaligned.
 func (e *engine) fill(d *exitDesc) uintptr {
 	i, va, ok := e.missAt(d)
 	if !ok {
 		return 0
 	}
-	t := &e.st.tlb[i]
 	vpn := va >> 12
 	// An instruction with two addresses starts again after each of them
 	// is filled in. If their pages have the same place in the table, each
@@ -1162,23 +1165,37 @@ func (e *engine) fill(d *exitDesc) uintptr {
 		e.stats.Straddles++
 		return 0
 	}
-	if va>>47 != 0 || vpn&(tlbSize-1) != i || d.align && va&(uint64(d.size)-1) != 0 {
+	if vpn&(tlbSize-1) != i || d.align && va&(uint64(d.size)-1) != 0 || e.fillPage(va, d.write) == nil {
 		return 0
 	}
+	return d.resume
+}
+
+// fillPage puts the page of va in the table, for a store if write, and
+// returns its bytes: or nil if translated code may not make the access,
+// which is the interpreter's to make then. The page's place in the table
+// is that of its number.
+func (e *engine) fillPage(va uint64, write bool) []byte {
+	if va>>47 != 0 {
+		return nil
+	}
+	vpn := va >> 12
+	i := vpn & (tlbSize - 1)
+	t := &e.st.tlb[i]
 	// A store is the translated code's to make, later: the engine tells
 	// who has to hear of it, as the memory would.
 	var mem []byte
-	if s, ok := e.c.mem.(storePager); ok && d.write {
+	if s, ok := e.c.mem.(storePager); ok && write {
 		mem = s.StorePage(va)
-	} else if d.write {
+	} else if write {
 		mem = e.c.mem.UserPage(va, 1)
 	} else {
 		mem = e.c.mem.UserPage(va, 0)
 	}
 	if mem == nil {
-		return 0
+		return nil
 	}
-	if d.write {
+	if write {
 		if pg := e.pages[key(mem)]; pg != nil {
 			// A first store into translated code: nothing leads to
 			// the page's blocks any more. The block that runs is left
@@ -1187,7 +1204,7 @@ func (e *engine) fill(d *exitDesc) uintptr {
 			if !pg.loose {
 				e.loosen(pg)
 				if e.running(pg) {
-					return 0
+					return nil
 				}
 			}
 			if !slices.Contains(pg.writable, vpn) {
@@ -1195,7 +1212,7 @@ func (e *engine) fill(d *exitDesc) uintptr {
 			}
 		}
 		if e.c.foreign != nil && e.c.foreign(mem) {
-			return 0
+			return nil
 		}
 	}
 	host, page := uint64(key(mem)), vpn<<12
@@ -1204,7 +1221,7 @@ func (e *engine) fill(d *exitDesc) uintptr {
 	if t.host != host || t.rtag != page {
 		t.rtag, t.wtag, t.host = page, empty, host
 	}
-	if d.write {
+	if write {
 		t.wtag = page
 	}
 	if !listed {
@@ -1213,7 +1230,7 @@ func (e *engine) fill(d *exitDesc) uintptr {
 			return t.rtag == empty && t.wtag == empty
 		})
 	}
-	return d.resume
+	return mem
 }
 
 // running reports whether the block that runs now may have code from page
@@ -1321,6 +1338,15 @@ run:
 			}
 			e.stats.Misses++
 			if entry = e.fill(d); entry == 0 {
+				if next, ok := e.span(d); ok {
+					// The instruction is done, and its block goes on
+					// in one of its own.
+					e.stats.Spans++
+					st.slot[slotBudget] += d.refund - 1
+					pc, last = next, nil
+					hold()
+					break
+				}
 				e.stats.Why[3]++
 				st.slot[slotBudget] += d.refund
 				pc = e.pcOf(d)

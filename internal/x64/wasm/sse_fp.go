@@ -166,7 +166,8 @@ func (t *xwtr) sseFloat() bool {
 	e := t.fp()
 	k := f.k
 	results := make([]uint32, elems)
-	for el := range elems {
+	// one computes element el.
+	one := func(el int) uint32 {
 		var xl, yl uint32
 		switch f.arith {
 		case "hadd", "hsub":
@@ -231,8 +232,7 @@ func (t *xwtr) sseFloat() bool {
 				c.I64Const(-1)
 				c.Op(w.I64Mul)
 				c.LocalSet(ri)
-				results[el] = ri
-				continue
+				return ri
 			}
 			// The second operand, unless the first is less (more): also
 			// of two zeros.
@@ -248,7 +248,19 @@ func (t *xwtr) sseFloat() bool {
 			c.Select()
 			c.LocalSet(r)
 		}
-		results[el] = r
+		return r
+	}
+	for el := range elems {
+		// Of an EVEX instruction, the elements that its opmask selects
+		// alone, so that the others raise nothing (evex.go).
+		if t.guard != nil {
+			t.guard(el)
+			c.If(w.Void)
+		}
+		results[el] = one(el)
+		if t.guard != nil {
+			c.End()
+		}
 	}
 	// The results, to the elements of the destination.
 	for el, r := range results {

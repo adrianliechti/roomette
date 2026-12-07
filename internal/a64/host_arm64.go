@@ -176,6 +176,13 @@ func (e *Engine) syncIn(regs []byte) {
 		e.st.pre[slotMem0-i] = binary.LittleEndian.Uint64(regs[8*int(g):])
 	}
 	e.st.pre[slotTPIDR] = binary.LittleEndian.Uint64(regs[RegTPIDR:])
+	// SVE's predicates and FFR, which follows them, past the part of
+	// struct kw_regs that regs has.
+	regs = regs[:regsFrame]
+	for k := range 4 {
+		e.st.pre[slotPred+k] = binary.LittleEndian.Uint64(regs[RegP+8*k:])
+	}
+	e.st.pre[slotPred+4] = uint64(binary.LittleEndian.Uint16(regs[RegFFR:]))
 }
 
 func (e *Engine) syncOut(regs []byte) {
@@ -183,6 +190,11 @@ func (e *Engine) syncOut(regs []byte) {
 		binary.LittleEndian.PutUint64(regs[8*int(g):], e.st.pre[slotMem0-i])
 	}
 	binary.LittleEndian.PutUint64(regs[RegTPIDR:], e.st.pre[slotTPIDR])
+	regs = regs[:regsFrame]
+	for k := range 4 {
+		binary.LittleEndian.PutUint64(regs[RegP+8*k:], e.st.pre[slotPred+k])
+	}
+	binary.LittleEndian.PutUint16(regs[RegFFR:], uint16(e.st.pre[slotPred+4]))
 }
 
 // patch makes the branch at site go to target.

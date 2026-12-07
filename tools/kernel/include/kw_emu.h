@@ -17,15 +17,19 @@
 extern "C" {
 #endif
 
-#define KW_ABI_VERSION 6
+#define KW_ABI_VERSION 7
 
 /*
  * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
  * at 0, sp 248, pc 256, nzcv 264, fpcr 268, fpsr 272, pstate 276,
- * tpidr_el0 280, and the 32 128-bit V registers at 288 (16-byte aligned;
+ * tpidr_el0 280, the 32 128-bit V registers at 288 (16-byte aligned;
  * each is two little-endian 64-bit halves, low half first, i.e. the memory
- * image of a little-endian __uint128_t). Register number 31 is SP or XZR
- * depending on the instruction, as in the architecture; there is no x[31].
+ * image of a little-endian __uint128_t), SVE's P0..P15 at 800 and FFR at
+ * 832. Register number 31 is SP or XZR depending on the instruction, as in
+ * the architecture; there is no x[31]. With KW_ISA_SVE the Z registers are
+ * the V registers, and a predicate has a bit for each byte of one, the
+ * lowest for byte 0: v, p and ffr are laid out as SVE's registers are in
+ * a signal frame (SVE_SIG_REGS_OFFSET on) and in NT_ARM_SVE.
  */
 struct kw_regs {
 	uint64_t x[31];
@@ -40,6 +44,8 @@ struct kw_regs {
 			      (KW_ISA_DIT); the other bits are zero */
 	uint64_t tpidr_el0;
 	uint64_t v[32][2] __attribute__((aligned(16)));
+	uint16_t p[16];
+	uint16_t ffr;
 } __attribute__((aligned(16)));
 
 enum kw_event_kind {
@@ -202,7 +208,11 @@ uint32_t kw_abi_version(void);
 /* Bit 28 (I8MM) and bit 29 (ECV) are reserved. */
 #define KW_ISA_AFP	(1ULL << 30)	/* FPCR.FIZ, AH and NEP: alternate FP behaviour
 					   (HWCAP2_AFP) */
-/* Bits 31..63 are reserved. */
+#define KW_ISA_SVE	(1ULL << 31)	/* SVE with 128-bit vectors, its P0..P15 and
+					   FFR in struct kw_regs (HWCAP_SVE), and
+					   with KW_ISA_BF16 its BF16 forms
+					   (HWCAP2_SVEBF16); needs KW_ISA_FP16 */
+/* Bits 32..63 are reserved. */
 
 /* The KW_ISA_* features the host CPU implements. */
 uint64_t kw_isa_supported(void);
@@ -261,11 +271,14 @@ struct kw_x64_regs {
 	uint64_t fpu_rip;
 	uint64_t fpu_rdp;
 	struct kw_x64_st st[8];
-	uint64_t ymm[16][4] __attribute__((aligned(32)));
+	/* ZMM0-31; XMMn and YMMn are the low 16 and 32 bytes of ZMMn. */
+	uint64_t zmm[32][8] __attribute__((aligned(64)));
+	/* The opmask registers k0-k7 of AVX-512. */
+	uint64_t k[8];
 	/* MOV/POP SS and LSS inhibit interrupts/debug traps until the next instruction. */
 	uint64_t interrupt_shadow;
-	uint64_t _debug_pad[3];
-} __attribute__((aligned(32)));
+	uint64_t _debug_pad[7];
+} __attribute__((aligned(64)));
 
 /* x86 KW_EV_SYSCALL: ev.insn is how it was entered. */
 #define KW_SYSCALL_64       0
@@ -322,6 +335,11 @@ uint64_t kw_x64_load_segment(struct kw_x64_regs *regs, uint32_t segment, uint32_
 #define KW_X64_ISA_XSAVEC    (1ULL << 22)
 #define KW_X64_ISA_FSGSBASE  (1ULL << 23)
 #define KW_X64_ISA_IA32      (1ULL << 24)
+#define KW_X64_ISA_AVX512F   (1ULL << 25)
+#define KW_X64_ISA_AVX512DQ  (1ULL << 26)
+#define KW_X64_ISA_AVX512CD  (1ULL << 27)
+#define KW_X64_ISA_AVX512BW  (1ULL << 28)
+#define KW_X64_ISA_AVX512VL  (1ULL << 29)
 
 /* The KW_X64_ISA_* features this build implements (0: no x86 front end),
  * and their enabled set, as kw_isa_supported() and kw_set_isa() for A64. */

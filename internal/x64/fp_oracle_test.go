@@ -269,9 +269,9 @@ func fpRun(c *CPU, m *testMemory, r *registers, fc *fpCase) []byte {
 	copy(m.page[0][len(fc.code):], []byte{0x0f, 0x0b})
 	c.Flush(0, 0)
 	r.rip, r.flags, r.gpr[0], r.mxcsr = 0, 0x202, fc.rax, fc.mxcsr
-	r.ymm = [16][32]byte{}
+	r.zmm = [32][64]byte{}
 	for i := range fc.ymm {
-		r.ymm[i] = fc.ymm[i]
+		copy(r.zmm[i][:], fc.ymm[i][:])
 	}
 	var out [fpResultSize]byte
 	sig, at := uint32(4), uint32(r.rip)
@@ -290,7 +290,7 @@ func fpRun(c *CPU, m *testMemory, r *registers, fc *fpCase) []byte {
 	le.PutUint32(out[12:], uint32(r.flags&ArithmeticFlags))
 	le.PutUint64(out[16:], r.gpr[0])
 	for i := range 4 {
-		copy(out[24+32*i:], r.ymm[i][:])
+		copy(out[24+32*i:], r.zmm[i][:])
 	}
 	return out[:]
 }

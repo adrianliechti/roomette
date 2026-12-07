@@ -7,12 +7,14 @@
 // WebAssembly where it is hot, on the interpreters compiled to WebAssembly
 // (./cpu) where it is not. The kernel switches its tasks with JSPI, which
 // Chrome and Edge have. Add ?jit=0 to the address for the interpreters
-// alone, and ?mem= for the guest's memory in MiB (256 if not given, or
-// what -memory says; at most 3968, because the guest CPU keeps a copy of
-// the memory in its own 4 GiB).
+// alone, ?mem= for the guest's memory in MiB (256 if not given, or what
+// -memory says; at most 3968, because the guest CPU keeps a copy of the
+// memory in its own 4 GiB). x86-64 guests are offered x86-64-v3 there.
 //
 // The page boots the initramfs, which has no distro disk: it opens the
-// base shell on the console, which the page shows and types into.
+// base shell on the console, which the page shows and types into. With
+// -files DIR, the initramfs has the files of DIR besides, at its root,
+// such as programs to run (see bench.cjs).
 package main
 
 import (
@@ -45,12 +47,16 @@ const mostMemory = roomette.Max32Memory>>20 - 128
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "address to serve the page at")
 	memory := flag.Int64("memory", 0, fmt.Sprintf("guest memory in MiB, from %d to %d, for a page address without ?mem= (0: the page's 256)", roomette.MinMemory>>20, mostMemory))
+	extra := flag.String("files", "", "a directory whose files the initramfs has besides, at its root")
 	flag.Parse()
 	if *memory != 0 && (*memory < roomette.MinMemory>>20 || *memory > mostMemory) {
 		log.Fatalf("memory of %d MiB: it must be from %d to %d", *memory, roomette.MinMemory>>20, mostMemory)
 	}
 	files, err := build()
 	if err != nil {
+		log.Fatal(err)
+	}
+	if files["files.cpio"], err = archive(*extra); err != nil {
 		log.Fatal(err)
 	}
 	static, _ := fs.Sub(web, "web")
@@ -108,4 +114,36 @@ func build() (map[string][]byte, error) {
 		return nil, err
 	}
 	return map[string][]byte{"cpu.wasm": cpu, "wasm_exec.js": loader, "roomette.wasm": roomette.Bundle32}, nil
+}
+
+// archive makes a cpio archive (newc) of the regular files of dir, which
+// the worker puts after the kernel's initramfs; nothing if dir is "".
+func archive(dir string) ([]byte, error) {
+	if dir == "" {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	add := func(name string, data []byte, mode uint32) {
+		fmt.Fprintf(&out, "070701%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x", 0, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name)+1, 0)
+		out.WriteString(name + "\x00")
+		out.Write(make([]byte, -out.Len()&3))
+		out.Write(data)
+		out.Write(make([]byte, -out.Len()&3))
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		add(e.Name(), data, 0100755)
+	}
+	add("TRAILER!!!", nil, 0)
+	return out.Bytes(), nil
 }

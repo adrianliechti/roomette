@@ -18,7 +18,7 @@ func (c *CPU) vexHalf() bool {
 	if !ok {
 		return false
 	}
-	var out ymm
+	var out vec
 	var status uint32
 	if i.Op == x.VCVTPH2PS {
 		_, size, _ := VectorReg(a[0])
@@ -109,10 +109,12 @@ func (c *CPU) toHalf(v uint64, mode uint32) (uint64, uint32) {
 	case f.denormal(v) && mx&mxcsrDAZ != 0:
 		return sign, 0
 	}
-	var status uint32
 	if f.denormal(v) {
-		status = denormalFlag
+		// A denormal single is far below the least denormal half, so the
+		// result is tiny and inexact: the processor flags both even where
+		// underflow is not masked.
+		bits, _ := roundExact(f.value(v), h, mode, 0x3f, false)
+		return bits, denormalFlag | underflowFlag | precisionFlag
 	}
-	bits, s := roundExact(f.value(v), h, mode, mx>>7&0x3f, false)
-	return bits, status | s
+	return roundExact(f.value(v), h, mode, mx>>7&0x3f, false)
 }

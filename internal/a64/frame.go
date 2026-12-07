@@ -15,6 +15,8 @@ const (
 	regPSTATE = 276
 	RegTPIDR  = 280
 	RegV      = 288
+	RegP      = 800
+	RegFFR    = 832
 )
 
 // Events of kw_run (enum kw_event_kind) that the engine reports itself, and

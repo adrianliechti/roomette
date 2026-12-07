@@ -43,8 +43,22 @@ const (
 	// are open.
 	slotGroup
 	slotHome = slotGroup + groupSlots // the guest registers that have no host register, in order
-	nSlots   = 32
-	slotNone = nSlots - 1 // always zero
+	// The guest's opmask registers, on a host without AVX-512
+	// (translate_evex_amd64.go).
+	slotK = 32
+	// A byte for each ZMM register of the guest that is not zero if the
+	// upper half of the register may not be zeros, on a host without
+	// AVX-512: the task's frame has those halves.
+	slotUpper = slotK + 8
+	// The registers of the halves that a block had on its way to one that
+	// the jump cache did not have (translate_carry_amd64.go).
+	slotCarry = slotUpper + 4
+	// An opmask that translated code makes for itself (lowerCompress).
+	slotCount = slotUpper + 5
+	// Not zero where slotUpper is what the frame has, since load.
+	slotUpperSet = slotUpper + 6
+	nSlots       = slotUpper + 4 + 4
+	slotNone     = nSlots - 1 // always zero
 
 	tlbOff = nSlots * 8
 	jcOff  = tlbOff + tlbSize*32
@@ -95,6 +109,36 @@ func hostOK() bool {
 // (classifyAVX).
 func hostYMM() bool { return SupportedISA&isaAVX != 0 && cpu.X86.HasAVX }
 
+// hostZMM reports whether the guest's ZMM and opmask registers are the
+// host's while translated code runs: whether the guest may have AVX-512
+// and the host has all of it that the guest may (classifyEVEX).
+func hostZMM() bool {
+	return SupportedISA&isaAVX512F != 0 && hostYMM() && HostAVX512 && hostV4ISA() != 0
+}
+
+// hostV4ISA is V4ISA where the host's processor has all of it, and its
+// system keeps the state: then guests are offered it (SupportedISA).
+func hostV4ISA() uint64 {
+	if cpu.X86.HasAVX512F && cpu.X86.HasAVX512DQ && cpu.X86.HasAVX512CD && cpu.X86.HasAVX512BW && cpu.X86.HasAVX512VL {
+		return V4ISA
+	}
+	return 0
+}
+
+// HostAVX512 says whether translated code may use the host's AVX-512. Tests
+// clear it to translate as on a host without it.
+var HostAVX512 = true
+
+// lowZMM reports whether the guest may have AVX-512 that the host has not,
+// with the AVX2, FMA and BMI that translated code computes it with instead
+// (translate_evex_amd64.go). The host's YMM registers are the low halves
+// of the guest's ZMM0 to ZMM15; the rest of the guest's registers stay in
+// the task's frame, and its opmask registers in the state.
+func lowZMM() bool {
+	return SupportedISA&isaAVX512F != 0 && hostYMM() && !hostZMM() && cpu.X86.HasAVX2 && cpu.X86.HasFMA &&
+		cpu.X86.HasBMI1 && cpu.X86.HasBMI2 && cpu.X86.HasPOPCNT
+}
+
 // patch makes the jump at site go to target.
 func (e *engine) patch(site, target uintptr) {
 	i := int(site - e.codeBase)
@@ -112,16 +156,45 @@ func (e *engine) emitStubs() {
 	a.mxcsr(3, slot(slotHostMX))
 	a.mxcsr(2, slot(slotMX))
 	a.mov(true, hA, slot(slotRegs))
-	ymm := hostYMM()
+	if lowZMM() {
+		a.movImm(true, slot(slotCarry), 0)
+		// slotUpper, from the frame's upper halves: VPTEST of each with
+		// ones. Translated code keeps it as it changes them, so once
+		// after load is enough.
+		a.aluImm(aluCmp, false, slot(slotUpperSet), 0)
+		set := a.jcc(ccNE)
+		a.movImm(false, slot(slotUpperSet), 1)
+		a.vones(0)
+		for i := range int32(32) {
+			a.vx(2, pp66, 1, false, 0, 0, xm(hA, frameXMM+64*i+32), 0x17)
+			a.ins(0, false, 0, xm(hSt, 8*slotUpper+i), 0x0f, 0x95) // setnz
+		}
+		a.bind(set)
+	}
+	ymm, zmm := hostYMM(), hostZMM()
 	var dirty, done int
-	if ymm {
+	switch {
+	case zmm:
+		// The same of the upper parts of ZMM0 to ZMM15, which the
+		// guest's VEX instructions clear: all sixteen ORed into ZMM16,
+		// and its quadwords that are not zero in K1, which must have
+		// none but the two of the XMM registers.
+		a.movdqz(0x6f, 16, xm(hA, frameXMM))
+		for i := range uint8(15) {
+			a.evexIns(1, 1, true, 16, 16, xm(hA, frameXMM+64*int32(i+1)), 0xeb) // vporq
+		}
+		a.evexIns(2, 1, true, 16, 1, xr(16), 0x27) // vptestmq k1, zmm16, zmm16
+		a.raw(0xc5, 0xf8, 0x93, 0xc1)              // kmovw eax, k1
+		a.raw(0xa8, 0xfc)                          // test al, 0xfc
+		dirty = a.jcc(ccNE)
+	case ymm:
 		// The upper halves of the guest's YMM registers are loaded only
 		// if one of them is not zero: on Intel's processors an SSE
 		// instruction is slower while they are in use.
 		a.mov(true, hB, xm(hA, frameXMM+16))
 		for i := range int32(32) {
 			if i > 0 {
-				a.alu(aluOr, true, hB, xm(hA, frameXMM+32*(i/2)+16+8*(i%2)))
+				a.alu(aluOr, true, hB, xm(hA, frameXMM+64*(i/2)+16+8*(i%2)))
 			}
 		}
 		dirty = a.jcc(ccNE)
@@ -130,15 +203,27 @@ func (e *engine) emitStubs() {
 		a.raw(0xc5, 0xf8, 0x77) // vzeroupper: the guest's code is SSE
 	}
 	for i := range uint8(16) {
-		a.movdq(0x6f, i, xm(hA, frameXMM+32*int32(i)))
+		a.movdq(0x6f, i, xm(hA, frameXMM+64*int32(i)))
 	}
 	if ymm {
 		done = a.jmp()
 		a.bind(dirty)
 		for i := range uint8(16) {
-			a.movdqy(0x6f, i, xm(hA, frameXMM+32*int32(i)))
+			if zmm {
+				a.movdqz(0x6f, i, xm(hA, frameXMM+64*int32(i)))
+			} else {
+				a.movdqy(0x6f, i, xm(hA, frameXMM+64*int32(i)))
+			}
 		}
 		a.bind(done)
+	}
+	if zmm {
+		for i := range uint8(16) {
+			a.movdqz(0x6f, 16+i, xm(hA, frameXMM+64*int32(16+i)))
+		}
+		for i := range uint8(8) {
+			a.kmov(0x90, i, xm(hA, frameK+8*int32(i)))
+		}
 	}
 	a.mov(false, hRAX, slot(slotFlags))
 	a.loadFlags()
@@ -163,10 +248,21 @@ func (e *engine) emitStubs() {
 	a.saveFlags()
 	a.movTo(false, slot(slotFlags), hRAX)
 	for i := range uint8(16) {
-		if ymm {
-			a.movdqy(0x7f, i, xm(hA, frameXMM+32*int32(i)))
-		} else {
-			a.movdq(0x7f, i, xm(hA, frameXMM+32*int32(i)))
+		switch {
+		case zmm:
+			a.movdqz(0x7f, i, xm(hA, frameXMM+64*int32(i)))
+		case ymm:
+			a.movdqy(0x7f, i, xm(hA, frameXMM+64*int32(i)))
+		default:
+			a.movdq(0x7f, i, xm(hA, frameXMM+64*int32(i)))
+		}
+	}
+	if zmm {
+		for i := range uint8(16) {
+			a.movdqz(0x7f, 16+i, xm(hA, frameXMM+64*int32(16+i)))
+		}
+		for i := range uint8(8) {
+			a.kmov(0x91, i, xm(hA, frameK+8*int32(i)))
 		}
 	}
 	if ymm {
@@ -177,6 +273,9 @@ func (e *engine) emitStubs() {
 	a.raw(0xc3)
 	e.entry = e.install(a.b)
 	e.exitCommon = e.entry + uintptr(exit)
+	if lowZMM() {
+		e.t.consts = e.install(zmmConsts())
+	}
 	e.stubs = e.pos
 }
 
@@ -191,8 +290,32 @@ func (st *state) own() {}
 // hostUsable reports whether translated code can run with the task's
 // control of floating point: it runs with the guest's own MXCSR. A guest
 // that is offered AVX runs its VEX instructions on the host: they need the
-// kernel to have enabled them in XCR0, as it does.
-func hostUsable(r *registers) bool { return SupportedISA&isaAVX == 0 || r.xcr0&6 == 6 }
+// kernel to have enabled them in XCR0, as it does. A guest that is offered
+// AVX-512 on a host without it has it translated where the host has AVX2
+// and FMA (lowZMM), with the state of AVX-512 enabled as the kernel does;
+// on a host without those it runs here only while the upper halves of
+// ZMM0 to ZMM15 are zeros, as its VEX instructions leave them: the host's
+// YMM registers have no room for them.
+func hostUsable(r *registers) bool {
+	if SupportedISA&isaAVX == 0 {
+		return true
+	}
+	if r.xcr0&6 != 6 {
+		return false
+	}
+	if SupportedISA&isaAVX512F == 0 || !hostYMM() || hostZMM() {
+		return true
+	}
+	if lowZMM() {
+		return r.xcr0&0xe0 == 0xe0
+	}
+	for i := range 16 {
+		if [32]byte(r.zmm[i][32:]) != [32]byte{} {
+			return false
+		}
+	}
+	return true
+}
 
 // missAt says which access exit d left for: its place in the table and the
 // guest address. Translated code leaves the place in hB and the address in
@@ -243,6 +366,10 @@ func (e *engine) load(r *registers) {
 			n++
 		}
 	}
+	if lowZMM() {
+		copy(st.slot[slotK:slotK+8], r.k[:])
+		st.slot[slotUpperSet] = 0
+	}
 }
 
 func (e *engine) save(r *registers, last *exitDesc) {
@@ -256,5 +383,8 @@ func (e *engine) save(r *registers, last *exitDesc) {
 			r.gpr[g] = st.slot[n]
 			n++
 		}
+	}
+	if lowZMM() {
+		copy(r.k[:], st.slot[slotK:slotK+8])
 	}
 }

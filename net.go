@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -18,29 +19,45 @@ import (
 	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
 	"github.com/containers/gvisor-tap-vsock/pkg/tap"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+	"github.com/inetaf/tcpproxy"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
-const GatewayIP = "192.168.127.1"
-const GuestIP = "192.168.127.2"
+// The guest's network has addresses for three: the gateway, which is this
+// process, the guest, and the host. It has IPv4 and IPv6, on a unique local
+// network (RFC 4193) of its own.
+const (
+	GatewayIP = "192.168.127.1"
+	GuestIP   = "192.168.127.2"
+	// HostIP is the host itself as the guest sees it: a TCP connection to
+	// it reaches what listens on the host's loopback, 127.0.0.1 or ::1,
+	// and UDP what does on 127.0.0.1. The guest's DNS server knows it as
+	// host.containers.internal and host.docker.internal.
+	HostIP = "192.168.127.254"
 
-// HostIP is the host itself as the guest sees it: a connection to it reaches
-// what listens on the host's loopback. The guest's DNS server knows it as
-// host.containers.internal and host.docker.internal.
-const HostIP = "192.168.127.254"
+	GatewayIPv6 = "fd4f:8024:e668::1"
+	GuestIPv6   = "fd4f:8024:e668::2"
+	// HostIPv6 is the host as HostIP is, over IPv6; UDP to it reaches
+	// what listens on ::1.
+	HostIPv6 = "fd4f:8024:e668::fe"
+)
 
 const (
 	netSubnet     = "192.168.127.0/24"
 	netMask       = "255.255.255.0"
+	netPrefix     = 24
+	netPrefix6    = 64
 	netGatewayMAC = "5a:94:ef:e4:0c:dd"
 	netGuestMAC   = "5a:94:ef:e4:0c:ee"
 	netMTU        = 1500
@@ -62,12 +79,16 @@ type Network struct {
 	stop    func() bool
 }
 
-func address(ip string) (tcpip.Address, error) {
-	parsed := net.ParseIP(ip).To4()
-	if parsed == nil {
-		return tcpip.Address{}, fmt.Errorf("%q is not an IPv4 address", ip)
+// address is an IPv4 or IPv6 address for the stack, and which of the two.
+func address(ip string) (tcpip.Address, tcpip.NetworkProtocolNumber, error) {
+	parsed := net.ParseIP(ip)
+	if v4 := parsed.To4(); v4 != nil {
+		return tcpip.AddrFrom4Slice(v4), ipv4.ProtocolNumber, nil
 	}
-	return tcpip.AddrFrom4Slice(parsed), nil
+	if parsed != nil {
+		return tcpip.AddrFrom16Slice(parsed), ipv6.ProtocolNumber, nil
+	}
+	return tcpip.Address{}, 0, fmt.Errorf("%q is not an IP address", ip)
 }
 
 // Listen opens a TCP service reachable only from this VM's private network.
@@ -76,20 +97,20 @@ func (n *Network) Listen(port uint16) (net.Listener, error) {
 }
 
 // ListenAt opens a TCP service at an address outside the guest's subnet, which
-// the guest reaches through its gateway. Each address has ports of its own, so
-// that several of them can serve the same port.
+// the guest reaches through its gateway, or at GatewayIPv6. Each address has
+// ports of its own, so that several of them can serve the same port.
 func (n *Network) ListenAt(ip string, port uint16) (net.Listener, error) {
-	addr, err := address(ip)
+	addr, protocol, err := address(ip)
 	if err != nil {
 		return nil, err
 	}
-	return gonet.ListenTCP(n.stack, tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, ipv4.ProtocolNumber)
+	return gonet.ListenTCP(n.stack, tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, protocol)
 }
 
 // Dial connects to a TCP port of the guest. Unlike Publish, it opens no port
 // on the host.
 func (n *Network) Dial(ctx context.Context, port uint16) (net.Conn, error) {
-	addr, _ := address(GuestIP)
+	addr, _, _ := address(GuestIP)
 	return gonet.DialContextTCP(ctx, n.stack, tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, ipv4.ProtocolNumber)
 }
 
@@ -108,18 +129,23 @@ func (n *Network) Publish(protocol, hostAddress string, guestPort uint16) error 
 // NewNetwork returns a network for a guest. It ends with Close, or when
 // parent does.
 func NewNetwork(parent context.Context) (*Network, error) {
-	gateway, _ := address(GatewayIP)
-	host, _ := address(HostIP)
+	gateway, _, _ := address(GatewayIP)
+	host, _, _ := address(HostIP)
+	gateway6, _, _ := address(GatewayIPv6)
+	host6, _, _ := address(HostIPv6)
 	mac, _ := net.ParseMAC(netGatewayMAC)
 	guest, _ := net.ParseMAC(netGuestMAC)
-	// The gateway also answers for the host address, and connects what the
-	// guest sends there to the host's own loopback.
-	l := &link{mac: tcpip.LinkAddress(mac), answers: map[tcpip.Address]bool{gateway: true, host: true}}
+	// The gateway also answers for the host's addresses, and connects what
+	// the guest sends there to the host's own loopback.
+	l := &link{mac: tcpip.LinkAddress(mac), answers: map[tcpip.Address]bool{gateway: true, host: true, gateway6: true, host6: true}}
 	copy(l.guest[:], guest)
 
+	// IPv6 as the guest's network has it: the gateway's address is its own
+	// from the start (no duplicate address detection), and the gateway
+	// neither looks for routers nor takes advertisements of them.
 	s := stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4},
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6},
 		Clock:              networkClock(),
 	})
 	n := &Network{stack: s, link: l}
@@ -127,27 +153,67 @@ func NewNetwork(parent context.Context) (*Network, error) {
 		n.Close()
 		return nil, err
 	}
+	// A connection that the host's side closed first lingers in TIME-WAIT,
+	// and the stack answers no SYN for its ports meanwhile: a guest whose
+	// next connection to the same place has the same port, one in a few
+	// hundred, would wait a minute for it. The wait is for segments that
+	// are late on their way, which the guest's link has none of.
+	linger := tcpip.TCPTimeWaitTimeoutOption(time.Second)
+	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &linger); err != nil {
+		return fail(errors.New(err.String()))
+	}
 	if err := s.CreateNIC(netNIC, l); err != nil {
 		return fail(errors.New(err.String()))
 	}
-	if err := s.AddProtocolAddress(netNIC, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: gateway.WithPrefix()},
-		stack.AddressProperties{}); err != nil {
-		return fail(errors.New(err.String()))
+	var routes []tcpip.Route
+	for _, a := range []tcpip.ProtocolAddress{
+		{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: gateway, PrefixLen: netPrefix}},
+		{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: gateway6, PrefixLen: netPrefix6}},
+	} {
+		if err := s.AddProtocolAddress(netNIC, a, stack.AddressProperties{}); err != nil {
+			return fail(errors.New(err.String()))
+		}
+		routes = append(routes, tcpip.Route{Destination: a.AddressWithPrefix.Subnet(), NIC: netNIC})
 	}
 	// The gateway takes what the guest sends to any address, and answers
-	// as that address.
+	// as that address. The guest asks for the host's IPv6 address in that
+	// address's group of its own (solicited-node multicast), which the
+	// stack takes only once it is in it.
 	s.SetSpoofing(netNIC, true)
 	s.SetPromiscuousMode(netNIC, true)
-	_, cidr, _ := net.ParseCIDR(netSubnet)
-	subnet, _ := tcpip.NewSubnet(tcpip.AddrFromSlice(cidr.IP), tcpip.MaskFromBytes(cidr.Mask))
-	s.SetRouteTable([]tcpip.Route{{Destination: subnet, NIC: netNIC}})
+	s.SetRouteTable(routes)
+	if err := s.JoinGroup(ipv6.ProtocolNumber, netNIC, header.SolicitedNodeAddr(host6)); err != nil {
+		return fail(errors.New(err.String()))
+	}
 
 	// A connection of the guest to an address is one of this process to
-	// that address, and to the host's loopback for HostIP.
-	nat := map[tcpip.Address]tcpip.Address{host: tcpip.AddrFrom4([4]byte{127, 0, 0, 1})}
+	// that address, and to the host's loopback for the host's addresses.
+	loopback := map[tcpip.Address][]string{host: {"127.0.0.1", "::1"}, host6: {"::1", "127.0.0.1"}}
+	nat := map[tcpip.Address]tcpip.Address{host: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), host6: tcpip.AddrFrom16([16]byte{15: 1})}
 	var natLock sync.Mutex
-	s.SetTransportProtocolHandler(tcp.ProtocolNumber, forwarder.TCP(s, nat, &natLock, false, 0, 0).HandlePacket)
-	s.SetTransportProtocolHandler(udp.ProtocolNumber, forwarder.UDP(s, nat, &natLock, false).HandlePacket)
+	s.SetTransportProtocolHandler(tcp.ProtocolNumber, forwardTCP(s, loopback).HandlePacket)
+	datagrams := forwarder.UDP(s, nat, &natLock, false)
+	s.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
+		// One to an address that is not the guest's to reach is dropped.
+		if !reachable(id.LocalAddress) {
+			return true
+		}
+		// One to where the host has no way, as over IPv6 from a host
+		// without it, is refused: the forwarder would log each of them
+		// and leave the guest to wait.
+		to := id.LocalAddress
+		natLock.Lock()
+		if host, ok := nat[to]; ok {
+			to = host
+		}
+		natLock.Unlock()
+		probe, err := net.Dial("udp", net.JoinHostPort(to.String(), strconv.Itoa(int(id.LocalPort))))
+		if err != nil {
+			return false
+		}
+		probe.Close()
+		return datagrams.HandlePacket(id, pkt)
+	})
 	s.SetTransportProtocolHandler(icmp.ProtocolNumber4, forwarder.ICMP(s, nat, &natLock).HandlePacket)
 	n.ports = forwarder.NewPortsForwarder(s)
 
@@ -195,6 +261,73 @@ func NewNetwork(parent context.Context) (*Network, error) {
 	return n, nil
 }
 
+// cloudServices are the addresses, apart from link-local ones, at which a
+// cloud serves its instances over IPv6, their metadata and its credentials
+// among it: Amazon's (fd00:ec2::254 and its neighbours) and Google's
+// (fd20:ce::254).
+var cloudServices = []netip.Prefix{netip.MustParsePrefix("fd00:ec2::/32"), netip.MustParsePrefix("fd20:ce::/64")}
+
+// reachable is whether an address is the guest's to reach through this
+// process. Link-local addresses are not, IPv4's or IPv6's, nor are a
+// cloud's services for the host: 169.254.169.254 is the metadata service of
+// most.
+func reachable(a tcpip.Address) bool {
+	ip, ok := netip.AddrFromSlice(a.AsSlice())
+	if ip = ip.Unmap(); !ok || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return false
+	}
+	for _, p := range cloudServices {
+		if p.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+// forwardTCP makes a connection of the guest to an address one of this
+// process to that address. One to the host's addresses is to what listens
+// on the host's loopback, at the first of the addresses of loopback that
+// takes it, so that the guest reaches a service whether it listens on
+// 127.0.0.1 or on ::1. One to an address that is not the guest's to reach
+// is refused.
+func forwardTCP(s *stack.Stack, loopback map[tcpip.Address][]string) *tcp.Forwarder {
+	const (
+		inFlight = 128 // connections that the guest has opening at once
+		timeout  = 30 * time.Second
+	)
+	return tcp.NewForwarder(s, 0, inFlight, func(r *tcp.ForwarderRequest) {
+		id := r.ID()
+		to := loopback[id.LocalAddress]
+		if to == nil {
+			if !reachable(id.LocalAddress) {
+				r.Complete(true)
+				return
+			}
+			to = []string{id.LocalAddress.String()}
+		}
+		var outbound net.Conn
+		var err error
+		for _, ip := range to {
+			if outbound, err = net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(int(id.LocalPort))), timeout); err == nil {
+				break
+			}
+		}
+		if err != nil {
+			r.Complete(true) // refused, as the host's was
+			return
+		}
+		var wq waiter.Queue
+		ep, e := r.CreateEndpoint(&wq)
+		r.Complete(false)
+		if e != nil {
+			outbound.Close()
+			return
+		}
+		proxy := tcpproxy.DialProxy{DialContext: func(context.Context, string, string) (net.Conn, error) { return outbound, nil }}
+		proxy.HandleConn(gonet.NewTCPConn(&wq, ep))
+	})
+}
+
 // Close ends the network: its services, and the connections that it made
 // for the guest.
 func (n *Network) Close() {
@@ -221,7 +354,9 @@ const (
 	netHasMTU    = 1 << 3  // config.mtu is valid
 	netHasMAC    = 1 << 5  // config.mac is valid
 	netGuestTSO4 = 1 << 7  // the guest takes TCP segments of more than the MTU
+	netGuestTSO6 = 1 << 8  // over IPv6 too
 	netHostTSO4  = 1 << 11 // and the device does
+	netHostTSO6  = 1 << 12
 	netMergeRx   = 1 << 15 // a packet for the guest may span buffers
 	netHasStatus = 1 << 16 // config.status is valid
 
@@ -229,6 +364,7 @@ const (
 	netNeedsCsum  = 1 << 0 // the checksum at csum_start + csum_offset is the pseudo-header's
 	netDataValid  = 1 << 1 // the checksum is good: nothing to verify
 	netGSOTCPv4   = 1
+	netGSOTCPv6   = 4
 
 	netQueueSize = 256
 	netReceive   = 0
@@ -284,7 +420,8 @@ type link struct {
 func (l *link) ID() uint32 { return virtio.IDNet }
 
 func (l *link) Features() uint64 {
-	return netCsum | netGuestCsum | netHasMTU | netHasMAC | netGuestTSO4 | netHostTSO4 | netMergeRx | netHasStatus
+	return netCsum | netGuestCsum | netHasMTU | netHasMAC | netGuestTSO4 | netGuestTSO6 | netHostTSO4 | netHostTSO6 |
+		netMergeRx | netHasStatus
 }
 
 // Config is struct virtio_net_config: the address, that the link is up,
@@ -480,6 +617,9 @@ func (l *link) receive(q *virtio.Queue, pkt *stack.PacketBuffer, features uint64
 		binary.LittleEndian.PutUint16(h[8:], gso.CsumOffset)
 		if pkt.Data().Size() > int(gso.MSS) {
 			h[1] = netGSOTCPv4
+			if gso.Type == stack.GSOTCPv6 {
+				h[1] = netGSOTCPv6
+			}
 			binary.LittleEndian.PutUint16(h[2:], uint16(pkt.HeaderSize()))
 			binary.LittleEndian.PutUint16(h[4:], gso.MSS)
 		}
@@ -521,15 +661,14 @@ func (l *link) Wait()                                   {}
 func (l *link) Close()                                  {}
 func (l *link) SetOnCloseAction(func())                 {}
 
-// Capabilities: the stack finds the guest's Ethernet address by ARP, does
-// not verify the checksums of what the guest sent, and, with a guest that
-// takes it so, does not compute those of what it sends.
+// Capabilities: the stack finds the guest's Ethernet address by ARP, and
+// does not verify the checksums of what the guest sent. It computes those
+// of what it sends, but for TCP's large segments (SupportedGSO): a
+// datagram of UDP over IPv6 with none is no datagram to the guest's
+// kernel, whatever the device says of the checksum, and may come in
+// fragments, which only the stack sees whole.
 func (l *link) Capabilities() stack.LinkEndpointCapabilities {
-	c := stack.CapabilityResolutionRequired | stack.CapabilityRXChecksumOffload
-	if l.features.Load()&netGuestCsum != 0 {
-		c |= stack.CapabilityTXChecksumOffload
-	}
-	return c
+	return stack.CapabilityResolutionRequired | stack.CapabilityRXChecksumOffload
 }
 
 // GSOMaxSize is the longest packet that TCP makes of what it has to send.
@@ -539,7 +678,7 @@ func (l *link) GSOMaxSize() uint32 { return 65535 }
 // than the MTU, which the guest's kernel takes for as many small ones that
 // were put together on their way.
 func (l *link) SupportedGSO() stack.SupportedGSO {
-	const needed = netGuestCsum | netGuestTSO4 | netMergeRx
+	const needed = netGuestCsum | netGuestTSO4 | netGuestTSO6 | netMergeRx
 	if l.features.Load()&needed == needed {
 		return stack.HostGSOSupported
 	}
@@ -567,13 +706,36 @@ func (l *link) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
 }
 
 // frame makes an Ethernet frame of a packet, and says false for one that is
-// not to be sent: the gateway answers ARP requests for its own addresses
-// and not, as a stack that takes every address for its own would, for all.
+// not to be sent: the gateway answers for its own addresses and not, as a
+// stack that takes every address for its own would, for all. It answers
+// ARP requests and IPv6's neighbor solicitations for them only, so that the
+// guest finds its own address free, and pings over IPv6, which it does not
+// pass on, only to them.
 func (l *link) frame(pkt *stack.PacketBuffer) bool {
-	if pkt.NetworkProtocolNumber == arp.ProtocolNumber {
+	switch pkt.NetworkProtocolNumber {
+	case arp.ProtocolNumber:
 		if h := header.ARP(pkt.NetworkHeader().Slice()); h.IsValid() && h.Op() == header.ARPReply &&
 			!l.answers[tcpip.AddrFromSlice(h.ProtocolAddressSender())] {
 			return false
+		}
+	case ipv6.ProtocolNumber:
+		if pkt.TransportProtocolNumber != header.ICMPv6ProtocolNumber {
+			break
+		}
+		icmp := header.ICMPv6(pkt.TransportHeader().Slice())
+		if len(icmp) < header.ICMPv6MinimumSize {
+			break
+		}
+		switch icmp.Type() {
+		case header.ICMPv6NeighborAdvert:
+			if body := header.NDPNeighborAdvert(icmp.MessageBody()); len(body) >= header.NDPNAMinimumSize &&
+				!l.answers[body.TargetAddress()] {
+				return false
+			}
+		case header.ICMPv6EchoReply:
+			if !l.answers[header.IPv6(pkt.NetworkHeader().Slice()).SourceAddress()] {
+				return false
+			}
 		}
 	}
 	from := l.mac

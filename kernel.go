@@ -2,8 +2,10 @@
 package roomette
 
 import (
+	"crypto/x509"
 	_ "embed"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"os"
 	"sync/atomic"
@@ -29,10 +31,19 @@ var Bundle []byte
 //go:embed bundle/roomette32.wasm
 var Bundle32 []byte
 
+// A Config is a guest for Run: its kernel, and what it has of devices,
+// memory and CPUs. Only Kernel is needed.
 type Config struct {
-	Kernel    []byte
+	// Kernel is the kernel to boot: Bundle, Bundle32 or another build
+	// of it (KernelBytes).
+	Kernel []byte
+	// InitFiles are files for the kernel's initramfs, each executable, by
+	// their paths in it. A name that ends in a slash is a directory. One
+	// named init is the guest's first program in place of the kernel's
+	// own; those below kw/layer/ are laid over a distribution's root.
 	InitFiles map[string][]byte
-	Disks     []Disk
+	// Disks are the guest's block devices: /dev/vda, /dev/vdb and so on.
+	Disks []Disk
 	// Console receives the guest's console, hvc0: the kernel's messages
 	// and what the guest's programs write to it.
 	Console io.Writer
@@ -41,11 +52,24 @@ type Config struct {
 	// or Run returns; a read that is under way then is lost, and Run does
 	// not wait for it. Console is not read from, even where it could be.
 	ConsoleInput io.Reader
-	Network      *Network
+	// Network, from NewNetwork, is the guest's eth0. Without it the guest
+	// has no network.
+	Network *Network
+	// Certificates are certificate authorities for the guest to trust
+	// besides its distribution's, such as HostCertificates(). Before the
+	// distribution's init starts, the boot layer's rc adds them to its
+	// trust store, with update-ca-certificates or update-ca-trust, or else
+	// at the end of its bundle of certificates. It does where they changed
+	// since the last boot of a distribution whose changes the data disk
+	// keeps, and takes them out again when there are none.
+	Certificates []*x509.Certificate
 	// Sockets is the guest's AF_VSOCK device: streams between programs of
 	// the guest and the host, with no network between them (vsock.New).
 	// Without it the guest has no such sockets.
 	Sockets *vsock.Device
+	// Balloon, if set, is how the host asks the guest for memory back
+	// while it runs. Memory that the guest frees comes back without it.
+	Balloon *Balloon
 	// Shares are the file systems of the host that the guest mounts, each
 	// by its tag: mount -t virtiofs TAG DIRECTORY.
 	Shares []Share
@@ -60,6 +84,31 @@ type Config struct {
 	// instead where the host has no translator for them, and those for
 	// x86-64 do on an ARM64 host.
 	CPUs int
+}
+
+// An ExitError is Run's error for a guest that ended, but not by powering
+// off. Code says how: ExitHalt, ExitRestart or ExitPanic.
+type ExitError struct {
+	Code int
+}
+
+// The codes of an ExitError.
+const (
+	ExitHalt    = 1   // the guest halted, which is how one reports failure
+	ExitRestart = 2   // the guest restarted
+	ExitPanic   = 253 // the guest's kernel panicked: the console says why
+)
+
+func (e *ExitError) Error() string {
+	switch e.Code {
+	case ExitHalt:
+		return "roomette: the guest halted"
+	case ExitRestart:
+		return "roomette: the guest restarted"
+	case ExitPanic:
+		return "roomette: the guest's kernel panicked"
+	}
+	return fmt.Sprintf("roomette: the guest exited with code %d", e.Code)
 }
 
 // MaxCPUs is the most CPUs a guest may have: what the kernel is built for

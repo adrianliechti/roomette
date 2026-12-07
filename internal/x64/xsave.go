@@ -1,12 +1,16 @@
 package x64
 
 import (
+	"math/bits"
+
 	x "golang.org/x/arch/x86/x86asm"
 )
 
 // XSAVE and its kin save and restore the state components that XCR0
-// enables: x87 (0), SSE (1) and the upper halves of the YMM registers (2).
-// The kernel sets XCR0 in the register frame: 7 with AVX, 3 without.
+// enables: x87 (0), SSE (1), the upper halves of the YMM registers (2), and
+// with AVX-512 the opmask registers (5), the upper halves of ZMM0 to ZMM15
+// (6) and ZMM16 to ZMM31 (7). The kernel sets XCR0 in the register frame:
+// 0xe7 with AVX-512, 7 with AVX, 3 without.
 //
 // What these instructions do where the manuals leave a choice is what an
 // AMD EPYC (Zen 4) does: XSAVE writes every requested component and flags
@@ -16,17 +20,61 @@ import (
 // initial state.
 const (
 	xsaveHeader = 512 // XSTATE_BV, XCOMP_BV and 48 reserved bytes
-	xsaveAVX    = 576 // the upper halves of YMM0 to YMM15, standard and compacted
-	xsaveSize   = 832
+	xsaveLegacy = 576 // the legacy region and the header
+	xsaveSize   = 0xa80
 )
+
+// xcomponents are the components after the header: where the standard form
+// has each, and its size. The compacted form has them in this order right
+// after the header, without the gaps.
+var xcomponents = [8]struct{ offset, size int }{
+	2: {xsaveLegacy, 256},
+	5: {0x440, 64},
+	6: {0x480, 512},
+	7: {0x680, 1024},
+}
+
+// xextended is the components that xcomponents has.
+const xextended = 1<<2 | 1<<5 | 1<<6 | 1<<7
 
 // xsaveFeatures is what XCR0 may enable, and what the area of XSAVE has
 // room for.
 func (c *CPU) xsaveFeatures() uint64 {
-	if c.isa&isaAVX != 0 {
+	switch {
+	case c.isa&isaAVX512F != 0:
+		return 0xe7
+	case c.isa&isaAVX != 0:
 		return 7
 	}
 	return 3
+}
+
+// standardSize is the bytes of the standard form that the components of
+// mask take, and compactedSize those of the compacted form.
+func standardSize(mask uint64) int {
+	n := xsaveLegacy
+	for k, x := range xcomponents {
+		if mask&xextended&(1<<k) != 0 {
+			n = max(n, x.offset+x.size)
+		}
+	}
+	return n
+}
+
+func compactedSize(mask uint64) int {
+	n := xsaveLegacy
+	for k, x := range xcomponents {
+		if mask&xextended&(1<<k) != 0 {
+			n += x.size
+		}
+	}
+	return n
+}
+
+// compactedOffset is where the compacted form whose XCOMP_BV is comp has
+// component k.
+func compactedOffset(comp uint64, k int) int {
+	return compactedSize(comp & (1<<k - 1))
 }
 
 // xsaveLeaf is leaf 0xD of CPUID.
@@ -34,24 +82,20 @@ func (c *CPU) xsaveLeaf(sub uint32) (a, b, cx, d uint32) {
 	if c.isa&isaXSAVE == 0 {
 		return
 	}
-	maxSize, enabledSize := uint32(xsaveAVX), uint32(xsaveAVX)
-	if c.isa&isaAVX != 0 {
-		maxSize = xsaveSize
-		if c.r.xcr0&4 != 0 {
-			enabledSize = xsaveSize
-		}
-	}
+	features := c.xsaveFeatures()
+	enabled := c.r.xcr0 & features
 	switch sub {
 	case 0:
-		a, b, cx = uint32(c.xsaveFeatures()), enabledSize, maxSize
+		a, b, cx = uint32(features), uint32(standardSize(enabled)), uint32(standardSize(features))
 	case 1:
 		a = uint32(flag(c.isa&isaXSAVEOPT != 0, 1) | flag(c.isa&isaXSAVEC != 0, 2))
 		if c.isa&isaXSAVEC != 0 {
-			b = enabledSize
+			b = uint32(compactedSize(enabled))
 		}
-	case 2:
-		if c.isa&isaAVX != 0 {
-			a, b = 256, xsaveAVX
+	default:
+		if sub < 8 && features&xextended&(1<<sub) != 0 {
+			x := xcomponents[sub]
+			a, b = uint32(x.size), uint32(x.offset)
 		}
 	}
 	return
@@ -69,16 +113,54 @@ func (c *CPU) xinuse() uint64 {
 			used |= 1
 		}
 	}
-	for i := range r.ymm {
-		y := &r.ymm[i]
-		if le.Uint64(y[:]) != 0 || le.Uint64(y[8:]) != 0 {
-			used |= 2
+	zero := func(b []byte) bool {
+		for _, v := range b {
+			if v != 0 {
+				return false
+			}
 		}
-		if le.Uint64(y[16:]) != 0 || le.Uint64(y[24:]) != 0 {
-			used |= 4
-		}
+		return true
+	}
+	for i := range 16 {
+		z := r.zmm[i][:]
+		used |= flag(!zero(z[:16]), 2) | flag(!zero(z[16:32]), 4) | flag(!zero(z[32:]), 1<<6)
+		used |= flag(!zero(r.zmm[16+i][:]), 1<<7)
+	}
+	for _, k := range r.k {
+		used |= flag(k != 0, 1<<5)
 	}
 	return used
+}
+
+// xcopy copies xextended component k between the registers and b, which
+// has its bytes: to b, or from it if load.
+func (c *CPU) xcopy(k int, b []byte, load bool) {
+	r := c.r
+	move := func(reg, mem []byte) {
+		if load {
+			copy(reg, mem)
+		} else {
+			copy(mem, reg)
+		}
+	}
+	for i := range 16 {
+		switch k {
+		case 2:
+			move(r.zmm[i][16:32], b[16*i:])
+		case 5:
+			if i < 8 {
+				if load {
+					r.k[i] = le.Uint64(b[8*i:])
+				} else {
+					le.PutUint64(b[8*i:], r.k[i])
+				}
+			}
+		case 6:
+			move(r.zmm[i][32:], b[32*i:])
+		case 7:
+			move(r.zmm[16+i][:], b[64*i:])
+		}
+	}
 }
 
 // fxSave puts the x87 state, MXCSR and the XMM registers where FXSAVE and
@@ -113,7 +195,7 @@ func (c *CPU) fxSave(image []byte, wide, x87, mxcsr, sse bool) {
 	}
 	if sse {
 		for i := range 16 {
-			copy(image[160+16*i:], r.ymm[i][:16])
+			copy(image[160+16*i:], r.zmm[i][:16])
 		}
 	}
 }
@@ -149,7 +231,7 @@ func (c *CPU) fxLoad(image []byte, wide, x87, sse bool) {
 	}
 	if sse {
 		for i := range 16 {
-			copy(r.ymm[i][:16], image[160+16*i:])
+			copy(r.zmm[i][:16], image[160+16*i:])
 		}
 	}
 }
@@ -162,12 +244,15 @@ func (c *CPU) xinit(mask uint64) {
 		r.fpuCW, r.fpuSW, r.fpuTW, r.fpuOp, r.fpuIP, r.fpuDP = 0x37f, 0, 0xffff, 0, 0, 0
 		r.st = [8][16]byte{}
 	}
-	for i := range r.ymm {
-		if mask&2 != 0 {
-			clear(r.ymm[i][:16])
+	if mask&2 != 0 {
+		for i := range 16 {
+			clear(r.zmm[i][:16])
 		}
-		if mask&4 != 0 {
-			clear(r.ymm[i][16:])
+	}
+	var zero [1024]byte
+	for k := range xcomponents {
+		if mask&xextended&(1<<k) != 0 {
+			c.xcopy(k, zero[:], true)
 		}
 	}
 }
@@ -239,11 +324,28 @@ func (c *CPU) xstate() bool {
 	}
 	rfbm := xcr0 & (c.r.gpr[2]<<32 | uint64(uint32(c.r.gpr[0])))
 	wide := i.Op == x.XSAVE64 || i.Op == x.XSAVEOPT64 || i.Op == x.XSAVEC64 || i.Op == x.XRSTOR64
-	n := xsaveAVX
-	if rfbm&4 != 0 {
-		n = xsaveSize
-	}
 	restore := i.Op == x.XRSTOR || i.Op == x.XRSTOR64
+	compacted := i.Op == x.XSAVEC || i.Op == x.XSAVEC64
+	n := standardSize(rfbm)
+	switch {
+	case compacted:
+		n = compactedSize(rfbm)
+	case restore:
+		// The header says which form the area has, and which of the
+		// components it holds.
+		head, rest, ok := c.xarea(va, xsaveLegacy, 0)
+		if !ok {
+			return true
+		}
+		var header [xsaveLegacy]byte
+		copy(header[copy(header[:], head):], rest)
+		bv, comp := le.Uint64(header[xsaveHeader:]), le.Uint64(header[xsaveHeader+8:])
+		n = standardSize(rfbm & bv)
+		if want := rfbm & bv & xextended; comp>>63 != 0 && want != 0 {
+			// To the end of the last component that it restores.
+			n = compactedSize(comp & (2<<(63-bits.LeadingZeros64(want)) - 1))
+		}
+	}
 	access := uint32(1)
 	if restore {
 		access = 0
@@ -267,10 +369,9 @@ func (c *CPU) xstate() bool {
 	}
 	used := c.xinuse()
 	header := area[xsaveHeader:]
-	switch i.Op {
-	case x.XSAVEC, x.XSAVEC64:
-		// The compacted form: only components in use, the upper halves
-		// of the YMM registers right after the header.
+	if compacted {
+		// Only components in use, in the order of their numbers after
+		// the header.
 		if c.r.mxcsr != 0x1f80 {
 			used |= 2
 		}
@@ -278,17 +379,22 @@ func (c *CPU) xstate() bool {
 		c.fxSave(area, wide, save&1 != 0, save&2 != 0, save&2 != 0)
 		le.PutUint64(header, save)
 		le.PutUint64(header[8:], 1<<63|rfbm)
-		if save&4 != 0 {
-			c.saveUpper(area[xsaveAVX:])
+		for k, x := range xcomponents {
+			if save&xextended&(1<<k) != 0 {
+				at := compactedOffset(rfbm, k)
+				c.xcopy(k, area[at:at+x.size], false)
+			}
 		}
-	default:
+	} else {
 		save := rfbm
 		if i.Op == x.XSAVEOPT || i.Op == x.XSAVEOPT64 {
 			save &= used
 		}
 		c.fxSave(area, wide, save&1 != 0, rfbm&6 != 0, save&2 != 0)
-		if save&4 != 0 {
-			c.saveUpper(area[xsaveAVX:])
+		for k, x := range xcomponents {
+			if save&xextended&(1<<k) != 0 {
+				c.xcopy(k, area[x.offset:x.offset+x.size], false)
+			}
 		}
 		le.PutUint64(header, le.Uint64(header)&^rfbm|used&rfbm)
 	}
@@ -297,12 +403,6 @@ func (c *CPU) xstate() bool {
 		copy(second, area[len(first):])
 	}
 	return true
-}
-
-func (c *CPU) saveUpper(b []byte) {
-	for i := range c.r.ymm {
-		copy(b[16*i:], c.r.ymm[i][16:])
-	}
 }
 
 // xrstor restores the components in rfbm from the area, in the standard or
@@ -340,10 +440,15 @@ func (c *CPU) xrstor(area []byte, rfbm, xcr0 uint64, wide bool) {
 	load := rfbm & bv
 	c.xinit(rfbm &^ bv)
 	c.fxLoad(area, wide, load&1 != 0, load&2 != 0)
-	if load&4 != 0 {
-		for i := range c.r.ymm {
-			copy(c.r.ymm[i][16:], area[xsaveAVX+16*i:])
+	for k, x := range xcomponents {
+		if load&xextended&(1<<k) == 0 {
+			continue
 		}
+		at := x.offset
+		if compacted {
+			at = compactedOffset(comp, k)
+		}
+		c.xcopy(k, area[at:at+x.size], true)
 	}
 	switch {
 	case loadMXCSR:

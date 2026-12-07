@@ -1,6 +1,8 @@
 package wasm
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"os"
@@ -27,7 +29,7 @@ func TestWasmTranslateAnyBytes(t *testing.T) {
 	for range 4 {
 		r.Read(page)
 		for off := range uint64(4096) {
-			if f, n, _ := translate(cpu, page, off, xtFeatures); n > 0 {
+			if f, n, _ := translate(cpu, page, off, nil, xtFeatures); n > 0 {
 				blocks++
 				_ = wasm.BlockModule([]wasm.Func{f}, 1)
 			}
@@ -73,10 +75,10 @@ func BenchmarkWasmTranslate(b *testing.B) {
 			cpu := x64.New(nil, nil)
 			page := make([]byte, 4096)
 			copy(page, c.code)
-			translate(cpu, page, 0, xtFeatures) // the decoder's memo
+			translate(cpu, page, 0, nil, xtFeatures) // the decoder's memo
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, n, _ := translate(cpu, page, 0, xtFeatures); n == 0 {
+				if _, n, _ := translate(cpu, page, 0, nil, xtFeatures); n == 0 {
 					b.Fatal("not translated")
 				}
 			}
@@ -93,6 +95,10 @@ func TestWasmCoverage(t *testing.T) {
 		t.Skip("WT_COVERAGE=1 lists what the translator leaves to the interpreter")
 	}
 	r := rand.New(rand.NewSource(7))
+	// Of x86-64-v4, with AVX-512.
+	saved := x64.SupportedISA
+	x64.SupportedISA |= x64.V4ISA
+	defer func() { x64.SupportedISA = saved }()
 	cpu := x64.New(nil, nil)
 	type count struct {
 		all, took int
@@ -101,11 +107,11 @@ func TestWasmCoverage(t *testing.T) {
 	by := map[string]*count{}
 	page := make([]byte, 4096)
 	starts := [][]byte{{}, {0x0f}, {0x66, 0x0f}, {0xf3, 0x0f}, {0xf2, 0x0f}, {0x66, 0x0f, 0x38}, {0x66, 0x0f, 0x3a}, {0x0f, 0x38},
-		{0x48}, {0x48, 0x0f}, {0xc5}, {0xc4}, {0xc4, 0xe2}, {0xc4, 0xe3}, {0xc4, 0xe1}, {0xf3, 0x48, 0x0f}, {0x66, 0x48, 0x0f}, {0x0f, 0xae}}
+		{0x48}, {0x48, 0x0f}, {0xc5}, {0xc4}, {0xc4, 0xe2}, {0xc4, 0xe3}, {0xc4, 0xe1}, {0xf3, 0x48, 0x0f}, {0x66, 0x48, 0x0f}, {0x0f, 0xae}, {0x62}, {0x62}}
 	for range 3000000 {
 		n := copy(page, starts[r.Intn(len(starts))])
 		r.Read(page[n:32])
-		inst, ok := (&xwtr{cpu: cpu, page: page}).decode(0)
+		inst, ok := (&xwtr{cpu: cpu, code: page}).decode(0)
 		if !ok {
 			continue
 		}
@@ -115,7 +121,7 @@ func TestWasmCoverage(t *testing.T) {
 			by[inst.Op.String()] = c
 		}
 		c.all++
-		if _, k, _ := translate(cpu, page, 0, xtFeatures); k > 0 {
+		if _, k, _ := translate(cpu, page, 0, nil, xtFeatures); k > 0 {
 			c.took++
 		} else {
 			c.example = append([]byte(nil), page[:inst.Len]...)
@@ -140,4 +146,27 @@ func TestWasmCoverage(t *testing.T) {
 		fmt.Fprintf(&b, "%-14s %6d of %-6d % x\n", name, c.all-c.took, c.all, c.example)
 	}
 	t.Logf("%d ops, %d not all translated:\n%s", len(by), len(names), b.String())
+}
+
+// A block that branches back to its start is translated twice, the second
+// time as a loop, whose code is a little larger: where the first reaches
+// the branch just below the most code that a block has, the second is as
+// long all the same.
+func TestWasmLoopAtCodeLimit(t *testing.T) {
+	cpu := x64.New(nil, nil)
+	for n := 40; n <= 56; n++ {
+		code := bytes.Repeat([]byte{0x0f, 0x58, 0xe5}, n) // addps xmm4, xmm5
+		code = append(code, 0xff, 0xc9, 0x0f, 0x85)       // dec ecx; jnz start
+		code = binary.LittleEndian.AppendUint32(code, uint32(-(len(code) + 4)))
+		page := make([]byte, 4096)
+		copy(page, code)
+		func() {
+			defer func() {
+				if e := recover(); e != nil {
+					t.Errorf("a loop of %d addps: %v", n, e)
+				}
+			}()
+			translate(cpu, page, 0, nil, xtFeatures)
+		}()
+	}
 }

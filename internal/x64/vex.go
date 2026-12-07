@@ -38,16 +38,27 @@ const (
 	oL             // the vector register in bits 7:4 of the constant byte
 	oX             // memory with a vector register of indexes (VSIB)
 	oXx            //
+	oK             // ModRM.reg: an opmask register of AVX-512
+	oKH            // VEX.vvvv: an opmask register
+	oKW            // ModRM.rm: an opmask register or memory
+	oKU            // ModRM.rm: an opmask register only
+	oR             // ModRM.rm: a general register of 32 bits only
+	oRq            // of 64 bits only
 )
 
 // The extensions that a VEX instruction belongs to. vexInt is AVX's with
-// VEX.L 0 and AVX2's with VEX.L 1: the integer instructions of SSE.
+// VEX.L 0 and AVX2's with VEX.L 1: the integer instructions of SSE. The
+// instructions of opmask registers are AVX-512's, of its foundation, DQ or
+// BW.
 const (
 	vexAVX = iota
 	vexAVX2
 	vexFMA
 	vexF16C
 	vexInt
+	vexAVX512F
+	vexAVX512DQ
+	vexAVX512BW
 )
 
 // What a form asks of VEX.L and VEX.W.
@@ -85,11 +96,12 @@ func vexHasModRM(m, code byte) bool { return m != 1 || code != 0x77 }
 
 func init() {
 	kinds := map[string]uint8{"V": oV, "Vx": oVx, "H": oH, "Hx": oHx, "W": oW, "Wx": oWx, "U": oU, "Ux": oUx,
-		"M": oM, "E": oE, "Eq": oEq, "G": oG, "Gq": oGq, "I": oI, "L": oL, "X": oX, "Xx": oXx}
+		"M": oM, "E": oE, "Eq": oEq, "G": oG, "Gq": oGq, "I": oI, "L": oL, "X": oX, "Xx": oXx,
+		"K": oK, "KH": oKH, "KW": oKW, "KU": oKU, "R": oR, "Rq": oRq}
 	// add puts a form: m is the map, pp the implied prefix, args the
 	// kinds of its operands and opts its conditions and memory size:
 	// l0, l1, lig, w0, w1, /digit, the extension (avx2, int, fma,
-	// f16c) and m<bytes> or m<bytes>,<bytes> for VEX.L 0 and 1.
+	// f16c, f, dq, bw) and m<bytes> or m<bytes>,<bytes> for VEX.L 0 and 1.
 	add := func(m, pp, code byte, op x.Op, args, opts string) {
 		f := vexForm{op: op, digit: -1, mod: -1, mem: [2]uint8{16, 32}}
 		for _, a := range strings.Fields(args) {
@@ -100,7 +112,7 @@ func init() {
 			f.args[f.n] = k
 			f.n++
 			switch k {
-			case oU, oUx:
+			case oU, oUx, oKU, oR, oRq:
 				f.mod = 3
 			case oM, oX, oXx:
 				f.mod = 0
@@ -126,6 +138,12 @@ func init() {
 				f.feat = vexInt
 			case o == "fma":
 				f.feat = vexFMA
+			case o == "f":
+				f.feat = vexAVX512F
+			case o == "dq":
+				f.feat = vexAVX512DQ
+			case o == "bw":
+				f.feat = vexAVX512BW
 			case o == "f16c":
 				f.feat = vexF16C
 			case o[0] == '/':
@@ -448,6 +466,52 @@ func init() {
 	add(3, p66, 0x61, x.VPCMPESTRI, "Vx Wx I", "l0")
 	add(3, p66, 0x62, x.VPCMPISTRM, "Vx Wx I", "l0")
 	add(3, p66, 0x63, x.VPCMPISTRI, "Vx Wx I", "l0")
+
+	// The opmask registers of AVX-512. Of each operation on them the
+	// implied prefix and VEX.W say the width: none and W0 a word, 66 and W0
+	// a byte, none and W1 a quadword, 66 and W1 a doubleword.
+	for _, e := range []struct {
+		code       byte
+		b, w, d, q x.Op
+		args, l    string
+		wf         string // the extension of the operation on words
+	}{
+		{0x41, x.KANDB, x.KANDW, x.KANDD, x.KANDQ, "K KH KU", "l1", "f"},
+		{0x42, x.KANDNB, x.KANDNW, x.KANDND, x.KANDNQ, "K KH KU", "l1", "f"},
+		{0x44, x.KNOTB, x.KNOTW, x.KNOTD, x.KNOTQ, "K KU", "l0", "f"},
+		{0x45, x.KORB, x.KORW, x.KORD, x.KORQ, "K KH KU", "l1", "f"},
+		{0x46, x.KXNORB, x.KXNORW, x.KXNORD, x.KXNORQ, "K KH KU", "l1", "f"},
+		{0x47, x.KXORB, x.KXORW, x.KXORD, x.KXORQ, "K KH KU", "l1", "f"},
+		{0x4a, x.KADDB, x.KADDW, x.KADDD, x.KADDQ, "K KH KU", "l1", "dq"},
+		{0x90, x.KMOVB, x.KMOVW, x.KMOVD, x.KMOVQ, "K KW", "l0", "f"},
+		{0x91, x.KMOVB, x.KMOVW, x.KMOVD, x.KMOVQ, "M K", "l0", "f"},
+		{0x98, x.KORTESTB, x.KORTESTW, x.KORTESTD, x.KORTESTQ, "K KU", "l0", "f"},
+		{0x99, x.KTESTB, x.KTESTW, x.KTESTD, x.KTESTQ, "K KU", "l0", "dq"},
+	} {
+		add(1, p66, e.code, e.b, e.args, e.l+" w0 dq m1")
+		add(1, np, e.code, e.w, e.args, e.l+" w0 m2 "+e.wf)
+		add(1, p66, e.code, e.d, e.args, e.l+" w1 bw m4")
+		add(1, np, e.code, e.q, e.args, e.l+" w1 bw m8")
+	}
+	add(1, np, 0x4b, x.KUNPCKWD, "K KH KU", "l1 w0 bw")
+	add(1, np, 0x4b, x.KUNPCKDQ, "K KH KU", "l1 w1 bw")
+	add(1, p66, 0x4b, x.KUNPCKBW, "K KH KU", "l1 w0 f")
+	add(1, p66, 0x92, x.KMOVB, "K R", "l0 w0 dq")
+	add(1, np, 0x92, x.KMOVW, "K R", "l0 w0 f")
+	add(1, pf2, 0x92, x.KMOVD, "K R", "l0 w0 bw")
+	add(1, pf2, 0x92, x.KMOVQ, "K Rq", "l0 w1 bw")
+	add(1, p66, 0x93, x.KMOVB, "G KU", "l0 w0 dq")
+	add(1, np, 0x93, x.KMOVW, "G KU", "l0 w0 f")
+	add(1, pf2, 0x93, x.KMOVD, "G KU", "l0 w0 bw")
+	add(1, pf2, 0x93, x.KMOVQ, "Gq KU", "l0 w1 bw")
+	add(3, p66, 0x30, x.KSHIFTRB, "K KU I", "l0 w0 dq")
+	add(3, p66, 0x30, x.KSHIFTRW, "K KU I", "l0 w1 f")
+	add(3, p66, 0x31, x.KSHIFTRD, "K KU I", "l0 w0 bw")
+	add(3, p66, 0x31, x.KSHIFTRQ, "K KU I", "l0 w1 bw")
+	add(3, p66, 0x32, x.KSHIFTLB, "K KU I", "l0 w0 dq")
+	add(3, p66, 0x32, x.KSHIFTLW, "K KU I", "l0 w1 f")
+	add(3, p66, 0x33, x.KSHIFTLD, "K KU I", "l0 w0 bw")
+	add(3, p66, 0x33, x.KSHIFTLQ, "K KU I", "l0 w1 bw")
 }
 
 // vexAfterPrefix reports whether b, which starts with a legacy or REX
@@ -566,6 +630,13 @@ func decodeVEX(b []byte, p int) (x.Inst, error) {
 			named = true
 		case oX, oXx:
 			vsib, named = true, true
+		case oK, oKH:
+			// There are eight opmask registers: VEX.R and the high bit
+			// of VEX.vvvv that would name others have to be clear.
+			if k == oK && r != 0 || k == oKH && vvvv > 7 {
+				return x.Inst{}, x.ErrUnrecognized
+			}
+			named = named || k == oKH
 		}
 	}
 	if !named && vvvv != 0 {
@@ -684,6 +755,21 @@ func decodeVEX(b []byte, p int) (x.Inst, error) {
 			mem.Index = vector(byte(mem.Index), k == oX)
 			a = mem
 			inst.MemBytes = int(f.mem[0])
+		case oK:
+			a = x.K0 + x.Reg(reg)
+		case oKH:
+			a = x.K0 + x.Reg(vvvv&7)
+		case oKW, oKU:
+			if m, ok := rm.(x.Mem); ok {
+				a = m
+				inst.MemBytes = int(f.mem[0])
+			} else {
+				a = x.K0 + x.Reg(modrm&7)
+			}
+		case oR:
+			a, inst.DataSize = rm.(x.Reg)-x.RAX+x.EAX, 32
+		case oRq:
+			a, inst.DataSize = rm, 64
 		}
 		inst.Args[j] = a
 	}

@@ -930,6 +930,38 @@ func (e *fpEnv) compareMask(f fpFormat, x, y uint64, cond int) bool {
 	return c > 0
 }
 
+// unordered is FPCompareUN: whether x or y is a NaN.
+func (e *fpEnv) unordered(f fpFormat, x, y uint64) bool {
+	a, b := e.unpack(f, x), e.unpack(f, y)
+	if a.kind == kSNaN || b.kind == kSNaN {
+		e.raise(fpInvalid)
+	}
+	if a.kind.nan() || b.kind.nan() {
+		return true
+	}
+	e.processDenorm(f, a.kind, b.kind)
+	return false
+}
+
+// scale is FPScale: x times 2^n.
+func (e *fpEnv) scale(f fpFormat, x uint64, n int64) uint64 {
+	a := e.unpack(f, x)
+	switch {
+	case a.kind.nan():
+		return e.processNaN(f, a.kind, x, true)
+	case a.kind == kZero:
+		return f.zero(a.neg)
+	case a.kind == kInf:
+		return f.infinity(a.neg)
+	}
+	// Past these bounds every number overflows, or underflows, all the same.
+	v := exactOf(a)
+	v.exp += int(max(min(n, 1<<16), -1<<16))
+	r := e.roundArith(f, v, e.mode())
+	e.processDenorm(f, a.kind)
+	return r
+}
+
 // Rounding to an integer.
 
 // integral splits u (finite, not zero) into an integer, rounded as mode

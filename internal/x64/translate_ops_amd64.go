@@ -29,6 +29,7 @@ const (
 	kRep
 	kVex   // general registers in three places, behind a VEX prefix
 	kAVX   // an instruction of AVX or AVX2 (translate_avx_amd64.go)
+	kEVEX  // an instruction of AVX-512 (translate_avx_amd64.go)
 	kTouch // reaches for memory and does nothing with it
 	kMXCSR // loads the control and status of SSE
 	kFCW   // stores or loads the control word of x87, which the state has
@@ -181,6 +182,9 @@ var ops = func() map[x.Op]opInfo {
 // classify says how the translator writes instruction i, whose layout is p.
 // The kind is kNone for everything that it leaves to the interpreter.
 func classify(i *x.Inst, p *parsed) opInfo {
+	if p.evex {
+		return classifyEVEX(i, p)
+	}
 	info, ok := ops[i.Op]
 	if !ok || p.vex != (info.kind == kVex || info.kind == kAVX) {
 		return opInfo{}
@@ -196,7 +200,7 @@ func classify(i *x.Inst, p *parsed) opInfo {
 				high = true
 			case a == x.SPB, a == x.SP, a == x.ESP, a == x.RSP:
 				sp = true
-			case a >= x.AL && a <= x.R15, a >= x.X0 && a <= x.X15, a >= x.Y0 && a <= x.Y15:
+			case a >= x.AL && a <= x.R15, a >= x.X0 && a <= x.X15, a >= x.Y0 && a <= x.Y15, a >= x.K0 && a <= x.K7:
 			default:
 				// MMX, x87, segment, control and debug registers.
 				return opInfo{}

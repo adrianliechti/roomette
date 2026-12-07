@@ -1,0 +1,674 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sun, 6 Dec 2026 16:00:00 +0000
+Subject: [PATCH] wasm: arm64 tasks have SVE
+
+kwemu may implement SVE with 128-bit vectors (KW_ISA_SVE). Its Z
+registers are the V registers, and struct kw_regs gains P0..P15 and FFR
+after them, 16 bits each, which lays v, p and ffr out as SVE's registers
+are in a signal frame and in NT_ARM_SVE. With it, an arm64 task has
+arm64's interface to SVE on a CPU whose one vector length is 16 bytes.
+
+HWCAP_SVE and, with BF16, HWCAP2_SVEBF16 say so ("sve" and "svebf16" on
+the Features line). kw.isa=-sve turns SVE off, and so does -fp16: SVE
+has half precision throughout. PR_SVE_SET_VL accepts any valid length,
+as arm64 does, and both it and PR_SVE_GET_VL return 16, with
+PR_SVE_VL_INHERIT if the task set it; fork and exec keep that flag.
+
+A signal frame has an SVE record with the registers after the FPSIMD
+record, as arm64 writes it for a task in SVE state, and rt_sigreturn
+restores P0..P15 and FFR from it, or zeroes them for a record with only
+its header or for none. The records still fit in __reserved[], so the
+frame and AT_MINSIGSTKSZ keep their size. NT_ARM_SVE reads the registers
+in the SVE format and writes them in either format, as arm64's does. A
+syscall leaves P0..P15 and FFR zero, as on arm64.
+
+Without KW_ISA_SVE the frame, the regsets and the prctls are as before.
+
+diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
+--- a/arch/wasm/include/asm/kw_emu.h
++++ b/arch/wasm/include/asm/kw_emu.h
+@@ -15,11 +15,11 @@
+  *
+  * AArch64: A64 instruction set, ARMv8.0-A user mode (EL0),
+  * little-endian, with FP and AdvSIMD. The crypto extensions, LSE atomics,
+- * SHA-512, SHA-3 and the later user features up to ARMv8.6-A's BF16 and
+- * ARMv8.7-A's AFP (KW_ISA_*, below) are optional, enabled only when this
+- * build implements them. No SVE, SME, MTE, BTI or SSBS: the BTI encodings
+- * in the hint space run as NOPs, and so do the PAC ones while KW_ISA_PAUTH
+- * is off.
++ * SHA-512, SHA-3, the later user features up to ARMv8.6-A's BF16 and
++ * ARMv8.7-A's AFP, and SVE with 128-bit vectors (KW_ISA_*, below) are
++ * optional, enabled only when this build implements them. No SVE2, SME,
++ * MTE, BTI or SSBS: the BTI encodings in the hint space run as NOPs, and
++ * so do the PAC ones while KW_ISA_PAUTH is off.
+  * .agents/a64.md lists which instructions are implemented; every other
+  * encoding raises KW_EV_ILLEGAL.
+  *
+@@ -93,10 +93,14 @@ extern "C" {
+ /*
+  * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
+  * at 0, sp 248, pc 256, nzcv 264, fpcr 268, fpsr 272, pstate 276,
+- * tpidr_el0 280, and the 32 128-bit V registers at 288 (16-byte aligned;
++ * tpidr_el0 280, the 32 128-bit V registers at 288 (16-byte aligned;
+  * each is two little-endian 64-bit halves, low half first, i.e. the memory
+- * image of a little-endian __uint128_t). Register number 31 is SP or XZR
+- * depending on the instruction, as in the architecture; there is no x[31].
++ * image of a little-endian __uint128_t), SVE's P0..P15 at 800 and FFR at
++ * 832. Register number 31 is SP or XZR depending on the instruction, as in
++ * the architecture; there is no x[31]. With KW_ISA_SVE the Z registers are
++ * the V registers, and a predicate has a bit for each byte of one, the
++ * lowest for byte 0: v, p and ffr are laid out as SVE's registers are in
++ * a signal frame (SVE_SIG_REGS_OFFSET on) and in NT_ARM_SVE.
+  */
+ struct kw_regs {
+ 	uint64_t x[31];
+@@ -111,6 +115,8 @@ struct kw_regs {
+ 			      (KW_ISA_DIT); the other bits are zero */
+ 	uint64_t tpidr_el0;
+ 	uint64_t v[32][2] __attribute__((aligned(16)));
++	uint16_t p[16];
++	uint16_t ffr;
+ } __attribute__((aligned(16)));
+ 
+ enum kw_event_kind {
+@@ -268,7 +274,11 @@ uint32_t kw_abi_version(void);
+ /* Bit 28 (I8MM) and bit 29 (ECV) are reserved. */
+ #define KW_ISA_AFP	(1ULL << 30)	/* FPCR.FIZ, AH and NEP: alternate FP behaviour
+ 					   (HWCAP2_AFP) */
+-/* Bits 31..63 are reserved. */
++#define KW_ISA_SVE	(1ULL << 31)	/* SVE with 128-bit vectors, its P0..P15 and
++					   FFR in struct kw_regs (HWCAP_SVE), and
++					   with KW_ISA_BF16 its BF16 forms
++					   (HWCAP2_SVEBF16); needs KW_ISA_FP16 */
++/* Bits 32..63 are reserved. */
+ 
+ /* The KW_ISA_* features this kwemu build implements. */
+ uint64_t kw_isa_supported(void);
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -123,6 +123,12 @@ int kw_pac_get_enabled_keys(struct task_struct *tsk);
+ 	kw_pac_set_enabled_keys(tsk, keys, enabled)
+ #define PAC_GET_ENABLED_KEYS(tsk)	kw_pac_get_enabled_keys(tsk)
+ 
++/* PR_SVE_SET_VL and PR_SVE_GET_VL (cpu.c): the vector length is 16 bytes. */
++int kw_sve_set_vl(unsigned long arg);
++int kw_sve_get_vl(void);
++#define SVE_SET_VL(arg)	kw_sve_set_vl(arg)
++#define SVE_GET_VL()	kw_sve_get_vl()
++
+ #endif /* __ASSEMBLER__ */
+ 
+ #endif /* _ASM_WASM_PROCESSOR_H */
+diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
+--- a/arch/wasm/include/asm/ptrace.h
++++ b/arch/wasm/include/asm/ptrace.h
+@@ -15,7 +15,7 @@
+  * taken while in the kernel (idle) are built on the stack with kernel=1.
+  */
+ struct pt_regs {
+-	struct kw_regs user;	/* x0..x30, sp, pc, nzcv, fpcr, fpsr, tpidr_el0, v0..v31 */
++	struct kw_regs user;	/* x0..x30, sp, pc, nzcv, ..., v0..v31, p0..p15, ffr */
+ 	unsigned long orig_x0;
+ 	unsigned long cause;	/* PT_CAUSE_* */
+ 	long syscallno;		/* the syscall being run, if cause is SYSCALL */
+diff --git a/arch/wasm/include/asm/thread_info.h b/arch/wasm/include/asm/thread_info.h
+--- a/arch/wasm/include/asm/thread_info.h
++++ b/arch/wasm/include/asm/thread_info.h
+@@ -52,5 +52,8 @@ struct thread_info {
+ /* CONFIG_WASM_X86: the task runs x86-64 code (set at exec, asm/elf.h) */
+ #define TIF_X86			19
+ #define _TIF_X86		(1 << TIF_X86)
++/* PR_SVE_VL_INHERIT (cpu.c): fork and exec keep it, as on arm64 */
++#define TIF_SVE_VL_INHERIT	20
++#define _TIF_SVE_VL_INHERIT	(1 << TIF_SVE_VL_INHERIT)
+ 
+ #endif /* _ASM_WASM_THREAD_INFO_H */
+diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
+--- a/arch/wasm/kernel/cpu.c
++++ b/arch/wasm/kernel/cpu.c
+@@ -13,6 +13,7 @@
+ #include <asm/kw_emu.h>
+ #include <asm/processor.h>
+ #include <asm/ptrace.h>
++#include <asm/sigcontext.h>
+ 
+ /*
+  * The arm64 features user space can detect: AT_HWCAP, AT_HWCAP2 and the
+@@ -22,10 +23,11 @@
+  * the kernel's (below). The optional ones are kwemu's KW_ISA_* features:
+  * listed only if kwemu implements them (kw_set_isa), kw.isa= leaves them
+  * on and the features they build on are on too. One KW_ISA_* feature can
+- * be two of arm64's: FP16 is fphp and asimdhp, PAUTH paca and pacg. Never
+- * listed: SVE, SME, MTE, SM3/SM4, RNG, BTI, SSBS, I8MM, ECV and the rest
+- * that kwemu does not run (OpenSSL, glibc and gcc's outline atomics
+- * pick code paths from these bits).
++ * be two of arm64's: FP16 is fphp and asimdhp, PAUTH paca and pacg; and
++ * svebf16 is two KW_ISA_* features', SVE's and BF16's. Never listed: SVE2,
++ * SME, MTE, SM3/SM4, RNG, BTI, SSBS, I8MM, ECV and the rest that kwemu
++ * does not run (OpenSSL, glibc and gcc's outline atomics pick code paths
++ * from these bits).
+  *
+  * CPUID (HWCAP bit 11) says that EL0 may read the ID registers
+  * (MIDR_EL1, MPIDR_EL1, REVIDR_EL1 and the ID_AA64* space, which Linux
+@@ -74,6 +76,7 @@ static const struct kw_isa_ext kw_isa_exts[] = {
+ 	{ "sha3",	HWCAP_SHA3,	0, KW_ISA_SHA3 },
+ 	{ "asimddp",	HWCAP_ASIMDDP,	0, KW_ISA_DOTPROD,	"dotprod" },
+ 	{ "sha512",	HWCAP_SHA512,	0, KW_ISA_SHA512 },
++	{ "sve",	HWCAP_SVE,	0, KW_ISA_SVE },
+ 	{ "asimdfhm",	HWCAP_ASIMDFHM,	0, KW_ISA_FHM,		"fhm" },
+ 	{ "dit",	HWCAP_DIT,	0, KW_ISA_DIT },
+ 	{ "uscat",	HWCAP_USCAT,	0, KW_ISA_LSE2,		"lse2" },
+@@ -85,6 +88,7 @@ static const struct kw_isa_ext kw_isa_exts[] = {
+ 	{ "dcpodp",	0, HWCAP2_DCPODP,	KW_ISA_DPB2,	"dpb2" },
+ 	{ "flagm2",	0, HWCAP2_FLAGM2,	KW_ISA_FLAGM2 },
+ 	{ "frint",	0, HWCAP2_FRINT,	KW_ISA_FRINTTS,	"frintts" },
++	{ "svebf16",	0, HWCAP2_SVEBF16,	KW_ISA_SVE | KW_ISA_BF16 },
+ 	{ "bf16",	0, HWCAP2_BF16,		KW_ISA_BF16 },
+ 	{ "afp",	0, HWCAP2_AFP,		KW_ISA_AFP },
+ };
+@@ -94,7 +98,7 @@ static const struct kw_isa_ext kw_isa_exts[] = {
+  * ID register fields cannot say otherwise (ID_AA64ISAR0_EL1.AES = 2 is
+  * AES and PMULL, .SHA2 = 2 SHA-256 and SHA-512, .TS = 2 FlagM and FlagM2;
+  * ID_AA64ISAR1_EL1.LRCPC = 2 LRCPC and LRCPC2, .DPB = 2 DPB and DPB2), and
+- * FHM is FP16's.
++ * FHM is FP16's, as SVE is: it has half precision throughout.
+  */
+ static const struct {
+ 	u64 kw, needs;
+@@ -105,6 +109,7 @@ static const struct {
+ 	{ KW_ISA_LRCPC2,	KW_ISA_LRCPC },
+ 	{ KW_ISA_DPB2,		KW_ISA_DPB },
+ 	{ KW_ISA_FLAGM2,	KW_ISA_FLAGM },
++	{ KW_ISA_SVE,		KW_ISA_FP16 },
+ };
+ 
+ /* The KW_ISA_* features the command line leaves on (all of them). */
+@@ -132,7 +137,8 @@ u64 kw_isa_enabled(void)
+  * its whole KW_ISA_* feature: -asimdhp turns fphp off too, -pacg paca.
+  * For example kw.isa=armv8, kw.isa=-pmull, kw.isa=-lse,-pauth or
+  * kw.isa=armv8,+crc32. A feature whose prerequisite is off stays off
+- * (kw_isa_deps[]), so -sha2 turns sha512 off too and -fp16 asimdfhm.
++ * (kw_isa_deps[]), so -sha2 turns sha512 off too and -fp16 asimdfhm and
++ * sve. svebf16 is no name here: it is on with sve and bf16.
+  */
+ static int __init kw_isa_param(char *arg)
+ {
+@@ -160,7 +166,7 @@ static int __init kw_isa_param(char *arg)
+ 			if (!strcmp(tok, kw_isa_exts[i].name) ||
+ 			    (kw_isa_exts[i].alias && !strcmp(tok, kw_isa_exts[i].alias)))
+ 				break;
+-		if (i == ARRAY_SIZE(kw_isa_exts) || !kw_isa_exts[i].kw) {
++		if (i == ARRAY_SIZE(kw_isa_exts) || hweight64(kw_isa_exts[i].kw) != 1) {
+ 			pr_warn("kw.isa: ignoring '%s'\n", tok);
+ 			continue;
+ 		}
+@@ -234,18 +240,19 @@ void __init kw_isa_init(struct kw_cpu *cpu)
+  * Without KW_ISA_PAUTH all three fail with -EINVAL, as on an arm64 CPU
+  * without pointer authentication, and so they do for an x86 task.
+  */
+-static bool kw_pac_task(struct task_struct *tsk)
++static bool kw_task_has(struct task_struct *tsk, u64 isa)
+ {
+ #ifdef CONFIG_WASM_X86
+ 	if (test_tsk_thread_flag(tsk, TIF_X86))
+ 		return false;
+ #endif
+-	return kw_isa_got & KW_ISA_PAUTH;
++	return kw_isa_got & isa;
+ }
+ 
+ int kw_pac_reset_keys(struct task_struct *tsk, unsigned long keys)
+ {
+-	if (!kw_pac_task(tsk) || (keys & ~(KW_PAC_ENABLED_KEYS | PR_PAC_APGAKEY)))
++	if (!kw_task_has(tsk, KW_ISA_PAUTH) ||
++	    (keys & ~(KW_PAC_ENABLED_KEYS | PR_PAC_APGAKEY)))
+ 		return -EINVAL;
+ 	return 0;
+ }
+@@ -253,18 +260,48 @@ int kw_pac_reset_keys(struct task_struct *tsk, unsigned long keys)
+ int kw_pac_set_enabled_keys(struct task_struct *tsk, unsigned long keys,
+ 			    unsigned long enabled)
+ {
+-	if (!kw_pac_task(tsk) || (keys & ~KW_PAC_ENABLED_KEYS) || enabled != keys)
++	if (!kw_task_has(tsk, KW_ISA_PAUTH) ||
++	    (keys & ~KW_PAC_ENABLED_KEYS) || enabled != keys)
+ 		return -EINVAL;
+ 	return 0;
+ }
+ 
+ int kw_pac_get_enabled_keys(struct task_struct *tsk)
+ {
+-	if (!kw_pac_task(tsk))
++	if (!kw_task_has(tsk, KW_ISA_PAUTH))
+ 		return -EINVAL;
+ 	return KW_PAC_ENABLED_KEYS;
+ }
+ 
++/*
++ * PR_SVE_SET_VL and PR_SVE_GET_VL (KW_ISA_SVE): kwemu has one vector
++ * length, 16 bytes, which arm64 would pick for any valid length asked for
++ * on such a CPU (the longest supported one not above it, else the
++ * shortest), now or at exec (PR_SVE_SET_VL_ONEXEC). So all a task keeps
++ * is PR_SVE_VL_INHERIT (TIF_SVE_VL_INHERIT, which fork and exec keep), and
++ * both return 16 with that flag. Without KW_ISA_SVE both fail with
++ * -EINVAL, as on an arm64 CPU without SVE, and so they do for an x86 task.
++ */
++int kw_sve_set_vl(unsigned long arg)
++{
++	unsigned long vl = arg & PR_SVE_VL_LEN_MASK, flags = arg & ~vl;
++
++	if (!kw_task_has(current, KW_ISA_SVE) ||
++	    (flags & ~(PR_SVE_VL_INHERIT | PR_SVE_SET_VL_ONEXEC)) ||
++	    !sve_vl_valid(vl))
++		return -EINVAL;
++	update_thread_flag(TIF_SVE_VL_INHERIT, flags & PR_SVE_VL_INHERIT);
++	return kw_sve_get_vl();
++}
++
++int kw_sve_get_vl(void)
++{
++	if (!kw_task_has(current, KW_ISA_SVE))
++		return -EINVAL;
++	return SVE_VL_MIN |
++	       (test_thread_flag(TIF_SVE_VL_INHERIT) ? PR_SVE_VL_INHERIT : 0);
++}
++
+ #ifdef CONFIG_PROC_FS
+ 
+ /*
+diff --git a/arch/wasm/kernel/ptrace.c b/arch/wasm/kernel/ptrace.c
+--- a/arch/wasm/kernel/ptrace.c
++++ b/arch/wasm/kernel/ptrace.c
+@@ -2,14 +2,13 @@
+ /*
+  * ptrace and core dump register sets in arm64's layouts (based on
+  * arch/arm64/kernel/ptrace.c): NT_PRSTATUS (struct user_pt_regs),
+- * NT_PRFPREG (struct user_fpsimd_state), NT_ARM_TLS, NT_ARM_SYSTEM_CALL
+- * and, with pointer authentication, NT_ARM_PAC_MASK and
+- * NT_ARM_PAC_ENABLED_KEYS. They read and write the task's struct kw_regs
++ * NT_PRFPREG (struct user_fpsimd_state), NT_ARM_TLS, NT_ARM_SYSTEM_CALL,
++ * with pointer authentication NT_ARM_PAC_MASK and NT_ARM_PAC_ENABLED_KEYS,
++ * and with SVE NT_ARM_SVE. They read and write the task's struct kw_regs
+  * in pt_regs, which holds its whole user context whenever it is stopped.
+- * There is no SVE, SME, MTE, GCS, POE or FPMR state, no pointer
+- * authentication keys (NT_ARM_PACA_KEYS, NT_ARM_PACG_KEYS: kwemu's PAC has
+- * none), and no hardware breakpoints or watchpoints (NT_ARM_HW_BREAK,
+- * NT_ARM_HW_WATCH).
++ * There is no SME, MTE, GCS, POE or FPMR state, no pointer authentication
++ * keys (NT_ARM_PACA_KEYS, NT_ARM_PACG_KEYS: kwemu's PAC has none), and no
++ * hardware breakpoints or watchpoints (NT_ARM_HW_BREAK, NT_ARM_HW_WATCH).
+  *
+  * Single-step is the kernel's: while TIF_SINGLESTEP is set, user mode runs
+  * one instruction per kw_run() (traps.c).
+@@ -21,6 +20,7 @@
+ #include <linux/regset.h>
+ #include <linux/sched/task_stack.h>
+ #include <asm/hwcap.h>
++#include <asm/sigcontext.h>
+ #include <asm/x86.h>
+ #include <asm/syscall.h>
+ 
+@@ -108,10 +108,11 @@ static int fpr_get(struct task_struct *target,
+ 	return membuf_zero(&to, 2 * sizeof(u32));
+ }
+ 
+-static int fpr_set(struct task_struct *target,
+-		   const struct user_regset *regset, unsigned int pos,
+-		   unsigned int count, const void *kbuf,
+-		   const void __user *ubuf)
++/* A struct user_fpsimd_state at start_pos (NT_ARM_SVE has one at 16). */
++static int __fpr_set(struct task_struct *target,
++		     const struct user_regset *regset, unsigned int pos,
++		     unsigned int count, const void *kbuf,
++		     const void __user *ubuf, unsigned int start_pos)
+ {
+ 	struct pt_regs *regs = task_pt_regs(target);
+ 	struct user_fpsimd_state newstate = { };
+@@ -121,8 +122,8 @@ static int fpr_set(struct task_struct *target,
+ 	newstate.fpsr = regs->user.fpsr;
+ 	newstate.fpcr = regs->user.fpcr;
+ 
+-	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &newstate, 0,
+-				 sizeof(newstate));
++	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &newstate,
++				 start_pos, start_pos + sizeof(newstate));
+ 	if (ret)
+ 		return ret;
+ 
+@@ -133,6 +134,14 @@ static int fpr_set(struct task_struct *target,
+ 	return 0;
+ }
+ 
++static int fpr_set(struct task_struct *target,
++		   const struct user_regset *regset, unsigned int pos,
++		   unsigned int count, const void *kbuf,
++		   const void __user *ubuf)
++{
++	return __fpr_set(target, regset, pos, count, kbuf, ubuf, 0);
++}
++
+ /* TPIDR_EL0, and TPIDR2_EL0 as arm64 without SME has it: 0, writes ignored. */
+ static int tls_get(struct task_struct *target,
+ 		   const struct user_regset *regset, struct membuf to)
+@@ -245,6 +254,95 @@ static int pac_enabled_keys_set(struct task_struct *target,
+ 				       enabled_keys);
+ }
+ 
++/*
++ * SVE (KW_ISA_SVE): struct user_sve_header and the registers of a task in
++ * SVE state, as arm64's sve_get() and sve_set() have them, with VL 16:
++ * Z0..Z31 (which are V0..V31), P0..P15 and FFR, as struct kw_regs has them
++ * from v on, then FPSR and FPCR. A write takes the header's vector length
++ * and flags as PR_SVE_SET_VL does (cpu.c) and, as on arm64, sets every
++ * register, those it leaves out to zero: from data in the FPSIMD format
++ * (struct user_fpsimd_state), or in the SVE format of VL 16 (else -EIO).
++ * Without SVE both fail with -EINVAL, as on arm64.
++ */
++#define KW_SVE_PT_REGS_END	(SVE_PT_SVE_FFR_OFFSET(1) + SVE_PT_SVE_FFR_SIZE(1))
++#define KW_SVE_PT_FPCR_END	(SVE_PT_SVE_FPCR_OFFSET(1) + SVE_PT_SVE_FPCR_SIZE)
++
++static int sve_get(struct task_struct *target,
++		   const struct user_regset *regset, struct membuf to)
++{
++	struct pt_regs *regs = task_pt_regs(target);
++	struct user_sve_header header = {
++		.size = SVE_PT_SIZE(1, SVE_PT_REGS_SVE),
++		.max_size = SVE_PT_SIZE(1, SVE_PT_REGS_SVE),
++		.vl = SVE_VL_MIN,
++		.max_vl = SVE_VL_MIN,
++		.flags = SVE_PT_REGS_SVE,
++	};
++
++	if (!(kw_isa_enabled() & KW_ISA_SVE))
++		return -EINVAL;
++	if (test_tsk_thread_flag(target, TIF_SVE_VL_INHERIT))
++		header.flags |= SVE_PT_VL_INHERIT;
++
++	BUILD_BUG_ON(offsetof(struct kw_regs, ffr) - offsetof(struct kw_regs, v) !=
++		     SVE_PT_SVE_FFR_OFFSET(1) - SVE_PT_SVE_OFFSET);
++	membuf_write(&to, &header, sizeof(header));
++	membuf_write(&to, regs->user.v, KW_SVE_PT_REGS_END - SVE_PT_SVE_OFFSET);
++	membuf_zero(&to, SVE_PT_SVE_FPSR_OFFSET(1) - KW_SVE_PT_REGS_END);
++	membuf_store(&to, regs->user.fpsr);
++	membuf_store(&to, regs->user.fpcr);
++	return membuf_zero(&to, ALIGN(KW_SVE_PT_FPCR_END, SVE_VQ_BYTES) -
++			   KW_SVE_PT_FPCR_END);
++}
++
++static int sve_set(struct task_struct *target,
++		   const struct user_regset *regset, unsigned int pos,
++		   unsigned int count, const void *kbuf,
++		   const void __user *ubuf)
++{
++	struct pt_regs *regs = task_pt_regs(target);
++	struct user_sve_header header;
++	u32 fpsr_fpcr[2] = { };
++	u16 flags;
++	int ret;
++
++	if (!(kw_isa_enabled() & KW_ISA_SVE) || count < sizeof(header))
++		return -EINVAL;
++	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &header, 0,
++				 sizeof(header));
++	if (ret)
++		return ret;
++	flags = header.flags & ~SVE_PT_REGS_MASK;
++	if ((flags & ~(SVE_PT_VL_INHERIT | SVE_PT_VL_ONEXEC)) ||
++	    !sve_vl_valid(header.vl))
++		return -EINVAL;
++	update_tsk_thread_flag(target, TIF_SVE_VL_INHERIT,
++			       flags & SVE_PT_VL_INHERIT);
++
++	memset(regs->user.v, 0, sizeof(regs->user.v));
++	memset(regs->user.p, 0, sizeof(regs->user.p));
++	regs->user.ffr = 0;
++	regs->user.fpsr = 0;
++	regs->user.fpcr = 0;
++	if ((header.flags & SVE_PT_REGS_MASK) == SVE_PT_REGS_FPSIMD)
++		return __fpr_set(target, regset, pos, count, kbuf, ubuf,
++				 SVE_PT_FPSIMD_OFFSET);
++	if (count && header.vl != SVE_VL_MIN)
++		return -EIO;
++
++	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, regs->user.v,
++				 SVE_PT_SVE_OFFSET, KW_SVE_PT_REGS_END);
++	if (ret)
++		return ret;
++	user_regset_copyin_ignore(&pos, &count, &kbuf, &ubuf,
++				  KW_SVE_PT_REGS_END, SVE_PT_SVE_FPSR_OFFSET(1));
++	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, fpsr_fpcr,
++				 SVE_PT_SVE_FPSR_OFFSET(1), KW_SVE_PT_FPCR_END);
++	regs->user.fpsr = fpsr_fpcr[0] & KW_FPSR_MASK;
++	regs->user.fpcr = fpsr_fpcr[1] & kw_fpcr_bits;
++	return ret;
++}
++
+ enum aarch64_regset {
+ 	REGSET_GPR,
+ 	REGSET_FPR,
+@@ -252,6 +350,7 @@ enum aarch64_regset {
+ 	REGSET_SYSTEM_CALL,
+ 	REGSET_PAC_MASK,
+ 	REGSET_PAC_ENABLED_KEYS,
++	REGSET_SVE,
+ };
+ 
+ static const struct user_regset aarch64_regsets[] = {
+@@ -304,6 +403,14 @@ static const struct user_regset aarch64_regsets[] = {
+ 		.regset_get = pac_enabled_keys_get,
+ 		.set = pac_enabled_keys_set,
+ 	},
++	[REGSET_SVE] = {
++		USER_REGSET_NOTE_TYPE(ARM_SVE),
++		.n = DIV_ROUND_UP(SVE_PT_SIZE(1, SVE_PT_REGS_SVE), SVE_VQ_BYTES),
++		.size = SVE_VQ_BYTES,
++		.align = SVE_VQ_BYTES,
++		.regset_get = sve_get,
++		.set = sve_set,
++	},
+ };
+ 
+ static const struct user_regset_view user_aarch64_view = {
+diff --git a/arch/wasm/kernel/signal.c b/arch/wasm/kernel/signal.c
+--- a/arch/wasm/kernel/signal.c
++++ b/arch/wasm/kernel/signal.c
+@@ -5,11 +5,13 @@
+  *
+  * The frame: siginfo, then a ucontext whose sigcontext holds x0..x30, sp,
+  * pc and pstate (NZCV, DIT, EL0t) and, in __reserved[], an fpsimd_context
+- * record (FPSR, FPCR, V0..V31) followed by the null terminator; above the
+- * frame a frame record {x29, x30} that the handler's x29 points to. There
+- * is no SVE, SME, GCS, POE, TPIDR2 or FPMR state, and no ESR record (kwemu
+- * reports no syndrome). With nothing else in __reserved[] the frame has a
+- * fixed size. The handler starts with the interrupted DIT, as on arm64.
++ * record (FPSR, FPCR, V0..V31), with KW_ISA_SVE an sve_context record with
++ * the registers (VL 16: Z0..Z31, which are V0..V31, P0..P15 and FFR), and
++ * the null terminator; above the frame a frame record {x29, x30} that the
++ * handler's x29 points to. There is no SME, GCS, POE, TPIDR2 or FPMR state,
++ * and no ESR record (kwemu reports no syndrome). The records fit in
++ * __reserved[], so the frame has a fixed size. The handler starts with the
++ * interrupted DIT, as on arm64.
+  *
+  * There is no vDSO: a handler returns (x30) to sa_restorer when SA_RESTORER
+  * is set (musl and glibc always set it), else to the [sigpage] trampoline
+@@ -42,8 +44,12 @@ struct frame_record {
+ 	u64 lr;
+ };
+ 
+-/* Records in uc.uc_mcontext.__reserved[]: FPSIMD at 0, then the terminator. */
+-#define KW_SIG_END_OFFSET	round_up(sizeof(struct fpsimd_context), 16)
++/*
++ * Records in uc.uc_mcontext.__reserved[]: FPSIMD at 0, then with KW_ISA_SVE
++ * the SVE record, then the terminator.
++ */
++#define KW_SIG_SVE_OFFSET	round_up(sizeof(struct fpsimd_context), 16)
++#define KW_SIG_SVE_SIZE		round_up(SVE_SIG_CONTEXT_SIZE(1), 16)
+ 
+ unsigned long signal_minsigstksz __ro_after_init;
+ 
+@@ -54,18 +60,21 @@ static size_t sigframe_size(void)
+ 
+ /*
+  * Walk __reserved[] as arm64's parse_user_sigframe() does: 16-byte aligned
+- * records within the area, exactly one FPSIMD record of the right size, ESR
+- * ignored, a zero terminator. Everything else (SVE, ZA, ZT, TPIDR2, FPMR,
++ * records within the area, exactly one FPSIMD record of the right size, at
++ * most one SVE record with KW_ISA_SVE (its size is checked when restored),
++ * ESR ignored, a zero terminator. Everything else (ZA, ZT, TPIDR2, FPMR,
+  * POE, GCS, EXTRA) is state this CPU does not have: invalid.
+  */
+ static int parse_user_sigframe(struct sigcontext __user *sc,
+-			       struct fpsimd_context __user **fpsimd)
++			       struct fpsimd_context __user **fpsimd,
++			       struct sve_context __user **sve, u32 *sve_size)
+ {
+ 	char __user *base = (char __user *)&sc->__reserved;
+ 	size_t limit = sizeof(sc->__reserved);
+ 	size_t offset = 0;
+ 
+ 	*fpsimd = NULL;
++	*sve = NULL;
+ 	for (;;) {
+ 		struct _aarch64_ctx __user *head;
+ 		u32 magic, size;
+@@ -89,6 +98,12 @@ static int parse_user_sigframe(struct sigcontext __user *sc,
+ 				return -EINVAL;
+ 			*fpsimd = (struct fpsimd_context __user *)head;
+ 			break;
++		case SVE_MAGIC:
++			if (!(kw_isa_enabled() & KW_ISA_SVE) || *sve)
++				return -EINVAL;
++			*sve = (struct sve_context __user *)head;
++			*sve_size = size;
++			break;
+ 		case ESR_MAGIC:
+ 			break;
+ 		default:
+@@ -105,14 +120,17 @@ static int restore_sigframe(struct pt_regs *regs,
+ {
+ 	struct sigcontext __user *sc = &sf->uc.uc_mcontext;
+ 	struct fpsimd_context __user *fpsimd;
++	struct sve_context __user *sve;
+ 	u64 x[31], sp, pc, pstate, v[32][2];
+-	u32 fpsr, fpcr;
++	u16 p[16] = {}, ffr = 0, vl, flags;
++	u32 fpsr, fpcr, sve_size;
+ 	sigset_t set;
+ 	int err;
+ 
+ 	BUILD_BUG_ON(sizeof(x) != sizeof(sc->regs));
+ 	BUILD_BUG_ON(sizeof(v) != sizeof(fpsimd->vregs));
+ 	BUILD_BUG_ON(sizeof(v) != sizeof(regs->user.v));
++	BUILD_BUG_ON(sizeof(p) != sizeof(regs->user.p));
+ 
+ 	if (__copy_from_user(&set, &sf->uc.uc_sigmask, sizeof(set)))
+ 		return -EFAULT;
+@@ -126,12 +144,36 @@ static int restore_sigframe(struct pt_regs *regs,
+ 	if (pstate & (PSR_MODE32_BIT | PSR_MODE_MASK))
+ 		return -EINVAL;
+ 
+-	err = parse_user_sigframe(sc, &fpsimd);
++	err = parse_user_sigframe(sc, &fpsimd, &sve, &sve_size);
+ 	if (err)
+ 		return err;
+ 	if (__get_user(fpsr, &fpsimd->fpsr) || __get_user(fpcr, &fpsimd->fpcr) ||
+ 	    __copy_from_user(v, fpsimd->vregs, sizeof(v)))
+ 		return -EFAULT;
++	/*
++	 * As arm64's restore_sve_fpsimd_context(): a record of the task's
++	 * vector length, not of streaming mode (there is no SME), is either
++	 * just the header, which leaves P0..P15 and FFR zero as no record
++	 * does, or has the registers, whose Z0..Z31 the FPSIMD record's
++	 * V0..V31 then replace.
++	 */
++	if (sve) {
++		if (sve_size < sizeof(*sve))
++			return -EINVAL;
++		if (__get_user(vl, &sve->vl) || __get_user(flags, &sve->flags))
++			return -EFAULT;
++		if (vl != SVE_VL_MIN || (flags & SVE_SIG_FLAG_SM))
++			return -EINVAL;
++		if (sve_size != sizeof(*sve)) {
++			if (sve_size < SVE_SIG_CONTEXT_SIZE(1))
++				return -EINVAL;
++			if (__copy_from_user(p, (char __user *)sve +
++					     SVE_SIG_PREGS_OFFSET(1), sizeof(p)) ||
++			    __get_user(ffr, (u16 __user *)((char __user *)sve +
++							    SVE_SIG_FFR_OFFSET(1))))
++				return -EFAULT;
++		}
++	}
+ 
+ 	memcpy(regs->user.x, x, sizeof(x));
+ 	regs->user.sp = sp;
+@@ -141,6 +183,8 @@ static int restore_sigframe(struct pt_regs *regs,
+ 	regs->user.fpsr = fpsr & KW_FPSR_MASK;
+ 	regs->user.fpcr = fpcr & kw_fpcr_bits;
+ 	memcpy(regs->user.v, v, sizeof(v));
++	memcpy(regs->user.p, p, sizeof(p));
++	regs->user.ffr = ffr;
+ 	return 0;
+ }
+ 
+@@ -190,10 +234,22 @@ static int setup_sigframe(struct rt_sigframe __user *sf, struct pt_regs *regs,
+ 	struct sigcontext __user *sc = &sf->uc.uc_mcontext;
+ 	struct fpsimd_context __user *fpsimd =
+ 		(struct fpsimd_context __user *)&sc->__reserved;
++	struct sve_context __user *sve =
++		(struct sve_context __user *)(sc->__reserved + KW_SIG_SVE_OFFSET);
++	bool has_sve = kw_isa_enabled() & KW_ISA_SVE;
+ 	struct _aarch64_ctx __user *end =
+-		(struct _aarch64_ctx __user *)(sc->__reserved + KW_SIG_END_OFFSET);
++		(struct _aarch64_ctx __user *)(sc->__reserved + KW_SIG_SVE_OFFSET +
++					      (has_sve ? KW_SIG_SVE_SIZE : 0));
+ 	int err = 0;
+ 
++	/* struct kw_regs has the SVE registers from v on, in the record's layout. */
++	BUILD_BUG_ON(offsetof(struct kw_regs, p) - offsetof(struct kw_regs, v) !=
++		     SVE_SIG_PREGS_OFFSET(1) - SVE_SIG_ZREGS_OFFSET);
++	BUILD_BUG_ON(offsetof(struct kw_regs, ffr) - offsetof(struct kw_regs, v) !=
++		     SVE_SIG_FFR_OFFSET(1) - SVE_SIG_ZREGS_OFFSET);
++	BUILD_BUG_ON(KW_SIG_SVE_OFFSET + KW_SIG_SVE_SIZE + sizeof(*end) >
++		     sizeof(sc->__reserved));
++
+ 	err |= __copy_to_user(sc->regs, regs->user.x, sizeof(sc->regs));
+ 	err |= __put_user(regs->user.sp, &sc->sp);
+ 	err |= __put_user(regs->user.pc, &sc->pc);
+@@ -208,6 +264,18 @@ static int setup_sigframe(struct rt_sigframe __user *sf, struct pt_regs *regs,
+ 	err |= __put_user(regs->user.fpcr, &fpsimd->fpcr);
+ 	err |= __copy_to_user(fpsimd->vregs, regs->user.v, sizeof(regs->user.v));
+ 
++	/* As arm64's preserve_sve_context() for a task in SVE state (TIF_SVE). */
++	if (has_sve) {
++		err |= __put_user(SVE_MAGIC, &sve->head.magic);
++		err |= __put_user(KW_SIG_SVE_SIZE, &sve->head.size);
++		err |= __put_user(SVE_VL_MIN, &sve->vl);
++		err |= __put_user(0, &sve->flags);
++		err |= __put_user(0, &sve->__reserved[0]);
++		err |= __put_user(0, &sve->__reserved[1]);
++		err |= __copy_to_user((char __user *)sve + SVE_SIG_REGS_OFFSET,
++				      regs->user.v, SVE_SIG_REGS_SIZE(1));
++	}
++
+ 	err |= __put_user(0, &end->magic);
+ 	err |= __put_user(0, &end->size);
+ 
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -70,6 +70,13 @@ static void do_syscall(struct pt_regs *regs)
+ 	if (nr == NO_SYSCALL)
+ 		regs->user.x[0] = -ENOSYS;
+ 
++	/*
++	 * A syscall leaves P0..P15 and FFR zero, as arm64's (sve_user_discard();
++	 * Z0..Z31 are V0..V31 with 16-byte vectors), even when it is skipped.
++	 */
++	memset(regs->user.p, 0, sizeof(regs->user.p));
++	regs->user.ffr = 0;
++
+ 	/* False: skip the call and keep x0 (a tracer or seccomp may have set it). */
+ 	if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) &&
+ 	    nr != NO_SYSCALL) {

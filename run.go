@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -154,13 +156,6 @@ func (w *wasi) call(name string, s []uint64) uint32 {
 	return 0
 }
 
-// Run boots the guest and blocks until it powers off or the context is
-// cancelled. It returns an error if the guest halts instead, which is how a
-// guest reports failure.
-//
-// The kernel is a WebAssembly module. Run compiles it to the host's machine
-// code (internal/kernel) and serves what it imports: the devices, the clock
-// and the switch between Linux tasks.
 // A vcpu is one CPU of the guest: an instance of the kernel on a goroutine
 // of its own, the Linux tasks whose stacks of compiled code are on it, and
 // the guest CPU that runs their user code.
@@ -224,6 +219,14 @@ func (v *vcpu) switchTo(t *kernel.Task, a []uint64) {
 	t.Switch(to, prev)
 }
 
+// Run boots the guest and blocks until it powers off or the context is
+// cancelled. It returns an *ExitError if the guest ends another way: it
+// halts, which is how a guest reports failure, it restarts, or its kernel
+// panics.
+//
+// The kernel is a WebAssembly module. Run compiles it to the host's machine
+// code (internal/kernel) and serves what it imports: the devices, the clock
+// and the switch between Linux tasks.
 func Run(parent context.Context, c Config) error {
 	size := c.Memory
 	if size == 0 {
@@ -259,6 +262,14 @@ func Run(parent context.Context, c Config) error {
 	}) {
 		return errors.New("kernel is missing the host CPU import")
 	}
+	initFiles := c.InitFiles
+	if len(c.Certificates) > 0 {
+		initFiles = maps.Clone(initFiles)
+		if initFiles == nil {
+			initFiles = map[string][]byte{}
+		}
+		maps.Copy(initFiles, certificateFiles(c.Certificates))
+	}
 	initrd, err := Section(c.Kernel, "roomette.initrd")
 	if err != nil {
 		return err
@@ -276,7 +287,11 @@ func Run(parent context.Context, c Config) error {
 		cons.in = in
 		go readConsole(ctx, c.ConsoleInput, in, cons.woken)
 	}
-	devices, err := virtioDevices(c, disks, cons)
+	bal := &balloon{}
+	if c.Balloon != nil {
+		bal = &c.Balloon.dev
+	}
+	devices, err := virtioDevices(c, disks, cons, bal)
 	if err != nil {
 		return err
 	}
@@ -293,6 +308,10 @@ func Run(parent context.Context, c Config) error {
 		return fmt.Errorf("guest memory: %w", err)
 	}
 	mem := ram(reserved[:size])
+	if !bal.attach(mem) {
+		return errors.New("roomette: the Balloon is another guest's")
+	}
+	defer bal.detach()
 	m := &machine{mem: mem, disks: disks, boot: time.Now(), finished: make(chan error, 1)}
 	// A disk's worker and the first CPU look for each other's work for a
 	// while before they sleep, where the host has processors to spare.
@@ -310,15 +329,20 @@ func Run(parent context.Context, c Config) error {
 		cmdline = string(own)
 	}
 	cmdline += " quiet"
-	// With a network, the command line has eth0's configuration, in the
-	// form that the kernel's own (CONFIG_IP_PNP) reads: the guest's address,
-	// and the gateway as its route and as its name server. The guest's rc
-	// sets them; the kernel passes what it does not know on to /init.
+	// With a network, the command line has eth0's configuration: the
+	// guest's addresses, and the gateway as its route and as its name
+	// server. IPv6's is in the form of dracut and systemd's network
+	// generator, with the addresses in brackets and the prefix's length for
+	// the mask; IPv4's comes last, in the kernel's own form, as the kernel's
+	// configuration (CONFIG_IP_PNP) takes the last ip= that it finds. The
+	// guest's rc sets them; the kernel passes what it does not know on to
+	// /init.
 	if c.Network != nil {
-		cmdline += " ip=" + GuestIP + "::" + GatewayIP + ":" + netMask + ":roomette:eth0:off:" + GatewayIP
+		cmdline += " ip=[" + GuestIPv6 + "]::[" + GatewayIPv6 + "]:" + strconv.Itoa(netPrefix6) + ":roomette:eth0:off" +
+			" ip=" + GuestIP + "::" + GatewayIP + ":" + netMask + ":roomette:eth0:off:" + GatewayIP
 	}
 	w := &wasi{mem: mem, console: cons.out, args: []string{"vmlinux", cmdline},
-		initrd: append(bytes.Clone(initrd), initArchive(c.InitFiles)...), open: map[uint32]int{}, next: 4}
+		initrd: append(bytes.Clone(initrd), initArchive(initFiles)...), open: map[uint32]int{}, next: 4}
 
 	// ROOMETTE_NATIVE_STATS also says how long the kernel's calls of the
 	// host took, by name: the idle loop is poll_oneoff, a device's requests
@@ -691,7 +715,7 @@ func Run(parent context.Context, c Config) error {
 			return adapt(ft, func(s []uint64) {
 				var err error
 				if code := uint32(s[0]); code != 0 {
-					err = fmt.Errorf("guest exited with code %d", code)
+					err = &ExitError{Code: int(code)}
 				}
 				select {
 				case m.finished <- err:
@@ -788,7 +812,7 @@ func Run(parent context.Context, c Config) error {
 	if !ok {
 		return errors.New("kernel does not export kw_abi_version")
 	}
-	if v, err := inst.NewTask().Call(version); err != nil || (v != 4 && v != 6) {
+	if v, err := inst.NewTask().Call(version); err != nil || v != 7 {
 		return fmt.Errorf("unsupported guest CPU ABI %d (%v)", uint32(v), err)
 	}
 	m.irq, first.fork = irq, fork

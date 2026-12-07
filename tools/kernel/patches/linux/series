@@ -20,3 +20,5 @@ wasm-tell-the-host-of-a-panic-from-a-panic-notifier.patch
 wasm-the-console-is-virtio-console.patch
 wasm-the-host-s-devices-are-virtio-mmio-devices.patch
 wasm-build-with-LLVM-23.patch
+wasm-arm64-tasks-have-SVE.patch
+wasm-x86-64-tasks-have-AVX-512-state.patch

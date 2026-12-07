@@ -15,9 +15,12 @@
 // cpu_run and cpu_x64_run call the translators' runtimes, and the guest CPU
 // only for what those leave.
 //
-// The page sends {type: "start", memoryMiB, cmdline, jit} and then
-// {type: "input", data} with what is typed; the worker sends {type:
+// The page sends {type: "start", memoryMiB, cmdline, jit} and
+// then {type: "input", data} with what is typed; the worker sends {type:
 // "output", data} with what the console prints, and {type: "exit", code}.
+//
+// The initramfs is the kernel's, and files.cpio after it: what the server
+// adds (its -files), if anything.
 
 importScripts("wasm_exec.js");
 
@@ -149,7 +152,16 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
   const cpu = globalThis.roometteCPU;
 
   const kernel = await WebAssembly.compileStreaming(fetch("roomette.wasm"));
-  const initrd = new Uint8Array(WebAssembly.Module.customSections(kernel, "roomette.initrd")[0]);
+  let initrd = new Uint8Array(WebAssembly.Module.customSections(kernel, "roomette.initrd")[0]);
+  // The files that the server adds (-files), where it serves any.
+  const added = await fetch("files.cpio");
+  const extra = added.ok ? new Uint8Array(await added.arrayBuffer()) : new Uint8Array(0);
+  if (extra.length) {
+    const both = new Uint8Array(((initrd.length + 3) & ~3) + extra.length);
+    both.set(initrd);
+    both.set(extra, both.length - extra.length);
+    initrd = both;
+  }
   // The kernel's own command line, unless the page has another.
   cmdline ||= new TextDecoder().decode(WebAssembly.Module.customSections(kernel, "roomette.cmdline")[0]);
   const pages = memoryMiB * 16; // of 64 KiB
@@ -422,7 +434,30 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
     }
     if (delivered && !rx.quiet()) interrupt(consoleDevice);
   };
-  const devices = [consoleDevice];
+  // Random numbers (virtio-rng, virtio 1.2, 5.4): the browser's, in every
+  // buffer that the driver has for them. getRandomValues fills 64 KiB at
+  // most at a time.
+  const entropyDevice = {
+    id: 4,
+    features: 0n,
+    config: new Uint8Array(0),
+    sizes: [64],
+    kick() {
+      const q = this.queues[0];
+      let filled = false, chain;
+      while (q && (chain = q.pop())) {
+        let n = 0;
+        for (const b of chain.in) {
+          for (let at = 0; at < b.length; at += 65536) crypto.getRandomValues(b.subarray(at, at + 65536));
+          n += b.length;
+        }
+        q.push(chain.head, n);
+        filled = true;
+      }
+      if (filled && !q.quiet()) interrupt(this);
+    },
+  };
+  const devices = [consoleDevice, entropyDevice];
   // What a driver has not set up: the state of a device after a reset.
   const reset = (dev) => Object.assign(dev, {
     queues: [], setup: [], live: false, pending: 0, status: 0, accepted: 0n, deviceSel: 0, driverSel: 0, queueSel: 0,
@@ -543,7 +578,7 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
   const ex = instance.exports;
   irqWord = num(ex.wasm_host_irqs.value);
   const abi = ex.kw_abi_version();
-  if (abi !== 4 && abi !== 6 && abi !== 4n && abi !== 6n) throw new Error(`unsupported guest CPU ABI ${abi}`);
+  if (abi !== 7 && abi !== 7n) throw new Error(`unsupported guest CPU ABI ${abi}`);
   fork = WebAssembly.promising(ex.ret_from_fork);
   WebAssembly.promising(ex._start)().catch(report);
 }

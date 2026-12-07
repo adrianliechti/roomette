@@ -1197,6 +1197,34 @@ func randomProgramsOf(t *testing.T, programs uint64, gen func(seed, at uint64, c
 	}
 }
 
+// randomVectors gives the vector registers that the frame's XCR0 enables
+// values that special picks: XMM0 to XMM15; with AVX the upper halves of
+// YMM0 to YMM15; and with AVX-512 the upper halves of ZMM0 to ZMM15,
+// ZMM16 to ZMM31 and the opmask registers. Of the upper parts of ZMM0 to
+// ZMM15, one program in four leaves all zeros, and one more those above
+// the YMM registers.
+func randomVectors(r *registers, rng *rand.Rand, seed uint64) {
+	regs := 16
+	if r.xcr0&0xe0 == 0xe0 {
+		regs = 32
+	}
+	for i := range regs {
+		special(rng, r.zmm[i][:16])
+		switch {
+		case r.xcr0&4 == 0, i < 16 && seed%4 == 1:
+		case r.xcr0&0xe0 == 0, i < 16 && seed%4 == 2:
+			special(rng, r.zmm[i][16:32])
+		default:
+			special(rng, r.zmm[i][16:])
+		}
+	}
+	if r.xcr0&0xe0 == 0xe0 {
+		for i := range r.k {
+			r.k[i] = rng.Uint64() >> (rng.IntN(4) * 16)
+		}
+	}
+}
+
 func randomRun(pair *randomPair, seed uint64, gen func(seed, at uint64, count int) *randomProgram) (code *randomProgram, problem string) {
 	at := []uint64{0, 0x40, 0xf80, 0xfc8}[seed%4]
 	code = gen(seed, at, 6+int(seed%29))
@@ -1224,15 +1252,7 @@ func randomRun(pair *randomPair, seed uint64, gen func(seed, at uint64, count in
 			}
 			r.gpr[14] = seed >> 3 & 15
 			r.flags = 0x202 | seed>>1&0x8d5
-			rng := rand.New(rand.NewPCG(seed, 3))
-			for i := range r.ymm {
-				special(rng, r.ymm[i][:16])
-				// With AVX, the upper halves too, but in one program in
-				// four, which leaves them zero.
-				if SupportedISA&isaAVX != 0 && seed%4 != 1 {
-					special(rng, r.ymm[i][16:])
-				}
-			}
+			randomVectors(r, rand.New(rand.NewPCG(seed, 3)), seed)
 		}
 		ei, en := run(ci, 100000), run(cn, 100000)
 		if ei == illegal {
@@ -1262,10 +1282,13 @@ func randomRun(pair *randomPair, seed uint64, gen func(seed, at uint64, count in
 					diff += fmt.Sprintf("\n  %v: %#x, the interpreter's is %#x", x.Reg(int(x.RAX)+g), rn.gpr[g], ri.gpr[g])
 				}
 			}
-			for i := range ri.ymm {
-				if ri.ymm[i] != rn.ymm[i] {
-					diff += fmt.Sprintf("\n  ymm%d: %x, the interpreter's is %x", i, rn.ymm[i], ri.ymm[i])
+			for i := range ri.zmm {
+				if ri.zmm[i] != rn.zmm[i] {
+					diff += fmt.Sprintf("\n  zmm%d: %x, the interpreter's is %x", i, rn.zmm[i], ri.zmm[i])
 				}
+			}
+			if ri.k != rn.k {
+				diff += fmt.Sprintf("\n  k: %x, the interpreter's is %x", rn.k, ri.k)
 			}
 			return code, fmt.Sprintf("round %d: event %d, rip %#x flags %#x mxcsr %#x, the interpreter's are %#x %#x %#x%s",
 				round, ei, rn.rip, rn.flags, rn.mxcsr, ri.rip, ri.flags, ri.mxcsr, diff)

@@ -73,6 +73,7 @@ func flagEffects(i *x.Inst) (reads, writes, kills uint8) {
 		x.COMISD, x.UCOMISD, x.COMISS, x.UCOMISS,
 		x.VPTEST, x.VTESTPS, x.VTESTPD, x.VPCMPESTRI, x.VPCMPESTRM, x.VPCMPISTRI, x.VPCMPISTRM,
 		x.VCOMISD, x.VUCOMISD, x.VCOMISS, x.VUCOMISS,
+		x.KORTESTB, x.KORTESTW, x.KORTESTD, x.KORTESTQ, x.KTESTB, x.KTESTW, x.KTESTD, x.KTESTQ,
 		OpANDN, OpBEXTR, OpBZHI, OpBLSI, OpBLSMSK, OpBLSR:
 		return 0, fAll, fAll
 	case x.ADC, x.SBB:
@@ -129,10 +130,10 @@ func flagEffects(i *x.Inst) (reads, writes, kills uint8) {
 		}
 		return condFlags(byte(cc)), 0, 0
 	}
-	// What has an XMM or a YMM register and is not named above computes
-	// with vectors and leaves the flags alone.
+	// What has a vector or an opmask register and is not named above
+	// computes with vectors and leaves the flags alone.
 	for _, a := range i.Args {
-		if r, ok := a.(x.Reg); ok && (r >= x.X0 && r <= x.X15 || r >= x.Y0 && r <= x.Y15) {
+		if r, ok := a.(x.Reg); ok && (r >= x.X0 && r <= x.X31 || r >= x.Y0 && r <= x.Y31 || r >= x.Z0 && r <= x.Z31 || r >= x.K0 && r <= x.K7) {
 			return 0, 0, 0
 		}
 	}

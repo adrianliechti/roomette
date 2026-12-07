@@ -54,8 +54,15 @@ func TestCPUConformance(t *testing.T) {
 			if err != nil || index.RecordBytes != 40 || index.Seeds == 0 || len(want) != len(index.Forms)*index.Seeds*index.RecordBytes {
 				t.Fatalf("invalid hardware records: %d bytes, %v", len(want), err)
 			}
-			for _, tier := range []string{"interpreter", "translation-enabled"} {
+			tiers := []string{"interpreter", "translation-enabled"}
+			if arch == "amd64" {
+				// The same records from a guest offered x86-64-v4, whose
+				// tasks have the AVX-512 state as well.
+				tiers = append(tiers, "x86-64-v4")
+			}
+			for _, tier := range tiers {
 				t.Run(tier, func(t *testing.T) {
+					offer(t, tier == "x86-64-v4")
 					if tier == "interpreter" {
 						t.Setenv("ROOMETTE_NATIVE", "0")
 					} else {

@@ -5,6 +5,7 @@ import "golang.org/x/sys/cpu"
 func enter(code, st uintptr)
 func cpuid(leaf, sub uint32) (a, b, c, d uint32)
 func dotProbe(ps *[8]uint32, pd *[4]uint64)
+func rcp14Probe(in *[16]uint32, out *[32]uint32)
 
 // hostDotAsInterpreter reports whether the host's DPPS and DPPD choose the
 // NaN that the interpreter's do (dot): in every lane the first product's,
@@ -22,6 +23,31 @@ var hostDotAsInterpreter = func() bool {
 	dotProbe(&ps, &pd)
 	return ps[0] == 0x7fc00001 && ps[1] == 0x7fc00001 && ps[2] == 0x7fc00001 && ps[3] == 0x7fc00001 &&
 		pd[0] == 0x7ff8000000000001 && pd[1] == 0x7ff8000000000001
+}()
+
+// hostRcp14AsInterpreter reports whether the host's VRCP14 and VRSQRT14
+// give what the interpreter's do (reciprocal14), which has the tables of
+// Intel's processors: the manuals only bound their error. The translator
+// leaves the instructions to the interpreter on a host that differs.
+var hostRcp14AsInterpreter = func() bool {
+	if !cpu.X86.HasAVX512F {
+		return false
+	}
+	// Sixteen mantissas across the tables' intervals, and odd and even
+	// exponents.
+	var in [16]uint32
+	for j := range in {
+		in[j] = uint32(126+j%2)<<23 | uint32(j)*0x7ffff
+	}
+	var out [32]uint32
+	rcp14Probe(&in, &out)
+	c := &CPU{r: &registers{mxcsr: 0x1f80}}
+	for j, v := range in {
+		if c.reciprocal14(uint64(v), singleFormat, false) != uint64(out[j]) || c.reciprocal14(uint64(v), singleFormat, true) != uint64(out[16+j]) {
+			return false
+		}
+	}
+	return true
 }()
 
 // hostF16C reports whether the host converts between half and single

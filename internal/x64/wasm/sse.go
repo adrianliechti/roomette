@@ -23,14 +23,14 @@ func (t *xwtr) mxcsr() bool {
 		return false
 	}
 	if op == x.STMXCSR || op == x.VSTMXCSR {
-		t.lookup(4, w.Store)
+		t.lookupSplit(4, w.Store, t.splits(m, 4))
 		c.LocalGet(t.h)
 		c.LocalGet(xlRegs)
 		c.Mem(w.I32Load, 0, 2, xrMXCSR)
 		c.Mem(w.I32Store, 0, 0, 0)
 		return true
 	}
-	t.lookup(4, w.Load)
+	t.lookupSplit(4, w.Load, t.splits(m, 4))
 	v := t.Tmp(w.I32)
 	c.LocalGet(t.h)
 	c.Mem(w.I32Load, 0, 0, 0)
@@ -49,7 +49,48 @@ const (
 	xrYMM  = 448
 )
 
-func ymmOff(n int) uint32 { return xrYMM + 32*uint32(n) }
+// ymmOff is where the frame has vector register n: its XMM and YMM
+// registers are the lower parts of its ZMM register.
+func ymmOff(n int) uint32 { return xrYMM + 64*uint32(n) }
+
+// clearZMM zeros the upper half of ZMM register n, as an instruction of
+// VEX does that writes the register, where the guest may have AVX-512:
+// once in a block, until an instruction of EVEX writes the register, and
+// of a loop, the first time round only where the half is zeros wherever
+// it goes round (zclean).
+func (t *xwtr) clearZMM(n int) {
+	if x64.SupportedISA&x64.V4ISA == 0 {
+		return
+	}
+	c := &t.C
+	bit := uint32(1) << n
+	if t.zclean&bit != 0 {
+		return
+	}
+	// Of code that the instruction runs only at times, the half is not
+	// zeros after it.
+	top := c.Depth() == t.zdepth
+	again := top && t.Loop && t.zloop&^t.zsince&bit != 0
+	if again {
+		if t.zagain == 0 {
+			t.zagain = t.Local(w.I32) + 1
+		}
+		c.LocalGet(t.zagain - 1)
+		c.Op(w.I32Eqz)
+		c.If(w.Void)
+	}
+	for k := uint32(32); k < 64; k += 16 {
+		c.LocalGet(xlRegs)
+		c.V128Const([16]byte{})
+		c.V128Store(0, ymmOff(n)+k)
+	}
+	if again {
+		c.End()
+	}
+	if top {
+		t.zclean |= bit
+	}
+}
 
 // xmmOf says which XMM register a is.
 func xmmOf(a x.Arg) (int, bool) {
@@ -78,7 +119,7 @@ func (t *xwtr) vmem(m x.Mem, size int, access int, aligned bool) (uint32, bool) 
 		c.End()
 		c.LocalGet(t.va)
 	}
-	t.lookup(size, access)
+	t.lookupSplit(size, access, !aligned && t.splits(m, size))
 	h := t.Tmp(w.I32)
 	c.LocalGet(t.h)
 	c.LocalSet(h)

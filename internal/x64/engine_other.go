@@ -21,3 +21,7 @@ func (*engine) space(uint64, uint64)        {}
 func (*engine) run(*uint64, *uint32) uint64 { return 1 }
 
 func (*engine) flushSpace(base, pgd, start, end uint64) {}
+
+// hostV4ISA: no host but an x86-64 one with AVX-512 has guests offered
+// x86-64-v4 (SupportedISA).
+func hostV4ISA() uint64 { return 0 }

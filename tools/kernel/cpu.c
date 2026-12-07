@@ -5,17 +5,20 @@
 #include <stddef.h>
 
 /* Stop the build if the Linux register frame or CPU ABI changes. */
-_Static_assert(KW_ABI_VERSION == 6 && sizeof(struct kw_regs) == 800 &&
+_Static_assert(KW_ABI_VERSION == 7 && sizeof(struct kw_regs) == 848 &&
                offsetof(struct kw_regs, pc) == 256 &&
                offsetof(struct kw_regs, pstate) == 276 &&
                offsetof(struct kw_regs, v) == 288 &&
+               offsetof(struct kw_regs, p) == 800 &&
+               offsetof(struct kw_regs, ffr) == 832 &&
                offsetof(struct kw_cpu, ev) == 40 &&
                sizeof(struct kw_cpu) <= KW_CPU_SIZE, "incompatible host CPU ABI");
 _Static_assert(offsetof(struct kw_x64_regs, rip) == 128 &&
                offsetof(struct kw_x64_regs, fs_base) == 152 &&
                offsetof(struct kw_x64_regs, mxcsr) == 284 &&
-               offsetof(struct kw_x64_regs, ymm) == 448 &&
-               sizeof(struct kw_x64_regs) == 992, "incompatible x86 frame");
+               offsetof(struct kw_x64_regs, zmm) == 448 &&
+               offsetof(struct kw_x64_regs, k) == 2496 &&
+               sizeof(struct kw_x64_regs) == 2624, "incompatible x86 frame");
 
 /* The kernel's linker script ends the initial stack at __start_init_stack +
  * THREAD_SIZE (INIT_TASK_DATA), and wasm-ld defines a symbol of the script
@@ -42,7 +45,7 @@ IMPORT(cpu_x64_load_segment) uint64_t cpu_x64_load_segment(struct kw_x64_regs *,
 	 KW_ISA_DOTPROD | KW_ISA_FHM | KW_ISA_JSCVT | KW_ISA_FCMA |               \
 	 KW_ISA_LRCPC | KW_ISA_LRCPC2 | KW_ISA_DPB | KW_ISA_DPB2 | KW_ISA_FLAGM | \
 	 KW_ISA_FLAGM2 | KW_ISA_FRINTTS | KW_ISA_LSE2 | KW_ISA_DIT | KW_ISA_SB |  \
-	 KW_ISA_PAUTH | KW_ISA_BF16 | KW_ISA_AFP)
+	 KW_ISA_PAUTH | KW_ISA_BF16 | KW_ISA_AFP | KW_ISA_SVE)
 static uint64_t isa_supported;
 
 void kw_cpu_init(struct kw_cpu *cpu)

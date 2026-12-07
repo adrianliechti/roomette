@@ -25,8 +25,12 @@ func (a *ISA) Guard() int32  { return -1 }
 func (a *ISA) Align() uint64 { return 4 }
 
 // Data are the S-boxes of AES, which translated code finds at
-// wasm.DataAt and 256 bytes on.
-func (a *ISA) Data() []byte { return append(a64.AESSbox[:], a64.AESInvSbox[:]...) }
+// wasm.DataAt and 256 bytes on, and after them the room that an access
+// that crosses into the next page goes through (scratchAt).
+func (a *ISA) Data() []byte {
+	d := append(a64.AESSbox[:], a64.AESInvSbox[:]...)
+	return append(d, make([]byte, scratchN)...)
+}
 
 var _ wasm.ISA = (*ISA)(nil)
 
@@ -34,7 +38,8 @@ func (a *ISA) ExecPage(pc uint64) []byte { return a.ref.UserPage(pc, a64.AccExec
 
 func (a *ISA) SetFeatures(f wasm.Features) { a.feat = f }
 
-func (a *ISA) Translate(page []byte, off uint64) (wasm.Func, int, []uint64) {
+// Translate makes blocks that end in their page.
+func (a *ISA) Translate(page []byte, off uint64, _ func() []byte) (wasm.Func, int, []uint64) {
 	return translate(page, off, a.ref.ISA(), 0, a.feat)
 }
 

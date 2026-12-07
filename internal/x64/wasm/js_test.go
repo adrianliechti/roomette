@@ -764,7 +764,11 @@ var xtFloats = []float64{0, math.Copysign(0, -1), 1, -1, 1, 0.5, -2.5, 1e300, ma
 	math.Float64frombits(0x7ff0000000000001), 0x1p-1030, 0x1p-130, 0x1p-1022, 0x1p-126, math.MaxFloat64}
 
 func xRandomImage(r *rand.Rand, code []byte) []byte {
-	m := newXMachine()
+	return xRandomImageOn(r, newXMachine(), code)
+}
+
+// xRandomImageOn is xRandomImage of machine m, which may have more pages.
+func xRandomImageOn(r *rand.Rand, m *xmachine, code []byte) []byte {
 	m.code(append(code, 0x0f, 0x05)) // SYSCALL
 	for i := range 16 {
 		v := r.Uint64()
@@ -781,13 +785,17 @@ func xRandomImage(r *rand.Rand, code []byte) []byte {
 	le.PutUint64(m.RAM[xtRegs+xrFS:], xtData+0x400)
 	le.PutUint64(m.RAM[xtRegs+xrXCR0:], 7)
 	le.PutUint32(m.RAM[xtRegs+284:], 0x1f80) // MXCSR
-	r.Read(m.RAM[xtRegs+xrYMM:][:512])
+	// The YMM registers, the low halves of the ZMM registers, whose upper
+	// halves stay zeros without AVX-512.
+	for k := range 16 {
+		r.Read(m.RAM[xtRegs+ymmOff(k):][:32])
+	}
 	// XMM0 to XMM7 have numbers, single or double, in their lanes; MXCSR
 	// is now and then not the default, or has flags.
 	for k := range 8 {
 		single := r.Intn(2) == 0
 		for e := range 4 {
-			at := xtRegs + xrYMM + 32*k + 4*e
+			at := xtRegs + ymmOff(k) + 4*uint32(e)
 			f := xtFloats[r.Intn(len(xtFloats))]
 			if r.Intn(3) == 0 {
 				f = (2*r.Float64() - 1) * math.Ldexp(1, r.Intn(60)-30)
@@ -953,7 +961,7 @@ func TestWasmValidAnyBytes(t *testing.T) {
 		r.Read(page)
 		var funcs []wasm.Func
 		for off := range uint64(4096) {
-			if f, n, _ := translate(cpu, page, off, xtFeatures); n > 0 {
+			if f, n, _ := translate(cpu, page, off, nil, xtFeatures); n > 0 {
 				funcs = append(funcs, f)
 			}
 			if len(funcs) == 64 || off == 4095 && len(funcs) > 0 {

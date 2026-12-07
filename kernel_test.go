@@ -108,11 +108,19 @@ func TestKernelPanic(t *testing.T) {
 	defer cancel()
 	var output bytes.Buffer
 	err := Run(ctx, Config{Kernel: Bundle, Console: &output, InitFiles: map[string][]byte{"init": []byte("#!/bin/busybox sh\nexit 3\n")}})
-	if err == nil || ctx.Err() != nil || !strings.Contains(err.Error(), "guest exited with code") {
+	var exit *ExitError
+	if !errors.As(err, &exit) || exit.Code != ExitPanic || ctx.Err() != nil {
 		t.Fatalf("a panic ended the run with %v\n%s", err, output.String())
 	}
 	if !strings.Contains(output.String(), "Attempted to kill init") {
 		t.Fatalf("the console does not say why:\n%s", output.String())
+	}
+	// A guest that halts or restarts says so with its error too.
+	for command, code := range map[string]int{"halt": ExitHalt, "reboot": ExitRestart} {
+		err := Run(ctx, Config{Kernel: Bundle, InitFiles: map[string][]byte{"init": []byte("#!/bin/busybox sh\nexec /bin/busybox " + command + " -f\n")}})
+		if !errors.As(err, &exit) || exit.Code != code {
+			t.Errorf("%s -f ended the run with %v, want code %d", command, err, code)
+		}
 	}
 }
 

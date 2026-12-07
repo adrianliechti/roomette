@@ -54,7 +54,7 @@ func main() {
 hello from Linux 7.3.7+ aarch64
 ```
 
-`Run` blocks until the guest powers off or the context is cancelled. It returns an error if the guest halts instead, which is how a guest reports failure.
+`Run` blocks until the guest powers off or the context is cancelled. If the guest ends another way it returns an `*ExitError`, whose `Code` says how: `ExitHalt` when it halts, which is how a guest reports failure, `ExitRestart` when it restarts, and `ExitPanic` when its kernel panics.
 
 | Field | Purpose |
 | --- | --- |
@@ -64,9 +64,11 @@ hello from Linux 7.3.7+ aarch64
 | `ConsoleInput` | Optional. What the guest's programs read from the console, as if typed at a terminal; it waits until the guest runs its first program. `Console` is never read from. |
 | `Disks` | Files attached as block devices `/dev/vda`, `/dev/vdb` and so on. |
 | `Network` | An optional private network from `NewNetwork`: the guest's `eth0`. |
+| `Certificates` | Optional. Certificate authorities (`[]*x509.Certificate`) for the guest to trust besides its distribution's. `HostCertificates()` gives those that the host trusts, such as a company's root for a proxy that inspects TLS. See [Proxies and certificates](#proxies-and-certificates). |
 | `Sockets` | The guest's `AF_VSOCK` sockets, from `vsock.New`: streams between guest programs and this process with no network between them. See [Sockets](#sockets). |
 | `Shares` | File systems of the host, such as a directory, that the guest mounts with `mount -t virtiofs`. See [Shared directories](#shared-directories). |
 | `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 128 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory, and those that it frees go back to the host within seconds. The kernel touches about 1.5 % of them when it boots, for its record of every page: 2 GiB and a second for a guest of 128 GiB. |
+| `Balloon` | Optional. How the host asks a running guest for memory that it still uses, such as its page cache: `Balloon.Reclaim` takes what the guest can spare and lets it have the memory back as it needs it; `Ask` and `Given` ask for an amount and say how much the guest gave. |
 | `CPUs` | How many CPUs the guest has, from 1 to 16. 0 means 1. Each one is a thread of the host, and guest programs run on all of them at once. See [the limitations](#limitations) for what takes turns instead. |
 
 There are three places to hook into the boot:
@@ -86,7 +88,7 @@ Run one with `go run ./examples/hello`. Each takes `-memory`, the guest's memory
 | [network](examples/network) | A host service that the guest calls, and a guest port published on the host. |
 | [sockets](examples/sockets) | The same two directions over `AF_VSOCK` sockets, with no network in the guest. |
 | [share](examples/share) | A directory of the host, mounted in the guest. |
-| [debian](examples/debian) | Debian with a persistent disk, running a command. |
+| [debian](examples/debian) | Debian with a persistent disk, running a command with the host's proxy servers and certificate authorities. |
 | [bench](examples/bench) | Fixed CPU, process switch, memory and disk workloads, timed. |
 | [browser](examples/browser) | The base shell in a web page: the browser's WebAssembly engine runs the kernel and the guest's code (Chrome or Edge, for JSPI). |
 
@@ -101,9 +103,10 @@ The bundled kernel runs little-endian Linux ELF64 programs. Linux reads the mach
 
 | Guest executable | ARM64 host | x86-64 host |
 | --- | --- | --- |
-| AArch64 Linux (`linux/arm64`), ARMv8.0 up to what Docker's Linux VM offers on Apple silicon | Translated | Translated |
+| AArch64 Linux (`linux/arm64`), ARMv8.0 up to what Docker's Linux VM offers on Apple silicon, and SVE | Translated | Translated |
 | x86-64 Linux (`linux/amd64`), baseline, v2 or v3 | Translated | Translated |
-| x86-64-v4 (AVX-512); AArch64 with SVE, SME or MTE | Unsupported | Unsupported |
+| x86-64-v4 (AVX-512) | Unsupported | Translated where the host's processor has AVX-512 |
+| AArch64 with SVE2, SME or MTE | Unsupported | Unsupported |
 | 32-bit Arm, i386, RISC-V and other Linux targets | Unsupported | Unsupported |
 | Mach-O, PE, or a standalone Wasm/WASI program | Unsupported | Unsupported |
 
@@ -111,23 +114,48 @@ Run `file ./app` on the host to see a program's format and target. A static ELF 
 
 **AArch64 guests** see the features that Docker's Linux VM reports on Apple silicon, in `/proc/cpuinfo` and `AT_HWCAP` alike: AES, PMULL, SHA1, SHA2, SHA3, SHA512, CRC32, LSE and LSE2, RDM, DotProd, FP16 and FHM, BF16, FCMA, JSCVT, FRINT32/64, LRCPC and LRCPC2, FlagM and FlagM2, DPB and DPB2, DIT, SB, pointer authentication and AFP. Pointer authentication uses an implementation-defined algorithm whose PAC is zero: a signed pointer looks unsigned, and a failed authentication leaves a pointer that faults where Apple's processors trap.
 
-**x86-64 guests** see x86-64-v3 by default: v2 (CX16, LAHF/SAHF, POPCNT, SSE3, SSSE3, SSE4.1, SSE4.2) plus AVX, AVX2, FMA, F16C, BMI1, BMI2, LZCNT, MOVBE and XSAVE with 256-bit state. `ROOMETTE_X64_V3=0` offers v2 and only the scalar v3 extensions. Guests see the same features on either host.
+They see SVE too, with vectors of 128 bits (`sve`, and `svebf16` with BF16): signal frames with an SVE record, `PR_SVE_SET_VL` and `PR_SVE_GET_VL`, and `NT_ARM_SVE` for `ptrace`, as on arm64. Every translator runs SVE with the host's 128-bit vectors (AdvSIMD on ARM64 hosts, which Apple's processors need, SSE or AVX on x86-64 hosts, SIMD128 in a browser) and predicates as masks of bytes, so a program built for SVE runs about as fast as its AdvSIMD build. glibc picks its SVE `memcpy`, `memmove` and `memset` then, which are as fast as the others. Gathers and scatters, the loads and stores of 2 to 4 vectors, half precision and a few rarer instructions run on the interpreter.
+
+**x86-64 guests** see x86-64-v3: v2 (CX16, LAHF/SAHF, POPCNT, SSE3, SSSE3, SSE4.1, SSE4.2) plus AVX, AVX2, FMA, F16C, BMI1, BMI2, LZCNT, MOVBE and XSAVE with 256-bit state. On an x86-64 host whose processor has AVX-512 they see x86-64-v4 as well: AVX-512 F, DQ, CD, BW and VL, with ZMM0-31 and the opmask registers in XSAVE, signal frames and `ptrace`, and `avx512f`, `avx512dq`, `avx512cd`, `avx512bw` and `avx512vl` in `/proc/cpuinfo`. The host decides; there is no setting. AArch64 guests see the same features on every host.
+
+x86-64-v4 is offered only there because only there it costs nothing. Translated code then runs a guest's AVX-512 as the guest wrote it, and glibc's EVEX string functions, which glibc picks for every program once it sees AVX512VL and AVX512BW, compare with its AVX2 ones as they do on the processor itself: its EVEX `memcpy` takes 5 % longer there, its `strlen` and `memchr` 2 % and 6 % less. On a host without AVX-512, translated code would compute the opmasks with AVX2, and those functions would take up to a sixth longer than the AVX2 ones that a v3 guest gets, for programs that gain nothing from v4. The translators for such hosts are in the tree and tested (AVX2 on x86-64 hosts, AdvSIMD on ARM64 hosts, WebAssembly's 128-bit SIMD in a browser), but no guest is offered v4 on them. A program built for v4 runs faster or slower as it does natively: its `dot` takes 266 ms on the Xeon itself, against 160 ms for v3's. Small C programs built for v3 and for v4, on the engine alone, in milliseconds on a 4-core Intel Xeon (Emerald Rapids), the best of 13 runs; the last two columns are what a host without AVX-512 would pay, measured with the Xeon's left unused (`memcpy`, `strlen` and `memchr` are glibc's):
+
+| Workload | v3 program, v3 guest | v3 program, v4 guest | v4 program, v4 guest | v3 program, v4 guest, no AVX-512 on the host | v4 program, v4 guest, no AVX-512 on the host |
+| --- | --: | --: | --: | --: | --: |
+| `dot` | 171 | 170 | 273 | 171 | 173 |
+| `saxpy` | 98 | 98 | 60 | 101 | 64 |
+| `isum` | 152 | 151 | 65 | 170 | 148 |
+| `histogram` | 172 | 162 | 162 | 158 | 158 |
+| `matmul` | 20 | 20 | 17 | 21 | 18 |
+| `memcpy` | 201 | 210 | 220 | 216 | 288 |
+| `strlen` | 74 | 73 | 74 | 86 | 87 |
+| `memchr` | 72 | 71 | 69 | 75 | 77 |
+| `memchr` | 72 | 74 | 76 | 70 | 73 |
 
 ## Networking
 
-`NewNetwork` gives the guest a user-mode network with DHCP, DNS and outbound access through the host. The guest is `192.168.127.2` (`GuestIP`) and the host side is the gateway `192.168.127.1` (`GatewayIP`).
+`NewNetwork` gives the guest a user-mode network with DHCP, DNS and outbound access through the host, over IPv4 and IPv6. The guest is `192.168.127.2` (`GuestIP`) and `fd4f:8024:e668::2` (`GuestIPv6`), and the host side is the gateway `192.168.127.1` (`GatewayIP`) and `fd4f:8024:e668::1` (`GatewayIPv6`). The IPv6 network is a unique local one (RFC 4193) of its own.
 
-The guest's address, its route and its name server are on the kernel's command line, in the kernel's own form (`ip=`), and the boot layer's `/usr/lib/kw/rc` sets them in a few milliseconds: there is no DHCP at a start. A guest with an init of its own sets them itself, or asks: the network answers DHCP with the same address.
+The guest's addresses, its routes and its name server are on the kernel's command line, and the boot layer's `/usr/lib/kw/rc` sets them in a few milliseconds: there is no DHCP at a start. IPv4's are in the kernel's own form (`ip=ADDRESS::GATEWAY:NETMASK:HOSTNAME:DEVICE:off:DNS`), IPv6's in that of dracut and systemd's network generator (`ip=[ADDRESS]::[GATEWAY]:64:HOSTNAME:DEVICE:off`). A guest with an init of its own sets them itself, or asks for IPv4's: the network answers DHCP with the same address. It sends no IPv6 router advertisements.
 
 - `Listen(port)` opens a TCP listener on the gateway that only this guest can reach.
-- `ListenAt("192.0.2.1", 80)` opens one at any address outside the guest's subnet, which the guest reaches through the gateway. Several addresses can serve the same port.
+- `ListenAt("192.0.2.1", 80)` opens one at any address outside the guest's subnet, which the guest reaches through the gateway, or at `GatewayIPv6`. Several addresses can serve the same port.
 - `Publish("tcp", "127.0.0.1:8080", 80)` forwards a host TCP or UDP address to a guest port.
 - `Dial(ctx, 80)` connects to a guest port from this process, without opening a host port.
-- The guest reaches the host's loopback at `192.168.127.254` (`HostIP`), which its DNS also resolves for `host.containers.internal` and `host.docker.internal`. Anything listening on the host's loopback is therefore reachable from the guest.
+- The guest reaches the host's loopback at `192.168.127.254` (`HostIP`) and `fd4f:8024:e668::fe` (`HostIPv6`). Its DNS resolves `host.containers.internal` and `host.docker.internal` to the IPv4 address. Anything listening on the host's loopback is therefore reachable from the guest: a TCP connection to either address reaches a service on `127.0.0.1` or on `::1`, whichever takes it, so it works on a host without IPv6 too. UDP goes to the loopback of the same family.
+- The guest's connections to other addresses are the host's, over IPv4 or IPv6 as the guest chose; a host without IPv6 refuses those at once, datagrams too. Link-local addresses and the addresses of a cloud's metadata service are not the guest's to reach. Pings over IPv6 reach the gateway's and the host's addresses only.
 
-The network is a TCP/IP stack in this process, gVisor's, and the guest's Ethernet device is its only link: a packet goes from the guest's memory into the stack and back with nothing between. The device is standard virtio-net. Neither side computes or verifies checksums, which a packet that never leaves the process's memory does not need, and TCP segments are as large as the window allows in both directions instead of the MTU. On a 4-core x86-64 host a guest with one CPU downloads at about 1.2 GiB/s and uploads at about 550 MiB/s, from and to a server on the host's loopback as well as a listener on the gateway. The network is IPv4.
+The network is a TCP/IP stack in this process, gVisor's, and the guest's Ethernet device is its only link: a packet goes from the guest's memory into the stack and back with nothing between. The device is standard virtio-net. Neither side verifies checksums, which a packet that never leaves the process's memory does not need, and neither computes those of TCP's large segments, which are as long as the window allows in both directions instead of the MTU. The gateway computes the checksums of the other packets that it sends: the guest's kernel takes no UDP datagram over IPv6 without one. On a 4-core x86-64 host a guest with one CPU downloads at about 1.2 GiB/s and uploads at about 550 MiB/s, from and to a server on the host's loopback as well as a listener on the gateway, over IPv4 and IPv6 alike.
 
 The network stack logs through logrus at info level. Call `logrus.SetLevel(logrus.WarnLevel)` to quiet it.
+
+### Proxies and certificates
+
+A guest behind a company's proxy needs the host's proxy servers and the certificate authority that the proxy signs with when it inspects TLS.
+
+- `Proxies(os.Environ())` gives the host's proxy servers as environment variables for the guest's programs: `http_proxy`, `https_proxy`, `ftp_proxy`, `all_proxy` and `no_proxy`, in lower and upper case. They are the environment's, or where it sets none, the proxy servers of macOS's or Windows' network settings; an automatic configuration (PAC) is not read. A proxy on the host's loopback, such as one that signs in to the company's, is reached at `HostIP`. `no_proxy` adds `localhost` and the guest's, the gateway's and the host's addresses and names to the host's list.
+- `HostCertificates()` gives the certificate authorities that the host trusts for TLS servers: on Linux and the BSDs the files that Go's `crypto/x509` reads, so `SSL_CERT_FILE` and `SSL_CERT_DIR` where they are set; on macOS the system's roots and the authorities in the System and login keychains that the system trusts; on Windows the `ROOT` stores of the user and the machine, with group policy's and the enterprise's, less what a `Disallowed` store holds. Expired ones are left out.
+- `Config.Certificates` puts certificates into the guest's trust store. Before the distribution's init starts, the boot layer's `/usr/lib/kw/rc` copies them where the distribution keeps those that an administrator adds, as `roomette-*.crt`, and runs `update-ca-certificates` (Debian, Ubuntu, Alpine, openSUSE) or `update-ca-trust` (Fedora, RHEL, Arch). A distribution without either program gets them at the end of its bundle instead, such as Alpine's `ca-certificates-bundle`, between two lines of their own: what else the bundle has stays as it is. It happens only when they changed since the last start of a root whose changes the data disk keeps, and is undone when the host gives none. Programs that bring a bundle of their own, such as Node.js, do not read the distribution's.
 
 ## Sockets
 
@@ -237,7 +265,7 @@ A disk is a standard virtio-blk device with a queue for each guest CPU. Each dis
 | Layer | What Roomette does |
 | --- | --- |
 | Kernel execution | [`internal/kernel`](internal/kernel) compiles the kernel's WebAssembly to native code, provides linear memory, switches kernel stacks and implements the host calls for clocks, the boot console and the devices. |
-| Virtio devices | Every device is a standard virtio device, which the kernel's stock drivers serve: the console (virtio-console), disks (virtio-blk), the network (virtio-net), sockets (virtio-vsock), shares (virtio-fs) and the balloon through which the guest gives back the memory that it frees (virtio-balloon, free page reporting). They are virtio-mmio devices, whose registers the kernel reads and writes through two host calls, and [`internal/virtio`](internal/virtio) is the host's side: the registers, and the queues, which are rings in the guest's memory that the devices read and fill in place. Every guest CPU calls the host for a device, and is interrupted for what the device did for it; what a device does by itself, such as taking a packet for the guest, it brings to the CPU that it last heard from. The network's stack is gVisor's, with the DNS, DHCP and forwarding services of gvisor-tap-vsock. |
+| Virtio devices | Every device is a standard virtio device, which the kernel's stock drivers serve: the console (virtio-console), disks (virtio-blk), the network (virtio-net), sockets (virtio-vsock), shares (virtio-fs), random numbers for `/dev/hwrng` and the kernel's entropy (virtio-rng), and the balloon through which the guest gives back the memory that it frees (free page reporting) and the host asks for memory that it uses (inflation; virtio-balloon). They are virtio-mmio devices, whose registers the kernel reads and writes through two host calls, and [`internal/virtio`](internal/virtio) is the host's side: the registers, and the queues, which are rings in the guest's memory that the devices read and fill in place. Every guest CPU calls the host for a device, and is interrupted for what the device did for it; what a device does by itself, such as taking a packet for the guest, it brings to the CPU that it last heard from. The network's stack is gVisor's, with the DNS, DHCP and forwarding services of gvisor-tap-vsock. |
 | Guest CPUs | [`internal/a64`](internal/a64) and [`internal/x64`](internal/x64) translate AArch64 and x86-64 user code to ARM64 or x86-64 host code. Each has a Go interpreter for whatever its translators hand back. Both reach the guest's memory through the kernel's page tables with [`internal/mmu`](internal/mmu). In a browser, their `wasm` subpackages translate to WebAssembly instead, for the runtime in [`internal/wasm`](internal/wasm). |
 | User MMU | Roomette walks each address space's four-level page tables, checks user permissions, caches translations and reports faults. Linux owns the tables, maps pages, does copy-on-write and handles the faults. |
 | Linux and boot | [`tools/kernel`](tools/kernel) holds the `arch/wasm` port and other Linux patches, the CPU ABI and adapter, the initramfs, the disk template and the bundle writer. Upstream Linux supplies system calls, processes, signals, scheduling, file systems and TCP/IP. |
@@ -245,7 +273,7 @@ A disk is a standard virtio-blk device with a queue for each guest CPU. Each dis
 ### Where the code is
 
 ```
-roomette            Run and its configuration; the disks (blk.go), the network (net.go), the balloon
+roomette            Run and its configuration; the disks (blk.go), the network (net.go), the balloon, entropy (rng.go)
 vsock/              the guest's AF_VSOCK sockets: the virtio-vsock device, listeners and streams
 virtiofs/           shares: the virtio-fs device, its FUSE server, and a directory of the host
 zdisk/              a disk image kept compressed on the host; cmd/zdisk compresses one
@@ -279,7 +307,7 @@ The compiler covers what the kernel uses and nothing more: one memory, one table
 Linux hands the user register frame, page tables and an instruction budget to the host through `cpu_run` (AArch64) or `cpu_x64_run` (x86-64). Both guest architectures share one design:
 
 - Translation is per physical page and independent of the virtual address, so every process that maps a library runs the same translation.
-- A load or store looks its guest page up in a table. Accesses within one block through an unchanged base register, such as a stack frame or one structure's fields, share a single lookup.
+- A load or store looks its guest page up in a table. Accesses within one block through an unchanged base register, such as a stack frame or one structure's fields, share a single lookup. One that reaches into a second page leaves translated code, and the engine makes it from Go if it is a plain load, store or move, such as the unaligned vector loads of `memcpy`, and the interpreter otherwise.
 - Each CPU's translators keep their tables of the seven address spaces that ran there before the one that runs: the pages that they found to load from, where they found code, and their cache of block entry points. The kernel counts the flushes of each address space and tells them on every switch whether they may take that back: two programs that take turns, such as the two ends of a pipe or a database server and its clients, do not look up their pages and their code again after every turn, and a switch copies nothing.
 - Branches within a page jump straight to their target's translation. Calls, returns and cross-page branches go through a cache of block entry points, and a block that runs into an existing one jumps there instead of translating it twice.
 - Self-modifying and JIT-compiled code works. After the first store into a page with translated code, the guest writes freely; the next time code runs from that page, only the blocks whose bytes changed are retranslated. `ic ivau` and the kernel's own code writes trigger the same check.
@@ -290,13 +318,13 @@ Linux hands the user register frame, page tables and an instruction budget to th
 
 **AArch64 on x86-64 hosts** rewrites every instruction. x0–x4, x8, x19 and the stack pointer live in host registers and the flags in x86 flags. Scalar floating point runs on SSE2 while FPCR is zero, and a result the two architectures could disagree on goes to the interpreter. AdvSIMD has translations for what C libraries, checksums and a Java virtual machine use most; SHA-256 and AES use the processor's instructions, while SHA-512, SHA-3 and CRC-32 use general registers and carry-less multiplication.
 
-**x86-64 on x86-64 hosts** runs most instructions as the guest wrote them, re-encoded with host registers and host addresses. RAX, RCX, RDX, RBX, RBP, RSI, RDI and R10 stay in their own registers and RSP, R12 and R13 in others. XMM and YMM registers are the host's, so AVX, AVX2, FMA and F16C run natively, except gathers, masked moves and instructions the host lacks. Guest flags stay in host flags, saved around lookups only where something still reads them. Divisions run natively after a check that they cannot trap, and repeated MOVS and STOS within their pages run as the host's string instructions.
+**x86-64 on x86-64 hosts** runs most instructions as the guest wrote them, re-encoded with host registers and host addresses. RAX, RCX, RDX, RBX, RBP, RSI, RDI and R10 stay in their own registers and RSP, R12 and R13 in others. XMM and YMM registers are the host's, so AVX, AVX2, FMA and F16C run natively, except gathers, masked moves and instructions the host lacks. With AVX-512 on both sides ZMM0-31 and the opmask registers are the host's too, and EVEX instructions run as the guest wrote them, except gathers, scatters, VRCP14 and VRSQRT14 where the host's approximations are not the interpreter's, and masked accesses that reach a page that is not there. Without AVX-512 on the host, the low halves of ZMM0-15 are the host's YMM registers, a 512-bit operation is two of 256 bits and an opmask a blend; what a block needs of the upper halves and of ZMM16-31 it holds in YMM registers that its instructions leave free, from block to block around a loop. Guest flags stay in host flags, saved around lookups only where something still reads them. Divisions run natively after a check that they cannot trap, and repeated MOVS and STOS within their pages run as the host's string instructions.
 
-**x86-64 on ARM64 hosts** keeps all sixteen general registers in X0–X15 and the XMM registers in V0–V15. N, Z and V map to SF, ZF and OF, and C to inverted CF, so every x86 condition is one ARM64 condition; each instruction computes only the flags something reads. SSE floating point uses FPCR's alternate handling where available (ARMv8.7, Apple M2 and later) to match x86 NaN and min/max behaviour. AVX and AVX2 become AdvSIMD on two 128-bit halves, FMA becomes FMADD/FMLA, and BMI and MOVBE become their ARM64 equivalents. SSE4.2 string compares, which glibc uses for `strcmp`, `strspn` and `strcspn`, are AdvSIMD code for every mode. Long 64-bit divisions run in a flag-preserving stub. Processors without the ARMv8.4/8.5 flag instructions run the same translations with a few more instructions.
+**x86-64 on ARM64 hosts** keeps all sixteen general registers in X0–X15 and the XMM registers in V0–V15. N, Z and V map to SF, ZF and OF, and C to inverted CF, so every x86 condition is one ARM64 condition; each instruction computes only the flags something reads. SSE floating point uses FPCR's alternate handling where available (ARMv8.7, Apple M2 and later) to match x86 NaN and min/max behaviour. AVX and AVX2 become AdvSIMD on two 128-bit halves and AVX-512 on four, with opmasks as masks of bytes, FMA becomes FMADD/FMLA, and BMI and MOVBE become their ARM64 equivalents. SSE4.2 string compares, which glibc uses for `strcmp`, `strspn` and `strcspn`, are AdvSIMD code for every mode. Long 64-bit divisions run in a flag-preserving stub. Processors without the ARMv8.4/8.5 flag instructions run the same translations with a few more instructions.
 
-**In a browser** ([examples/browser](examples/browser)), [`internal/a64/wasm`](internal/a64/wasm) and [`internal/x64/wasm`](internal/x64/wasm) translate the architectures' blocks to WebAssembly modules that the browser compiles, with the format, the block builder and the runtime of [`internal/wasm`](internal/wasm). They use the kernel's memory directly, keep guest registers in locals, and turn a compare and the branch that reads its flags into one comparison. A runtime module per architecture dispatches between blocks through a jump cache and fills a table of guest pages from the page tables, so the Go interpreters, compiled to WebAssembly and working on a copy of the kernel's memory, see only code that is cold, faults, and the instructions without a translation: x87, MMX and system instructions, and rare forms of the others (`WT_COVERAGE=1`, below, lists them).
+**In a browser** ([examples/browser](examples/browser)), [`internal/a64/wasm`](internal/a64/wasm) and [`internal/x64/wasm`](internal/x64/wasm) translate the architectures' blocks to WebAssembly modules that the browser compiles, with the format, the block builder and the runtime of [`internal/wasm`](internal/wasm). They use the kernel's memory directly, keep guest registers in locals, and turn a compare and the branch that reads its flags into one comparison. A runtime module per architecture dispatches between blocks through a jump cache and fills a table of guest pages from the page tables, so the Go interpreters, compiled to WebAssembly and working on a copy of the kernel's memory, see only code that is cold, faults, and the instructions without a translation: x87, MMX and system instructions, and rare forms of the others (`WT_COVERAGE=1`, below, lists them). A ZMM register is four `v128` locals and an opmask an `i64` one. An x86-64 block goes on into the next page where an instruction or a loop reaches into it, and is dropped when that page changes or the guest maps another there. Most loads and stores that cross into the next page stay in the translation, which looks up both pages before it copies either part: AArch64 code copies the parts itself, and x86-64 code, whose operands may be 64 bytes and both read and written, has the runtime copy them into a scratch area of the register frame and back.
 
-Faults, cross-page accesses and anything without a translation go back to the interpreter at the original instruction, with registers and flags exactly as the guest's processor would have left them. The interpreters raise SSE exceptions as an AMD EPYC does, masked or not, and implement every x86-64-v3 instruction.
+Faults, the cross-page accesses that the translators leave, and anything without a translation go back to the interpreter at the original instruction, with registers and flags exactly as the guest's processor would have left them. The interpreters raise SSE exceptions as an AMD EPYC does, masked or not, and implement every x86-64-v3 and x86-64-v4 instruction.
 
 ### Correctness
 
@@ -304,9 +332,10 @@ Both CPUs are checked against real hardware:
 
 - `go test -run TestCPUConformance -v .` compares both execution modes with records from native ARM64 and x86-64 Linux. `python3 tools/cpu/generate.py` reports dedicated forms and missing mnemonic families. [Conformance suite](tools/cpu)
 - The VEX decoder was checked against GNU objdump, LLVM and an AMD EPYC. AVX, FMA and F16C floating point agree with the EPYC in results, MXCSR flags and signals, including special values, every rounding mode, DAZ and FTZ.
+- The EVEX decoder was checked against GNU objdump, LLVM and an Intel Xeon (Emerald Rapids) on 258,960 encodings: which of them fault, and what the others are. Random AVX-512 instructions, with opmasks, zeroing, broadcasts, embedded rounding and at each vector length, agree with the Xeon in results, MXCSR flags and faults, interpreted and translated: `go test -run TestEVEXGolden ./internal/x64`.
 - AArch64 floating-point extensions were checked against an Apple M4.
 - Random differential tests compare both translators with the interpreter, and random programs with the hardware.
-- `TestCPULevels` runs a program built for each CPU level and compares its output with what an AMD EPYC and an Apple M4 printed.
+- `TestCPULevels` runs a program built for each CPU level and compares its output with what an AMD EPYC, an Intel Xeon and an Apple M4 printed.
 - `TestNative` compares an interpreted boot with a translated one.
 
 ## Environment variables
@@ -315,7 +344,6 @@ Both CPUs are checked against real hardware:
 | --- | --- |
 | `ROOMETTE_NATIVE=0` | Run all guest user code in the Go interpreters. |
 | `ROOMETTE_X64_NATIVE=0` | Interpret x86-64 code while still translating AArch64 code. |
-| `ROOMETTE_X64_V3=0` | Offer x86-64 guests v2 and the scalar v3 extensions only. |
 | `ROOMETTE_NATIVE_CODE=<MiB>` | Code cache size. The defaults are 96 MiB for AArch64 guests, and for x86-64 guests 120 MiB on ARM64 hosts and 256 MiB on x86-64 hosts. The x86-64 cache is mapped when the first x86-64 program runs. |
 | `ROOMETTE_NATIVE_STATS=1` | Print what was translated and handed back, by instruction kind (`2`: by instruction), and time the run: translated code, translation, the kernel and each host call, with per-disk I/O. On macOS trust these over a CPU profile, which overcounts code that enters the kernel often. |
 | `ROOMETTE_A64_TESTS=<dir>` | Directory of the upstream static AArch64 instruction-test programs, for `TestNativeInstructions`. |
@@ -335,7 +363,7 @@ The kernel command line takes `kw.isa=` and `kw.x86isa=` to offer guests fewer f
 - A share serves a request on the guest CPU that makes it, and that CPU waits for the host's file system: a directory on a slow drive holds it for as long.
 - A system call crosses from compiled kernel code into Go and from there into translated code, and back, so code that makes many system calls runs slower.
 - An x86-64 host has fewer registers to spare than an AArch64 guest uses, so most AArch64 guest registers live in memory there.
-- AVX-512 (x86-64-v4) and SVE, SME and MTE are not implemented.
+- SVE2, SME and MTE are not implemented. AVX-512's gathers and scatters run on the interpreter, and so do VRCP14 and VRSQRT14 on processors whose approximations are not the interpreter's.
 
 ## Development
 

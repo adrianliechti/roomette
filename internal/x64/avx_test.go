@@ -8,7 +8,7 @@ import (
 
 // ymmText is a YMM register as testdata/gatherprobe.c prints it: its four
 // quadwords from the highest.
-func ymmText(v [32]byte) string {
+func ymmText(v [64]byte) string {
 	var q []string
 	for k := 3; k >= 0; k-- {
 		q = append(q, fmt.Sprintf("%016x", le.Uint64(v[8*k:])))
@@ -18,7 +18,7 @@ func ymmText(v [32]byte) string {
 
 func setYMM(r *registers, n int, q0, q1, q2, q3 uint64) {
 	for k, q := range []uint64{q0, q1, q2, q3} {
-		le.PutUint64(r.ymm[n][8*k:], q)
+		le.PutUint64(r.zmm[n][8*k:], q)
 	}
 }
 
@@ -64,10 +64,10 @@ func TestGatherFaultsAgainstEPYC(t *testing.T) {
 		if ev := run(c, 1); ev != fault || le.Uint64(c.ram[48:]) != tc.fault || r.rip != 0 {
 			t.Fatalf("%s: event %d for %#x", tc.name, ev, le.Uint64(c.ram[48:]))
 		}
-		if got := ymmText(r.ymm[0]); got != tc.ymm0 {
+		if got := ymmText(r.zmm[0]); got != tc.ymm0 {
 			t.Errorf("%s: destination %s, the EPYC's %s", tc.name, got, tc.ymm0)
 		}
-		if got := ymmText(r.ymm[1]); got != tc.ymm1 {
+		if got := ymmText(r.zmm[1]); got != tc.ymm1 {
 			t.Errorf("%s: mask %s, the EPYC's %s", tc.name, got, tc.ymm1)
 		}
 	}
@@ -89,7 +89,7 @@ func TestGatherFaultsAgainstEPYC(t *testing.T) {
 		r.gpr[7] = tc.rdi
 		setYMM(r, 3, 0xffffffff, 0, 0, 0xffffffff<<32)
 		setYMM(r, 6, ^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0))
-		before := r.ymm[6]
+		before := r.zmm[6]
 		if ev := run(c, 1); ev != fault || le.Uint64(c.ram[48:]) != tc.fault {
 			t.Fatalf("%s: event %d for %#x", tc.name, ev, le.Uint64(c.ram[48:]))
 		}
@@ -98,8 +98,8 @@ func TestGatherFaultsAgainstEPYC(t *testing.T) {
 				t.Fatalf("%s: stored at %#x", tc.name, i)
 			}
 		}
-		if r.ymm[6] != before {
-			t.Fatalf("%s: loaded %s", tc.name, ymmText(r.ymm[6]))
+		if r.zmm[6] != before {
+			t.Fatalf("%s: loaded %s", tc.name, ymmText(r.zmm[6]))
 		}
 	}
 }
@@ -144,10 +144,10 @@ func TestMaskMovDQUFaultAndRestart(t *testing.T) {
 				copy(m.page[0][:], append(code, 0x31, 0xc9, 0xf4))
 				r.gpr[0], r.gpr[7], r.fsBase = 0xffffffff, 1<<40|0xff8, 0x2000
 				for j := range 16 {
-					r.ymm[1][j], r.ymm[2][j] = byte(j+1), 0x7f
+					r.zmm[1][j], r.zmm[2][j] = byte(j+1), 0x7f
 				}
 				for _, j := range []int{2, 7, 10, 15} {
-					r.ymm[2][j] = 0x80
+					r.zmm[2][j] = 0x80
 				}
 				wantFlags := uint64(0x202 | CF | PF | AF | ZF)
 				if ev := run(c, 128); ev != fault || c.addr != 0x3002 || c.access != 1 || r.rip != 3 || r.flags != wantFlags {
@@ -171,7 +171,7 @@ func TestMaskMovDQUWithoutAVX(t *testing.T) {
 	copy(m.page[0][:], []byte{0x66, 0x0f, 0xf7, 0xca, 0xc5, 0xf9, 0xf7, 0xca}) // legacy then VEX, xmm1,xmm2
 	r.gpr[7] = 0x2ff8
 	m.access[2], m.access[3] = 0, 3
-	r.ymm[1][9], r.ymm[2][9] = 0xa9, 0xff // only the second page is touched
+	r.zmm[1][9], r.zmm[2][9] = 0xa9, 0xff // only the second page is touched
 	if ev := run(c, 2); ev != illegal || r.rip != 4 || m.page[3][1] != 0xa9 {
 		t.Fatalf("event %d, RIP %#x, stored %#x", ev, r.rip, m.page[3][1])
 	}
@@ -181,16 +181,16 @@ func TestVPMOVMSKBByteOrder(t *testing.T) {
 	c, m, r := v3CPU(t)
 	c.EnableNative()
 	copy(m.page[0][:], []byte{0xc5, 0xfd, 0xd7, 0xc1, 0xf4}) // vpmovmskb eax, ymm1; hlt
-	for i := range r.ymm[1] {
-		r.ymm[1][i] = 0x7f
+	for i := range 32 {
+		r.zmm[1][i] = 0x7f
 	}
 	for _, tc := range []struct{ limit, event uint64 }{{1, EvBudget}, {128, gpf}} {
-		for i := range r.ymm[1] {
-			r.rip, r.gpr[0], r.ymm[1][i] = 0, ^uint64(0), 0x80
+		for i := range 32 {
+			r.rip, r.gpr[0], r.zmm[1][i] = 0, ^uint64(0), 0x80
 			if ev := run(c, tc.limit); ev != tc.event || r.rip != 4 || r.gpr[0] != uint64(1)<<i {
 				t.Fatalf("budget %d, lane %d: event %d, RIP %#x, mask %#x", tc.limit, i, ev, r.rip, r.gpr[0])
 			}
-			r.ymm[1][i] = 0x7f
+			r.zmm[1][i] = 0x7f
 		}
 	}
 }
@@ -213,18 +213,18 @@ func TestGatherCompletes(t *testing.T) {
 		t.Fatal("vpgatherqd")
 	}
 	// The first and the last element, the last from index -1.
-	want := [32]byte{}
+	want := [64]byte{}
 	copy(want[0:], m.page[2][0x10:0x14])
 	le.PutUint32(want[4:], 0x11111111)
 	le.PutUint32(want[8:], 0x22222222)
 	copy(want[12:], m.page[2][0x0c:0x10])
-	if r.ymm[0] != want || r.ymm[1] != [32]byte{} {
-		t.Fatalf("vpgatherqd: %s mask %s", ymmText(r.ymm[0]), ymmText(r.ymm[1]))
+	if r.zmm[0] != want || r.zmm[1] != [64]byte{} {
+		t.Fatalf("vpgatherqd: %s mask %s", ymmText(r.zmm[0]), ymmText(r.zmm[1]))
 	}
 	r.gpr[7] = 0x1_0000_2000
 	setYMM(r, 2, 0x10, 0, 0, 0)
 	setYMM(r, 4, ^uint64(0), ^uint64(0), 0, 0)
-	if run(c, 1) != EvBudget || le.Uint32(r.ymm[3][:]) != le.Uint32(m.page[2][0x10:]) || le.Uint32(r.ymm[3][4:]) != le.Uint32(m.page[2][:]) {
-		t.Fatalf("addr32 vpgatherdd: %s", ymmText(r.ymm[3]))
+	if run(c, 1) != EvBudget || le.Uint32(r.zmm[3][:]) != le.Uint32(m.page[2][0x10:]) || le.Uint32(r.zmm[3][4:]) != le.Uint32(m.page[2][:]) {
+		t.Fatalf("addr32 vpgatherdd: %s", ymmText(r.zmm[3]))
 	}
 }

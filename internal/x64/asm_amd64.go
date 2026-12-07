@@ -29,13 +29,16 @@ var home = [16]uint8{
 	homed, homed, 10, homed, 8, 9, homed, homed,
 }
 
-// An opnd is a register, or memory at base + index<<scale + disp.
+// An opnd is a register, or memory at base + index<<scale + disp, or
+// memory relative to the end of the instruction, whose displacement the
+// translator fills in when the instruction is whole (translator.vc).
 type opnd struct {
 	mem   bool
 	reg   uint8 // the register, or the base
 	index uint8
 	scale uint8
 	disp  int32
+	rip   bool
 }
 
 const noReg = 0xfe
@@ -84,10 +87,20 @@ func (a *asm) ins(pre byte, w bool, reg uint8, rm opnd, op ...byte) {
 }
 
 // modrm emits the operand bytes of an instruction.
-func (a *asm) modrm(reg uint8, rm opnd) {
+func (a *asm) modrm(reg uint8, rm opnd) { a.modrmScaled(reg, rm, 1) }
+
+// modrmScaled is modrm for an instruction whose displacement of 8 bits is
+// a multiple of n, as EVEX has it: a displacement that is not one takes 32
+// bits.
+func (a *asm) modrmScaled(reg uint8, rm opnd, n int32) {
 	reg &= 7
 	if !rm.mem {
 		a.b = append(a.b, 0xc0|reg<<3|rm.reg&7)
+		return
+	}
+	if rm.rip {
+		a.b = append(a.b, reg<<3|5)
+		a.imm32(rm.disp)
 		return
 	}
 	if rm.reg == noReg {
@@ -101,10 +114,10 @@ func (a *asm) modrm(reg uint8, rm opnd) {
 		return
 	}
 	base, mod := rm.reg&7, byte(0x80)
-	switch {
+	switch d := rm.disp / n; {
 	case rm.disp == 0 && base != 5:
 		mod = 0
-	case rm.disp >= -128 && rm.disp <= 127:
+	case rm.disp%n == 0 && d >= -128 && d <= 127:
 		mod = 0x40
 	}
 	if rm.index != noReg || base == 4 {
@@ -118,7 +131,7 @@ func (a *asm) modrm(reg uint8, rm opnd) {
 	}
 	switch mod {
 	case 0x40:
-		a.b = append(a.b, byte(rm.disp))
+		a.b = append(a.b, byte(rm.disp/n))
 	case 0x80:
 		a.imm32(rm.disp)
 	}
@@ -252,6 +265,47 @@ func (a *asm) vexIns(m, lp byte, w bool, vvvv, reg uint8, rm opnd, op byte) {
 // movdqy loads (0x6f) or stores (0x7f) a YMM register without regard to
 // alignment.
 func (a *asm) movdqy(op byte, y uint8, m opnd) { a.vexIns(1, 4|2, false, 0, y, m, op) }
+
+// evex emits an instruction with an EVEX prefix: its map m, its P1 and P2
+// as they are, the opcode, reg in ModRM.reg and rm for the rest, which are
+// registers 0 to 31, and P0's bits of them. A displacement of 8 bits is a
+// multiple of n.
+func (a *asm) evex(m, p1, p2 byte, reg uint8, rm opnd, op byte, n int32) {
+	p0 := m | 0xf0
+	p0 ^= reg & 8 << 4 // R
+	p0 ^= reg & 16     // R'
+	if rm.mem && rm.index != noReg {
+		p0 ^= rm.index & 8 << 3 // X
+	} else if !rm.mem {
+		p0 ^= rm.reg & 16 << 2 // X: bit 4 of a vector register
+	}
+	if rm.reg != noReg {
+		p0 ^= rm.reg & 8 << 2 // B
+	}
+	a.raw(0x62, p0, p1, p2, op)
+	a.modrmScaled(reg, rm, n)
+}
+
+// evexIns emits an instruction with an EVEX prefix, of 512 bits and with
+// no opmask: its map m, the implied prefix pp (1 for 66, 2 for F3, 3 for
+// F2), EVEX.W, the register that EVEX.V'vvvv names, and reg and rm as
+// evex has them. A displacement of 8 bits is a multiple of the 64 bytes
+// of the vector.
+func (a *asm) evexIns(m, pp byte, w bool, vvvv, reg uint8, rm opnd, op byte) {
+	p1 := (^vvvv&15)<<3 | 4 | pp
+	if w {
+		p1 |= 0x80
+	}
+	p2 := byte(0x40) | (^vvvv&16)>>1 // L'L of 512 bits, V'
+	a.evex(m, p1, p2, reg, rm, op, 64)
+}
+
+// kmov loads (0x90) or stores (0x91) an opmask register: KMOVQ.
+func (a *asm) kmov(op byte, k uint8, m opnd) { a.vexIns(1, 0, true, 0, k, m, op) }
+
+// movdqz loads (0x6f) or stores (0x7f) a ZMM register without regard to
+// alignment: VMOVDQU64.
+func (a *asm) movdqz(op byte, z uint8, m opnd) { a.evexIns(1, 2, true, 0, z, m, op) }
 
 // mxcsr stores (3) or loads (2) the control and status of SSE.
 func (a *asm) mxcsr(ext uint8, m opnd) { a.ins(0, false, ext, m, 0x0f, 0xae) }

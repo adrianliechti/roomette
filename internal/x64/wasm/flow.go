@@ -138,8 +138,8 @@ func (t *xwtr) jmp() (ok, end bool) {
 		if t.again(to) {
 			return true, true
 		}
-		// Ahead in the page: the block goes on there.
-		if optFollow && to > int64(t.at[t.k]) && to < 4096 && t.k+1 < xMaxBlock {
+		// Ahead in the code: the block goes on there.
+		if optFollow && to > int64(t.at[t.k]) && to < int64(len(t.code)) && t.k+1 < xMaxBlock {
 			t.follow = to
 			return true, false
 		}

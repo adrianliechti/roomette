@@ -61,7 +61,7 @@ type wtr struct {
 	fdirty bool
 
 	fa, fb, fr, fs, va, base, t0, t1, t2, t3 uint32 // i64
-	nz, fz, ft, h, h2, u0                    uint32 // i32
+	nz, fz, ft, h, u0                        uint32 // i32
 
 	page []byte // the page's code
 	off  uint64 // where in the page the block starts
@@ -82,6 +82,13 @@ type wtr struct {
 	// exactFMA has fused multiply-adds made by arithmetic alone, where the
 	// host's are taken already (fmlaFused).
 	exactFMA bool
+
+	// What the block knows of SVE's predicates (sve.go), the locals of the
+	// masks it made of them, and the depth of the code where the
+	// instruction being translated starts.
+	sv     sveState
+	pmloc  []uint32
+	depth0 int
 }
 
 // wArch is AArch64 for a w.Block.
@@ -104,10 +111,11 @@ func newWtr(page []byte, off uint64, isa uint64, fill uint32, feat w.Features) *
 	t.fk, t.fw, t.fdirty, t.half = 0, 0, false, false
 	t.page, t.off, t.i, t.fill, t.isa, t.feat, t.exactFMA = page, off, 0, fill, isa, feat, false
 	t.addr, t.follow, t.end = append(t.addr[:0], int64(off)), -1, 0
+	t.sv, t.pmloc = sveState{}, t.pmloc[:0]
 	for _, l := range []*uint32{&t.fa, &t.fb, &t.fr, &t.fs, &t.va, &t.base, &t.t0, &t.t1, &t.t2, &t.t3} {
 		*l = t.Local(w.I64)
 	}
-	for _, l := range []*uint32{&t.nz, &t.fz, &t.ft, &t.E, &t.h, &t.h2, &t.u0} {
+	for _, l := range []*uint32{&t.nz, &t.fz, &t.ft, &t.E, &t.h, &t.u0} {
 		*l = t.Local(w.I32)
 	}
 	t.XPC, t.XCode, t.XRefund, t.XFK = t.Local(w.I64), t.Local(w.I32), t.Local(w.I64), t.Local(w.I32)
@@ -128,13 +136,14 @@ type wsnap struct {
 	fk     uint8
 	fw     uint32
 	fdirty bool
+	sv     sveState
 }
 
-func (t *wtr) save() wsnap { return wsnap{t.Save(), t.fk, t.fw, t.fdirty} }
+func (t *wtr) save() wsnap { return wsnap{t.Save(), t.fk, t.fw, t.fdirty, t.sv} }
 
 func (t *wtr) restore(s wsnap) {
 	t.Restore(s.Snap)
-	t.fk, t.fw, t.fdirty = s.fk, s.fw, s.fdirty
+	t.fk, t.fw, t.fdirty, t.sv = s.fk, s.fw, s.fdirty, s.sv
 }
 
 func regOff(n int) uint32 {
@@ -660,7 +669,7 @@ func (t *wtr) body() int {
 		}
 		inst := binary.LittleEndian.Uint32(t.page[at:])
 		s := t.save()
-		t.i, t.follow = k, -1
+		t.i, t.follow, t.depth0 = k, -1, t.C.Depth()
 		ok, end := t.one(inst)
 		if !ok {
 			t.restore(s)
@@ -691,6 +700,8 @@ func (t *wtr) one(inst uint32) (ok, end bool) {
 		return t.dpReg(inst), false
 	case op0&7 == 7:
 		return t.simd(inst), false
+	case op0 == 2:
+		return t.isa&a64.IsaSVE != 0 && t.sve(inst), false
 	}
 	return false, false
 }
@@ -1424,63 +1435,70 @@ func (t *wtr) threeSource(inst, sf uint32) bool {
 		if o0 != 0 {
 			return false
 		}
-		const m = 0xffffffff
 		t.gx(a64.Rn(inst))
 		c.LocalSet(t.t0)
 		t.gx(a64.Rm(inst))
 		c.LocalSet(t.t1)
-		half := func(l uint32, hi bool) {
-			c.LocalGet(l)
-			if hi {
-				c.I64Const(32)
-				c.Op(w.I64ShrU)
-			} else {
-				c.I64Const(m)
-				c.Op(w.I64And)
-			}
-		}
-		// t2 = x1*y0 + (x0*y0 >> 32)
-		half(t.t0, true)
-		half(t.t1, false)
-		c.Op(w.I64Mul)
-		half(t.t0, false)
-		half(t.t1, false)
-		c.Op(w.I64Mul)
-		c.I64Const(32)
-		c.Op(w.I64ShrU, w.I64Add)
-		c.LocalSet(t.t2)
-		// t3 = x0*y1 + (t2 & m)
-		half(t.t0, false)
-		half(t.t1, true)
-		c.Op(w.I64Mul)
-		half(t.t2, false)
-		c.Op(w.I64Add)
-		c.LocalSet(t.t3)
-		// x1*y1 + (t2 >> 32) + (t3 >> 32)
-		half(t.t0, true)
-		half(t.t1, true)
-		c.Op(w.I64Mul)
-		half(t.t2, true)
-		c.Op(w.I64Add)
-		half(t.t3, true)
-		c.Op(w.I64Add)
-		if op31 == 2 {
-			c.LocalGet(t.t0)
-			c.I64Const(63)
-			c.Op(w.I64ShrS)
-			c.LocalGet(t.t1)
-			c.Op(w.I64And, w.I64Sub)
-			c.LocalGet(t.t1)
-			c.I64Const(63)
-			c.Op(w.I64ShrS)
-			c.LocalGet(t.t0)
-			c.Op(w.I64And, w.I64Sub)
-		}
+		t.mulh64(t.t0, t.t1, t.t2, t.t3, op31 == 2)
 		t.sx(a64.Rd(inst))
 	default:
 		return false
 	}
 	return true
+}
+
+// mulh64 pushes the high half of the product of the i64 locals x and y,
+// signed or not, with t2 and t3 for its own.
+func (t *wtr) mulh64(x, y, t2, t3 uint32, signed bool) {
+	c := &t.C
+	const m = 0xffffffff
+	half := func(l uint32, hi bool) {
+		c.LocalGet(l)
+		if hi {
+			c.I64Const(32)
+			c.Op(w.I64ShrU)
+		} else {
+			c.I64Const(m)
+			c.Op(w.I64And)
+		}
+	}
+	// t2 = x1*y0 + (x0*y0 >> 32)
+	half(x, true)
+	half(y, false)
+	c.Op(w.I64Mul)
+	half(x, false)
+	half(y, false)
+	c.Op(w.I64Mul)
+	c.I64Const(32)
+	c.Op(w.I64ShrU, w.I64Add)
+	c.LocalSet(t2)
+	// t3 = x0*y1 + (t2 & m)
+	half(x, false)
+	half(y, true)
+	c.Op(w.I64Mul)
+	half(t2, false)
+	c.Op(w.I64Add)
+	c.LocalSet(t3)
+	// x1*y1 + (t2 >> 32) + (t3 >> 32)
+	half(x, true)
+	half(y, true)
+	c.Op(w.I64Mul)
+	half(t2, true)
+	c.Op(w.I64Add)
+	half(t3, true)
+	c.Op(w.I64Add)
+	if signed {
+		c.LocalGet(x)
+		c.I64Const(63)
+		c.Op(w.I64ShrS)
+		c.LocalGet(y)
+		c.Op(w.I64And, w.I64Sub)
+		c.LocalGet(y)
+		c.I64Const(63)
+		c.Op(w.I64ShrS)
+		c.LocalGet(x)
+		c.Op(w.I64And, w.I64Sub)
+	}
 }
 
 func (t *wtr) branchSys(inst uint32) (ok, end bool) {
@@ -1698,6 +1716,176 @@ func (t *wtr) host(size int, write bool) {
 	w.Lookup(&t.C, t.va, t.E, size, access, t.fill, func() { t.exitAt(t.i, wbHost) })
 }
 
+// An access that crosses into the next page goes through a place in the
+// runtime's memory, after the S-boxes of AES (ISA.Data): the bytes are
+// copied there from both pages before the registers are loaded from it,
+// or there from the registers before they are copied to the pages. It
+// looks up both pages before it copies anything, so a store that faults
+// in its second page stores nothing in its first. The fault is at the
+// first byte of the page that faults, as the interpreter has it, for run
+// to report. The architecture makes no access that crosses a page
+// single-copy atomic.
+const (
+	scratchAt = w.DataAt + uint32(len(a64.AESSbox)+len(a64.AESInvSbox))
+	scratchN  = 64
+)
+
+// A where is where the bytes of an access are, for the code that moves
+// them between memory and the registers: in the kernel's memory at the
+// address in local h, or in the runtime's at scratchAt.
+type where struct {
+	h       uint32
+	scratch bool
+}
+
+// push pushes the address that mem and simd add their offsets to.
+func (a where) push(c *w.Code) {
+	if a.scratch {
+		c.I32Const(0)
+		return
+	}
+	c.LocalGet(a.h)
+}
+
+// mem emits the load or store op of the bytes at offset off, with the log2
+// of its alignment.
+func (a where) mem(c *w.Code, op byte, align, off uint32) {
+	if a.scratch {
+		c.Mem(op, 1, align, scratchAt+off)
+		return
+	}
+	c.Mem(op, 0, align, off)
+}
+
+// simd emits the SIMD load or store op of the bytes at offset off.
+func (a where) simd(c *w.Code, op byte, align, off uint32) {
+	if a.scratch {
+		c.SIMDMem(op, 1, align, scratchAt+off)
+		return
+	}
+	c.SIMDMem(op, 0, align, off)
+}
+
+// SIMD's loads and stores of all of a vector (where.simd).
+const (
+	v128Load  = 0
+	v128Store = 11
+)
+
+// access makes a load or store of size bytes at the guest address in va,
+// which move moves between memory and the registers where it is told: in
+// the kernel's memory at the address that host leaves, or, with split, if
+// the bytes cross into the next page, through the scratch. Either leaves
+// the block for the host, before it stores anything, if the table and the
+// page tables do not give the pages. The bytes in one page cost what host's
+// look-up does, and those that cross take its branch for a page that the
+// table does not have.
+func (t *wtr) access(size int, store, split bool, move func(where)) {
+	c := &t.C
+	if size == 1 || !split {
+		t.host(size, store)
+		c.LocalSet(t.h)
+		move(where{h: t.h})
+		return
+	}
+	access := w.Load
+	if store {
+		access = w.Store
+	}
+	c.Block(w.Void)
+	out := c.Depth()
+	w.LookupSplit(c, t.va, t.E, size, access, t.fill, func() { t.exitAt(t.i, wbHost) }, func() {
+		t.split(size, store, move)
+		c.Br(uint32(c.Depth() - out))
+	})
+	c.LocalSet(t.h)
+	move(where{h: t.h})
+	c.End()
+}
+
+// split makes access's access of size bytes at va, which cross into the
+// next page, through the scratch.
+func (t *wtr) split(size int, store bool, move func(where)) {
+	scratch := where{scratch: true}
+	at := func() { t.C.I32Const(int32(scratchAt)) }
+	if store {
+		move(scratch)
+		t.pages(size, w.Store, 1, at)
+		return
+	}
+	t.pages(size, w.Load, 1, at)
+	move(scratch)
+}
+
+// pages copies the span bytes at va, which cross into the next page, to
+// or from those at from in memory mem, as two copies, one in each page,
+// after it looked up both for access (w.Lookup): or leaves the block for
+// the host if the table and the page tables do not give both pages.
+func (t *wtr) pages(span int, access int, mem uint32, from func()) {
+	c := &t.C
+	h1, h2, k := t.TmpI32(), t.TmpI32(), t.TmpI32()
+	// The page of va, and then the next, in a loop: one look-up's code.
+	p := t.TmpI64()
+	c.LocalGet(t.va)
+	c.LocalSet(p)
+	c.Loop(w.Void)
+	c.LocalGet(h2)
+	c.LocalSet(h1)
+	w.Lookup(c, p, t.E, 1, access, t.fill, func() { t.exitAt(t.i, wbHost) })
+	c.LocalSet(h2)
+	c.LocalGet(p)
+	c.LocalGet(t.va)
+	c.Op(w.I64Eq)
+	c.If(w.Void)
+	c.LocalGet(t.va)
+	c.I64Const(-4096)
+	c.Op(w.I64And)
+	c.I64Const(4096)
+	c.Op(w.I64Add)
+	c.LocalSet(p)
+	c.Br(1)
+	c.End()
+	c.End()
+	// k bytes in the first page.
+	load := access == w.Load || access == w.Peek
+	c.I32Const(4096)
+	c.LocalGet(t.va)
+	c.Op(w.I32WrapI64)
+	c.I32Const(0xfff)
+	c.Op(w.I32And, w.I32Sub)
+	c.LocalSet(k)
+	part := func(page uint32, second bool) {
+		at := func() {
+			from()
+			if second {
+				c.LocalGet(k)
+				c.Op(w.I32Add)
+			}
+		}
+		if load {
+			at()
+			c.LocalGet(page)
+		} else {
+			c.LocalGet(page)
+			at()
+		}
+		if second {
+			c.I32Const(int32(span))
+			c.LocalGet(k)
+			c.Op(w.I32Sub)
+		} else {
+			c.LocalGet(k)
+		}
+		if load {
+			c.MemoryCopy(mem, 0)
+		} else {
+			c.MemoryCopy(0, mem)
+		}
+	}
+	part(h1, false)
+	part(h2, true)
+}
+
 // Loads of a register: how the value is extended.
 const (
 	extZero = iota
@@ -1787,75 +1975,79 @@ func (t *wtr) mem(inst uint32) bool {
 		}
 	}
 	c.LocalSet(t.va)
-	// A pair is two accesses, which may be on two pages: both are looked
-	// up before either is made.
+	// A pair is two accesses, which are looked up together: both pages,
+	// where they are on two, before either is made.
 	regs := []uint32{uint32(m.Rt)}
 	if m.Kind == a64.MPair {
 		regs = append(regs, uint32(m.Rt2))
-		t.host(el, m.Store)
-		c.LocalSet(t.h)
-		c.LocalGet(t.va)
-		c.I64Const(int64(el))
-		c.Op(w.I64Add)
-		c.LocalSet(t.va)
-		t.host(el, m.Store)
-		c.LocalSet(t.h2)
-	} else {
-		t.host(int(m.Total), m.Store)
-		c.LocalSet(t.h)
 	}
-	for k, r := range regs {
-		at := uint32(0)
-		if k == 1 {
-			// The second of a pair, at h2.
-			c.LocalGet(t.h2)
-			c.LocalSet(t.h)
-		}
-		vreg := uint32(a64.RegV) + 16*r
-		switch {
-		case m.Store && m.Vec && el == 16:
-			for half := uint32(0); half < 16; half += 8 {
-				c.LocalGet(t.h)
-				c.LocalGet(lRegs)
-				c.Mem(w.I64Load, 0, 3, vreg+half)
-				c.Mem(w.I64Store, 0, 0, at+half)
-			}
-		case m.Store && m.Vec:
-			c.LocalGet(t.h)
-			c.LocalGet(lRegs)
-			c.Mem(w.I64Load, 0, 3, vreg)
-			c.Mem(storeOp(el), 0, 0, at)
-		case m.Store:
-			c.LocalGet(t.h)
+	val := [2]uint32{t.t0, t.t1}
+	if m.Store && !m.Vec {
+		// The registers first: a register is loaded the first time it
+		// is read, which must not be on only one of access's paths.
+		for k, r := range regs {
 			t.gx(r)
-			c.Mem(storeOp(el), 0, 0, at)
-		case m.Vec && el == 16:
-			for half := uint32(0); half < 16; half += 8 {
-				c.LocalGet(lRegs)
-				c.LocalGet(t.h)
-				c.Mem(w.I64Load, 0, 0, at+half)
-				c.Mem(w.I64Store, 0, 3, vreg+half)
-			}
-		case m.Vec:
-			c.LocalGet(lRegs)
-			c.LocalGet(t.h)
-			c.Mem(loadOp(el, extZero), 0, 0, at)
-			c.Mem(w.I64Store, 0, 3, vreg)
-			c.LocalGet(lRegs)
-			c.I64Const(0)
-			c.Mem(w.I64Store, 0, 3, vreg+8)
-		default:
-			c.LocalGet(t.h)
-			c.Mem(loadOp(el, ext), 0, 0, at)
-			if ext == extSign32 {
-				c.Op(w.I64ExtendI32U)
-			}
-			c.LocalSet([2]uint32{t.t0, t.t1}[k])
+			c.LocalSet(val[k])
 		}
 	}
+	// SP is 16-byte aligned, which the processor checks of a base: an
+	// access through it aligned to its size, up to 16 bytes, stays in its
+	// page and needs no code for one that does not. Nor does a general
+	// register's at a scaled offset other than 0, which compilers give the
+	// fields of objects aligned to their size: it crosses only where the
+	// object is not aligned, and the interpreter makes that access. Code
+	// for those would make blocks a fifth larger.
+	field := m.Kind == a64.MSingle && !m.Vec && inst>>24&1 != 0 && m.Disp != 0
+	split := !field && (m.Kind == a64.MLiteral || m.Base != 31 || m.Regoff || m.Total > 16 || m.Disp%int64(m.Total) != 0)
+	t.access(int(m.Total), m.Store, split, func(a where) {
+		for k, r := range regs {
+			at := uint32(k * el)
+			vreg := uint32(a64.RegV) + 16*r
+			switch {
+			case m.Store && m.Vec && el == 16:
+				for half := uint32(0); half < 16; half += 8 {
+					a.push(c)
+					c.LocalGet(lRegs)
+					c.Mem(w.I64Load, 0, 3, vreg+half)
+					a.mem(c, w.I64Store, 0, at+half)
+				}
+			case m.Store && m.Vec:
+				a.push(c)
+				c.LocalGet(lRegs)
+				c.Mem(w.I64Load, 0, 3, vreg)
+				a.mem(c, storeOp(el), 0, at)
+			case m.Store:
+				a.push(c)
+				c.LocalGet(val[k])
+				a.mem(c, storeOp(el), 0, at)
+			case m.Vec && el == 16:
+				for half := uint32(0); half < 16; half += 8 {
+					c.LocalGet(lRegs)
+					a.push(c)
+					a.mem(c, w.I64Load, 0, at+half)
+					c.Mem(w.I64Store, 0, 3, vreg+half)
+				}
+			case m.Vec:
+				c.LocalGet(lRegs)
+				a.push(c)
+				a.mem(c, loadOp(el, extZero), 0, at)
+				c.Mem(w.I64Store, 0, 3, vreg)
+				c.LocalGet(lRegs)
+				c.I64Const(0)
+				c.Mem(w.I64Store, 0, 3, vreg+8)
+			default:
+				a.push(c)
+				a.mem(c, loadOp(el, ext), 0, at)
+				if ext == extSign32 {
+					c.Op(w.I64ExtendI32U)
+				}
+				c.LocalSet(val[k])
+			}
+		}
+	})
 	if !m.Store && !m.Vec {
 		for k, r := range regs {
-			c.LocalGet([2]uint32{t.t0, t.t1}[k])
+			c.LocalGet(val[k])
 			t.sx(r)
 		}
 	}

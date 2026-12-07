@@ -297,7 +297,7 @@ func (c *CPU) cpuid() {
 		d = 1<<0 | 1<<4 | 1<<8 | 1<<15 | 1<<19 | 1<<23 | 1<<24 | 1<<25 | 1<<26
 	case 7:
 		if uint32(c.r.gpr[1]) == 0 {
-			b = uint32(flag(c.isa&IsaBMI1 != 0, 1<<3) | flag(c.isa&IsaBMI2 != 0, 1<<8) | flag(c.isa&isaAVX2 != 0, 1<<5))
+			b = c.featureEBX7()
 		}
 	case 0xd:
 		a, b, e, d = c.xsaveLeaf(uint32(c.r.gpr[1]))

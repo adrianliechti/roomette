@@ -4,36 +4,137 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 )
 
-// withV3 offers the features of x86-64-v3 for the rest of the test.
-func withV3(t testing.TB) {
+// hostISA is what guests are offered on this host. The tests start from
+// x86-64-v3 whatever the host has, and offer v4 where they mean to.
+var hostISA = SupportedISA
+
+func init() { SupportedISA = baseISA | V3ISA }
+
+// Guests are offered x86-64-v3, and x86-64-v4 on an x86-64 host with
+// AVX-512, where translated code runs it as it is.
+func TestHostLevel(t *testing.T) {
+	if want := baseISA | V3ISA | hostV4ISA(); hostISA != want {
+		t.Errorf("guests are offered %#x, want %#x", hostISA, want)
+	}
+	if hostISA&V4ISA != 0 && runtime.GOARCH != "amd64" {
+		t.Error("guests are offered x86-64-v4 on a host that does not run it as it is")
+	}
+}
+
+// withV3 offers the features of x86-64-v3 for the rest of the test, and
+// withV4 those of x86-64-v4.
+func withV3(t testing.TB) { withISA(t, baseISA|V3ISA) }
+func withV4(t testing.TB) { withISA(t, baseISA|V3ISA|V4ISA) }
+
+func withISA(t testing.TB, isa uint64) {
 	t.Helper()
 	saved := SupportedISA
-	SupportedISA = baseISA | V3ISA
+	SupportedISA = isa
 	t.Cleanup(func() { SupportedISA = saved })
 }
 
 // v3CPU is a test CPU with every feature of x86-64-v3 and the XCR0 that
-// the kernel gives it.
+// the kernel gives it, and v4CPU one with those of x86-64-v4.
 func v3CPU(t *testing.T) (*CPU, *testMemory, *registers) {
 	withV3(t)
+	return offeredCPU(t)
+}
+
+func v4CPU(t *testing.T) (*CPU, *testMemory, *registers) {
+	withV4(t)
+	return offeredCPU(t)
+}
+
+func offeredCPU(t *testing.T) (*CPU, *testMemory, *registers) {
 	c, m, r := testCPU(t)
 	c.SetISA(^uint64(0))
-	r.xcr0 = 7
+	r.xcr0 = taskXCR0()
 	return c, m, r
+}
+
+// cpuidOf runs CPUID of leaf and sub, and gives EAX, EBX, ECX and EDX.
+func cpuidOf(t *testing.T, c *CPU, r *registers, m *testMemory, leaf, sub uint32) [4]uint32 {
+	t.Helper()
+	copy(m.page[0][:], []byte{0x0f, 0xa2})
+	r.rip, r.gpr[0], r.gpr[1] = 0, uint64(leaf), uint64(sub)
+	if run(c, 1) != EvBudget {
+		t.Fatal("cpuid")
+	}
+	return [4]uint32{uint32(r.gpr[0]), uint32(r.gpr[3]), uint32(r.gpr[1]), uint32(r.gpr[2])}
+}
+
+// xgetbv0 runs XGETBV of XCR0.
+func xgetbv0(t *testing.T, c *CPU, r *registers, m *testMemory) uint64 {
+	t.Helper()
+	copy(m.page[0][:], []byte{0x0f, 0x01, 0xd0})
+	r.rip, r.gpr[1], r.gpr[0], r.gpr[2] = 0, 0, ^uint64(0), ^uint64(0)
+	if ev := run(c, 1); ev != EvBudget {
+		t.Fatalf("xgetbv: event %d", ev)
+	}
+	return r.gpr[2]<<32 | r.gpr[0]
+}
+
+// The features of x86-64-v4 in CPUID leaves 7 and 0xD and in XCR0, as an
+// Intel processor with AVX-512 has them, and without AVX512F none of
+// AVX-512.
+func TestV4Features(t *testing.T) {
+	c, m, r := v4CPU(t)
+	const avx512 = 1<<16 | 1<<17 | 1<<28 | 1<<30 | 1<<31 // F, DQ, CD, BW and VL
+	if got := cpuidOf(t, c, r, m, 7, 0)[1]; got&(avx512|1<<5) != avx512|1<<5 || got&(1<<21|1<<26|1<<27) != 0 {
+		t.Fatalf("leaf 7 EBX %#x", got)
+	}
+	for _, tc := range []struct {
+		sub  uint32
+		want [4]uint32
+	}{
+		{0, [4]uint32{0xe7, 0xa80, 0xa80, 0}}, {1, [4]uint32{3, 0x980, 0, 0}}, {2, [4]uint32{256, 576, 0, 0}},
+		{3, [4]uint32{}}, {4, [4]uint32{}}, {5, [4]uint32{64, 0x440, 0, 0}}, {6, [4]uint32{512, 0x480, 0, 0}},
+		{7, [4]uint32{1024, 0x680, 0, 0}}, {8, [4]uint32{}}, {9, [4]uint32{}},
+	} {
+		if got := cpuidOf(t, c, r, m, 0xd, tc.sub); got != tc.want {
+			t.Errorf("leaf 0xd.%d: %x, want %x", tc.sub, got, tc.want)
+		}
+	}
+	if got := xgetbv0(t, c, r, m); got != 0xe7 {
+		t.Fatalf("xgetbv %#x", got)
+	}
+	// A task with AVX-512's state disabled has the sizes of AVX's.
+	r.xcr0 = 7
+	if got := cpuidOf(t, c, r, m, 0xd, 0); got != [4]uint32{0xe7, 832, 0xa80, 0} {
+		t.Errorf("leaf 0xd.0 with AVX-512 disabled: %x", got)
+	}
+	if got := cpuidOf(t, c, r, m, 0xd, 1); got != [4]uint32{3, 832, 0, 0} {
+		t.Errorf("leaf 0xd.1 with AVX-512 disabled: %x", got)
+	}
+	r.xcr0 = 0xe7
+	if got := c.SetISA(^uint64(0) &^ isaAVX512F); got&V4ISA != 0 || got&V3ISA != V3ISA {
+		t.Fatalf("closure without AVX512F %#x", got)
+	}
+	if got := cpuidOf(t, c, r, m, 7, 0)[1]; got&avx512 != 0 {
+		t.Fatalf("leaf 7 EBX without AVX512F %#x", got)
+	}
+	if got := xgetbv0(t, c, r, m); got != 7 {
+		t.Fatalf("xgetbv without AVX512F %#x", got)
+	}
+	if got := c.SetISA(^uint64(0) &^ isaAVX); got&(V4ISA|isaAVX2) != 0 {
+		t.Fatalf("closure without AVX %#x", got)
+	}
+	if got := c.SetISA(^uint64(0) &^ isaAVX512BW); got&V4ISA != V4ISA&^isaAVX512BW {
+		t.Fatalf("closure without AVX512BW %#x", got)
+	}
+	if got := cpuidOf(t, c, r, m, 7, 0)[1]; got&avx512 != avx512&^(1<<30) {
+		t.Fatalf("leaf 7 EBX without AVX512BW %#x", got)
+	}
 }
 
 func TestV3Features(t *testing.T) {
 	cpuid := func(c *CPU, r *registers, m *testMemory, leaf, sub uint32) [4]uint32 {
-		copy(m.page[0][:], []byte{0x0f, 0xa2})
-		r.rip, r.gpr[0], r.gpr[1] = 0, uint64(leaf), uint64(sub)
-		if run(c, 1) != EvBudget {
-			t.Fatal("cpuid")
-		}
-		return [4]uint32{uint32(r.gpr[0]), uint32(r.gpr[3]), uint32(r.gpr[1]), uint32(r.gpr[2])}
+		return cpuidOf(t, c, r, m, leaf, sub)
 	}
 	c, m, r := v3CPU(t)
 	if got := cpuid(c, r, m, 0, 0)[0]; got != 0xd {
@@ -108,7 +209,7 @@ func TestV3Features(t *testing.T) {
 func TestFXSaveSoftwareBytes(t *testing.T) {
 	c, m, r := testCPU(t)
 	m.access[3] = 3
-	r.ymm[15][15] = 0x5a
+	r.zmm[15][15] = 0x5a
 	for _, code := range [][]byte{{0x0f, 0xae, 0x07}, {0x48, 0x0f, 0xae, 0x07}} { // fxsave and fxsave64 [rdi]
 		copy(m.page[0][:], code)
 		for _, at := range []uint64{0x2200, 0x2e20, 0x2f00} {
@@ -182,7 +283,7 @@ func TestXSaveAgainstEPYC(t *testing.T) {
 			le.Uint64(a[32:]), a[160], a[464], a[576], a[577])
 	}
 	state := func() string {
-		return fmt.Sprintf(" mxcsr=%08x fcw=%04x xmm0=%016x ymm0h=%016x", r.mxcsr, r.fpuCW, le.Uint64(r.ymm[0][:]), le.Uint64(r.ymm[0][16:]))
+		return fmt.Sprintf(" mxcsr=%08x fcw=%04x xmm0=%016x ymm0h=%016x", r.mxcsr, r.fpuCW, le.Uint64(r.zmm[0][:]), le.Uint64(r.zmm[0][16:]))
 	}
 	var got []string
 	states := []struct {
@@ -296,74 +397,208 @@ func TestXSaveAgainstEPYC(t *testing.T) {
 	}
 }
 
+// levels runs f with a CPU of x86-64-v3 and one of x86-64-v4.
+func levels(t *testing.T, f func(t *testing.T, c *CPU, m *testMemory, r *registers)) {
+	t.Run("v3", func(t *testing.T) { c, m, r := v3CPU(t); f(t, c, m, r) })
+	t.Run("v4", func(t *testing.T) { c, m, r := v4CPU(t); f(t, c, m, r) })
+}
+
+// fillVectors gives the bytes of the vector registers that XCR0 enables,
+// and the opmask registers if it enables them, values that seed varies,
+// and zeros the rest.
+func fillVectors(r *registers, seed int) {
+	regs, width := 16, 32
+	if r.xcr0&0xe0 != 0 {
+		regs, width = 32, 64
+	}
+	r.zmm = [32][64]byte{}
+	for i := range regs {
+		for j := range width {
+			r.zmm[i][j] = byte(i*7 + j*13 + seed)
+		}
+	}
+	r.k = [8]uint64{}
+	if r.xcr0&0x20 != 0 {
+		for i := range r.k {
+			r.k[i] = uint64(i+1)*0x0123456789abcdef + uint64(seed)
+		}
+	}
+}
+
 // XSAVE takes the fault of a page that it cannot write before it writes
 // anything, and a later XRSTOR finds what it saved, across two pages.
 func TestXSaveAcrossPages(t *testing.T) {
-	c, m, r := v3CPU(t)
-	// XSAVE64 [rsi], XRSTOR64 [rsi]
-	at := uint64(0x2fc0) // 64 bytes in page 2, the rest in page 3, which may only be read
-	copy(m.page[0][:], []byte{0x48, 0x0f, 0xae, 0x26, 0x48, 0x0f, 0xae, 0x2e})
-	for i := range r.ymm {
-		for j := range r.ymm[i] {
-			r.ymm[i][j] = byte(i*32 + j + 1)
+	levels(t, func(t *testing.T, c *CPU, m *testMemory, r *registers) {
+		// XSAVE64 [rsi], XRSTOR64 [rsi]
+		at := uint64(0x2fc0) // 64 bytes in page 2, the rest in page 3, which may only be read
+		copy(m.page[0][:], []byte{0x48, 0x0f, 0xae, 0x26, 0x48, 0x0f, 0xae, 0x2e})
+		fillVectors(r, 1)
+		r.gpr[0], r.gpr[2], r.gpr[6] = r.xcr0, 0, at
+		if ev := run(c, 1); ev != fault || r.rip != 0 || le.Uint64(c.ram[48:]) != 0x3000 {
+			t.Fatalf("event %d at %#x for %#x", ev, r.rip, le.Uint64(c.ram[48:]))
 		}
-	}
-	r.gpr[0], r.gpr[2], r.gpr[6] = 7, 0, at
-	if ev := run(c, 1); ev != fault || r.rip != 0 || le.Uint64(c.ram[48:]) != 0x3000 {
-		t.Fatalf("event %d at %#x for %#x", ev, r.rip, le.Uint64(c.ram[48:]))
-	}
-	for _, b := range m.page[2][0xfc0:] {
-		if b != 0 {
-			t.Fatal("XSAVE wrote before its fault")
+		for _, b := range m.page[2][0xfc0:] {
+			if b != 0 {
+				t.Fatal("XSAVE wrote before its fault")
+			}
 		}
-	}
-	m.access[3] = 3
-	saved := r.ymm
-	if run(c, 1) != EvBudget || r.rip != 4 {
-		t.Fatal("xsave")
-	}
-	r.ymm = [16][32]byte{}
-	r.mxcsr = 0
-	if run(c, 1) != EvBudget || r.ymm != saved || r.mxcsr != 0x1f80 {
-		t.Fatal("xrstor")
-	}
+		m.access[3] = 3
+		saved, k := r.zmm, r.k
+		if run(c, 1) != EvBudget || r.rip != 4 {
+			t.Fatal("xsave")
+		}
+		r.zmm, r.k = [32][64]byte{}, [8]uint64{}
+		r.mxcsr = 0
+		if run(c, 1) != EvBudget || r.zmm != saved || r.k != k || r.mxcsr != 0x1f80 {
+			t.Fatal("xrstor")
+		}
+	})
 }
 
 // What glibc's _dl_runtime_resolve_xsavec does around a lookup of a
 // symbol: XSAVEC of every component that it knows of (0xee: SSE, AVX and
 // AVX-512's), into an area whose header it has cleared, and XRSTOR of the
-// same. Every vector register and MXCSR come back, and x87 is left alone.
+// same. Every vector register, opmask register and MXCSR comes back, and
+// x87 is left alone.
 func TestXSaveGlibcResolver(t *testing.T) {
-	c, m, r := v3CPU(t)
-	// xsavec [rsp+0x40]; vzeroall; ldmxcsr [rsp]; xrstor [rsp+0x40]
-	copy(m.page[0][:], []byte{0x0f, 0xc7, 0x64, 0x24, 0x40, 0xc5, 0xfc, 0x77, 0x0f, 0xae, 0x14, 0x24, 0x0f, 0xae, 0x6c, 0x24, 0x40})
-	for seed, upper := range []bool{true, false} {
-		for i := range r.ymm {
-			for j := range r.ymm[i] {
-				r.ymm[i][j] = byte(i*7 + j*13 + seed)
-				if j >= 16 && !upper {
-					r.ymm[i][j] = 0
+	levels(t, func(t *testing.T, c *CPU, m *testMemory, r *registers) {
+		// xsavec [rsp+0x40]; vzeroall; ldmxcsr [rsp]; xrstor [rsp+0x40]
+		copy(m.page[0][:], []byte{0x0f, 0xc7, 0x64, 0x24, 0x40, 0xc5, 0xfc, 0x77, 0x0f, 0xae, 0x14, 0x24, 0x0f, 0xae, 0x6c, 0x24, 0x40})
+		for seed, upper := range []bool{true, false} {
+			fillVectors(r, seed)
+			if !upper {
+				for i := range 16 {
+					clear(r.zmm[i][16:])
 				}
 			}
+			r.mxcsr, r.fpuCW = 0x1fa0|uint32(seed)<<13, 0x27f
+			saved, k, mxcsr := r.zmm, r.k, r.mxcsr
+			r.rip, r.gpr[0], r.gpr[2], r.gpr[4] = 0, 0xee, 0, 0x4000
+			area := m.page[4][0x40 : 0x40+xsaveSize]
+			for i := range area {
+				area[i] = 0x5a
+			}
+			clear(area[512+16 : 576])
+			le.PutUint32(m.page[4][:], 0x1f80)
+			// VZEROALL zeros ZMM0 to ZMM15, and leaves the others.
+			zeroed := saved
+			for i := range 16 {
+				zeroed[i] = [64]byte{}
+			}
+			if run(c, 3) != EvBudget || r.zmm != zeroed || r.k != k || r.mxcsr != 0x1f80 {
+				t.Fatal("xsavec, vzeroall, ldmxcsr")
+			}
+			if got, want := le.Uint64(area[520:]), 1<<63|r.xcr0&0xee; got != want {
+				t.Fatalf("XCOMP_BV %#x", got)
+			}
+			r.fpuCW = 0x37f
+			r.k = [8]uint64{}
+			clear(r.zmm[16:])
+			if run(c, 1) != EvBudget || r.zmm != saved || r.k != k || r.mxcsr != mxcsr || r.fpuCW != 0x37f {
+				t.Fatalf("xrstor: mxcsr %#x", r.mxcsr)
+			}
 		}
-		r.mxcsr, r.fpuCW = 0x1fa0|uint32(seed)<<13, 0x27f
-		saved, mxcsr := r.ymm, r.mxcsr
-		r.rip, r.gpr[0], r.gpr[2], r.gpr[4] = 0, 0xee, 0, 0x4000
-		area := m.page[4][0x40 : 0x40+xsaveSize]
-		for i := range area {
-			area[i] = 0x5a
+	})
+}
+
+// The components of AVX-512 where the manuals put them: in the standard
+// form at the offsets of CPUID leaf 0xD, in the compacted form one after
+// the other in the order of their numbers, only those of XCOMP_BV; and
+// XSTATE_BV says which are in use.
+func TestXSaveAVX512Layout(t *testing.T) {
+	c, m, r := v4CPU(t)
+	const area = 0x2000
+	a := m.page[2][:]
+	exec := func(code []byte, rfbm uint64) {
+		t.Helper()
+		copy(m.page[0][:], code)
+		r.rip, r.gpr[0], r.gpr[2], r.gpr[6] = 0, rfbm, 0, area
+		if ev := run(c, 1); ev != EvBudget {
+			t.Fatalf("%x: event %d", code, ev)
 		}
-		clear(area[512+16 : 576])
-		le.PutUint32(m.page[4][:], 0x1f80)
-		if run(c, 3) != EvBudget || r.ymm != [16][32]byte{} || r.mxcsr != 0x1f80 {
-			t.Fatal("xsavec, vzeroall, ldmxcsr")
+	}
+	xsave, xsavec, xrstor := []byte{0x48, 0x0f, 0xae, 0x26}, []byte{0x48, 0x0f, 0xc7, 0x26}, []byte{0x48, 0x0f, 0xae, 0x2e}
+	fillVectors(r, 3)
+	saved, k := r.zmm, r.k
+	clear(a)
+	exec(xsave, 0xe7)
+	if bv := le.Uint64(a[512:]); bv != 0xe6 {
+		t.Fatalf("XSTATE_BV %#x", bv)
+	}
+	for i := range 16 {
+		if string(a[576+16*i:][:16]) != string(saved[i][16:32]) || string(a[0x480+32*i:][:32]) != string(saved[i][32:]) ||
+			string(a[0x680+64*i:][:64]) != string(saved[16+i][:]) || i < 8 && le.Uint64(a[0x440+8*i:]) != k[i] {
+			t.Fatalf("standard form: register %d", i)
 		}
-		if got, want := le.Uint64(area[520:]), uint64(1<<63|6); got != want {
-			t.Fatalf("XCOMP_BV %#x", got)
+	}
+
+	// Of the opmask registers and ZMM16 to ZMM31 only, the opmask
+	// registers right after the header.
+	for i := range a {
+		a[i] = 0x77
+	}
+	clear(a[512:576])
+	exec(xsavec, 0xa2)
+	if bv, comp := le.Uint64(a[512:]), le.Uint64(a[520:]); bv != 0xa2 || comp != 1<<63|0xa2 {
+		t.Fatalf("compacted: XSTATE_BV %#x, XCOMP_BV %#x", bv, comp)
+	}
+	for i := range 16 {
+		if string(a[640+64*i:][:64]) != string(saved[16+i][:]) || i < 8 && le.Uint64(a[576+8*i:]) != k[i] {
+			t.Fatalf("compacted form: register %d", i)
 		}
-		r.fpuCW = 0x37f
-		if run(c, 1) != EvBudget || r.ymm != saved || r.mxcsr != mxcsr || r.fpuCW != 0x37f {
-			t.Fatalf("xrstor: mxcsr %#x", r.mxcsr)
+	}
+	if end := 640 + 1024; a[end] != 0x77 {
+		t.Fatal("compacted form: past its end")
+	}
+
+	// XRSTOR of all with that area: what it does not hold comes back to
+	// its initial state.
+	r.zmm, r.k = [32][64]byte{}, [8]uint64{}
+	for i := range 32 {
+		r.zmm[i][63] = 1
+	}
+	exec(xrstor, 0xe7)
+	for i := range 32 {
+		want := [64]byte{}
+		if i >= 16 {
+			want = saved[i]
+		} else {
+			copy(want[:16], saved[i][:16])
 		}
+		if r.zmm[i] != want {
+			t.Fatalf("compacted XRSTOR: ZMM%d %x", i, r.zmm[i])
+		}
+	}
+	if r.k != k {
+		t.Fatalf("compacted XRSTOR: k %x", r.k)
+	}
+
+	// With the opmask registers and ZMM16 to ZMM31 in their initial
+	// state, XSAVEOPT does not write them and XSAVE flags them not in
+	// use.
+	r.zmm, r.k = saved, [8]uint64{}
+	clear(r.zmm[16:])
+	for i := range a {
+		a[i] = 0x77
+	}
+	clear(a[512:576])
+	exec([]byte{0x48, 0x0f, 0xae, 0x36}, 0xe7)
+	if bv := le.Uint64(a[512:]); bv != 0x46 || a[0x440] != 0x77 || a[0x680] != 0x77 || a[0x480] != saved[0][32] {
+		t.Fatalf("xsaveopt: XSTATE_BV %#x, %#x %#x %#x", bv, a[0x440], a[0x680], a[0x480])
+	}
+	exec(xsave, 0xe7)
+	if bv := le.Uint64(a[512:]); bv != 0x46 || a[0x440] != 0 || a[0x680] != 0 {
+		t.Fatalf("xsave: XSTATE_BV %#x", bv)
+	}
+
+	// A task whose XCR0 lacks AVX-512's components saves only AVX's.
+	r.xcr0 = 7
+	for i := range a {
+		a[i] = 0x77
+	}
+	clear(a[512:576])
+	exec(xsavec, 0xff)
+	if comp := le.Uint64(a[520:]); comp != 1<<63|7 || a[832] != 0x77 {
+		t.Fatalf("XCR0 7: XCOMP_BV %#x", comp)
 	}
 }

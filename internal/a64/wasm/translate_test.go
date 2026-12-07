@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -141,7 +143,7 @@ func BenchmarkWasmTranslate(b *testing.B) {
 // TestWasmCoverage lists the instructions that the interpreter takes and
 // the translator leaves to it, among random words, with how many of each
 // it left and an example: by the disassembler's name, or the word's top
-// bits where it has none. It runs with WT_COVERAGE=1.
+// bits where it has none, and SVE's by sveName. It runs with WT_COVERAGE=1.
 func TestWasmCoverage(t *testing.T) {
 	if os.Getenv("WT_COVERAGE") == "" {
 		t.Skip("WT_COVERAGE=1 lists what the translator leaves to the interpreter")
@@ -162,7 +164,9 @@ func TestWasmCoverage(t *testing.T) {
 			continue
 		}
 		name := fmt.Sprintf("?%02x/%x", w>>24, w>>21&7)
-		if inst, err := arm64asm.Decode(le.AppendUint32(nil, w)); err == nil {
+		if w>>25&15 == 2 {
+			name = sveName(w)
+		} else if inst, err := arm64asm.Decode(le.AppendUint32(nil, w)); err == nil {
 			name = inst.Op.String()
 		}
 		c := by[name]
@@ -194,7 +198,24 @@ func TestWasmCoverage(t *testing.T) {
 	var b strings.Builder
 	for _, name := range names {
 		c := by[name]
-		fmt.Fprintf(&b, "%-12s %6d of %-6d %08x\n", name, c.all-c.took, c.all, c.example)
+		fmt.Fprintf(&b, "%-20s %6d of %-6d %08x\n", name, c.all-c.took, c.all, c.example)
 	}
 	t.Logf("%d kinds, %d not all translated:\n%s", len(by), len(names), b.String())
+}
+
+// sveName is what TestWasmCoverage calls an instruction of SVE: SVE and
+// the method that translates its form, or the form's group and its index
+// there (zForms) if the interpreter alone runs it.
+func sveName(w uint32) string {
+	g := w>>28&14 | w>>24&1
+	for i, f := range zForms[g] {
+		if w&f.mask == f.value {
+			if f.run == nil {
+				return fmt.Sprintf("SVE %d.%d", g, i)
+			}
+			name := runtime.FuncForPC(reflect.ValueOf(f.run).Pointer()).Name()
+			return "SVE " + name[strings.LastIndex(name, ".")+1:]
+		}
+	}
+	return fmt.Sprintf("SVE %d", g)
 }

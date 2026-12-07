@@ -48,6 +48,13 @@ const (
 // xMaxBlock is the most instructions in a block.
 const xMaxBlock = 64
 
+// xMaxCode is about the most bytes of WebAssembly in a block: it ends at
+// the first instruction past them. The engine takes long to optimize a
+// function much larger, and runs it slower meanwhile, and the 512-bit
+// loops that compilers unroll grow that large: a VFMADD of 16 singles is
+// some 8 KB.
+const xMaxCode = 32 << 10
+
 // An xwtr translates a block: it is a w.Block, whose registers are
 // RAX to R15, with the flags and the instructions of x86-64.
 type xwtr struct {
@@ -57,6 +64,25 @@ type xwtr struct {
 	// XMM2 while a VEX instruction runs as one of SSE on a lane of its
 	// operands (vex.go).
 	lane *[3]uint32
+	// ev, when not nil, is the EVEX instruction being translated, kept in
+	// evs, and guard, when not nil, pushes whether its opmask selects
+	// element e of the lane that an instruction of SSE computes (evex.go).
+	ev    *xevex
+	evs   xevex
+	guard func(e int)
+	// k512 says that the block has left for the interpreter already
+	// unless XCR0 enables the state of AVX-512.
+	k512 bool
+	// Of the ZMM registers, a bit for each: zclean, those whose upper
+	// halves are zeros here, as an instruction of VEX left them, at depth
+	// zdepth of the code, which is an instruction's own; zsince, those
+	// that an instruction of EVEX wrote, here or before. zround has those
+	// that are clean wherever the block goes round again, and zloop, of
+	// the block as a loop, those that its first translation found to be;
+	// zagain is 1 + an i32 local, 0 until the loop goes round.
+	zclean, zsince, zround, zloop uint32
+	zdepth                        int
+	zagain                        uint32
 	// em emits the floating point, for all the blocks that the translator
 	// makes.
 	em *w.Emitter
@@ -71,25 +97,51 @@ type xwtr struct {
 	fa, fb, fr, fc, fl, fz, va, t0, t1, t2, t3 uint32 // i64
 	h, u0                                      uint32 // i32
 
-	cpu  *x64.CPU
-	page []byte
+	cpu *x64.CPU
+	// code is the block's page, and the page after it once more gave
+	// that (w.ISA.Translate): the block may go on into it.
+	code []byte
+	more func() []byte
 	off  uint64   // where the block starts in its page
 	at   []uint64 // where its instructions start, and the end of the last
 	k    int      // the instruction being translated
 	fill uint32
 	inst x.Inst
 
-	// A jump ahead in the page goes on at its target (follow), in the same
+	// A jump ahead in code goes on at its target (follow), in the same
 	// block; end is the end of the bytes that the block was made from.
 	follow int64
 	end    uint64
+
+	// crossing says what the instruction being translated has of an
+	// access that crosses into the next page (lookup): xcWrite, one that
+	// writes, whose copy goes to both pages after the instruction where
+	// the i32 local cross - 1 is not zero.
+	crossing uint8
+	cross    uint32
 }
 
-// xArch is x86-64 for a w.Block.
+// Of an instruction, its access that crosses into the next page.
+const (
+	xcNone = iota
+	xcRead
+	xcWrite
+)
+
+// xrScratch is where struct kw_x64_regs has the bytes of an access that
+// crosses into the next page (w.CrossFill): the x87 registers, which the
+// interpreter alone uses.
+const xrScratch = 320
+
+// xArch is x86-64 for a w.Block: its registers are RAX to R15, and the
+// opmask registers K0 to K7 from xrK on.
 var xArch = func() *w.Arch {
 	a := &w.Arch{PC: xrRIP, Align: 1, KindBits: 5}
 	for n := range 16 {
 		a.RegOff[n] = uint32(8 * n)
+	}
+	for n := range 8 {
+		a.RegOff[xrK+n] = x64.FrameK + uint32(8*n)
 	}
 	return a
 }()
@@ -98,13 +150,16 @@ var xArch = func() *w.Arch {
 // translating allocates, which the collector of Go in WebAssembly feels.
 var xwtrs = sync.Pool{New: func() any { return new(xwtr) }}
 
-func newXwtr(cpu *x64.CPU, page []byte, off uint64, feat w.Features) *xwtr {
+func newXwtr(cpu *x64.CPU, code []byte, off uint64, more func() []byte, feat w.Features) *xwtr {
 	t := xwtrs.Get().(*xwtr)
 	t.Arch, t.Flags = xArch, t
 	t.Reset()
 	t.lane, t.fk, t.fn, t.fdirty = nil, 0, 0, false
-	t.cpu, t.page, t.off, t.at, t.k, t.fill = cpu, page, off, t.at[:0], 0, 0
+	t.ev, t.guard, t.k512 = nil, nil, false
+	t.zclean, t.zsince, t.zround, t.zloop, t.zagain = 0, 0, ^uint32(0), 0, 0
+	t.cpu, t.code, t.more, t.off, t.at, t.k, t.fill = cpu, code, more, off, t.at[:0], 0, 0
 	t.follow, t.end = 0, 0
+	t.crossing, t.cross = xcNone, 0
 	if t.em == nil {
 		t.em = &w.Emitter{C: &t.C, Temp: t.Tmp, Bail: t.bail, Inexact: t.precision, Denormal: true, Sticky: t.sticky}
 	}
@@ -120,7 +175,7 @@ func newXwtr(cpu *x64.CPU, page []byte, off uint64, feat w.Features) *xwtr {
 
 // free gives the translator back, for another block.
 func (t *xwtr) free() {
-	t.cpu, t.page = nil, nil
+	t.cpu, t.code, t.more = nil, nil, nil
 	xwtrs.Put(t)
 }
 
@@ -128,16 +183,23 @@ func (t *xwtr) free() {
 // what it began of one that it then could not translate.
 type xsnap struct {
 	w.Snap
-	fk     uint8
-	fn     int
-	fdirty bool
+	fk                     uint8
+	fn                     int
+	fdirty                 bool
+	k512                   bool
+	zclean, zsince, zround uint32
+	crossing               uint8
 }
 
-func (t *xwtr) save() xsnap { return xsnap{t.Save(), t.fk, t.fn, t.fdirty} }
+func (t *xwtr) save() xsnap {
+	return xsnap{t.Save(), t.fk, t.fn, t.fdirty, t.k512, t.zclean, t.zsince, t.zround, t.crossing}
+}
 
 func (t *xwtr) restore(s xsnap) {
 	t.Restore(s.Snap)
-	t.fk, t.fn, t.fdirty = s.fk, s.fn, s.fdirty
+	t.fk, t.fn, t.fdirty, t.k512 = s.fk, s.fn, s.fdirty, s.k512
+	t.zclean, t.zsince, t.zround = s.zclean, s.zsince, s.zround
+	t.crossing = s.crossing
 }
 
 func (t *xwtr) mask(n int) {
@@ -504,6 +566,30 @@ func (t *xwtr) EnterLoop(c *w.Code) {
 // exitHere leaves for the host to run the instruction being translated.
 func (t *xwtr) exitHere() { t.ExitIn(t.k, int64(t.at[t.k]), w.ResultHost) }
 
+// ExitIn and ExitEnd are the block's, after an exit past the instruction
+// being translated has its access that crossed into the next page, if it
+// wrote, copied to both pages (uncross).
+func (t *xwtr) ExitIn(done int, off int64, code int32) {
+	if done != t.k {
+		t.uncross()
+	}
+	t.Block.ExitIn(done, off, code)
+}
+
+func (t *xwtr) ExitEnd(pc func(), code int32) {
+	t.uncross()
+	t.Block.ExitEnd(pc, code)
+}
+
+// uncross has the copy of the bytes of the instruction's access that
+// crossed into the next page, of one that writes, go to both pages
+// (w.Uncross), where it did cross.
+func (t *xwtr) uncross() {
+	if t.crossing == xcWrite {
+		w.Uncross(&t.C, t.fill, t.cross-1)
+	}
+}
+
 // target notes a branch to offset at of the page.
 func (t *xwtr) target(at uint64) { t.Target(int64(at)) }
 
@@ -554,10 +640,42 @@ func (t *xwtr) address(m x.Mem, seg bool) bool {
 
 // lookup leaves in h the kernel's address of n bytes at the guest address
 // on the stack, or leaves the block for the interpreter.
-func (t *xwtr) lookup(n int, access int) {
-	t.C.LocalSet(t.va)
-	w.Lookup(&t.C, t.va, t.E, n, access, t.fill, t.exitHere)
-	t.C.LocalSet(t.h)
+func (t *xwtr) lookup(n int, access int) { t.lookupSplit(n, access, false) }
+
+// lookupSplit is lookup, and with split, of bytes that may cross into the
+// next page, which fill copies where they do (w.LookupCross): h is the
+// copy's address then, which the instruction reads and writes as it would
+// the bytes, and one that writes them has the copy go to both pages after
+// it (uncross). An instruction has one such access, its first.
+func (t *xwtr) lookupSplit(n int, access int, split bool) {
+	c := &t.C
+	c.LocalSet(t.va)
+	if !split || n < 2 || n > w.CrossMax || t.crossing != xcNone {
+		w.Lookup(c, t.va, t.E, n, access, t.fill, t.exitHere)
+		c.LocalSet(t.h)
+		return
+	}
+	got := t.E
+	t.crossing = xcRead
+	if access == w.Store || access == w.Modify {
+		if t.cross == 0 {
+			t.cross = t.Local(w.I32) + 1
+		}
+		got, t.crossing = t.cross-1, xcWrite
+	}
+	w.LookupCross(c, t.va, t.E, got, n, access, xrScratch, t.fill, t.exitHere)
+	c.LocalSet(t.h)
+}
+
+// splits says whether the n bytes of memory operand m may cross into the
+// next page, for lookupSplit: those of an address relative to the
+// instruction's own do or do not, as the translator finds.
+func (t *xwtr) splits(m x.Mem, n int) bool {
+	if (m.Base == x.RIP || m.Base == x.EIP) && m.Index == 0 && t.inst.AddrSize == 64 && m.Segment != x.FS && m.Segment != x.GS {
+		at := (t.next() + uint64(m.Disp)) & 0xfff
+		return at+uint64(n) > 4096
+	}
+	return true
 }
 
 // xload and xstore are the instructions that load and store n bytes of an
@@ -671,7 +789,7 @@ func (t *xwtr) operand(a x.Arg, n int, access int) (o xopnd, ok bool) {
 		if !t.address(v, true) {
 			return o, false
 		}
-		t.lookup(n, access)
+		t.lookupSplit(n, access, t.splits(v, n))
 		h := t.Tmp(w.I32)
 		c.LocalGet(t.h)
 		c.LocalSet(h)
@@ -690,6 +808,7 @@ func (t *xwtr) again(to int64) bool {
 		return false
 	}
 	t.SelfLoop = true
+	t.zround &= t.zclean
 	if !t.Loop {
 		return false
 	}
@@ -698,6 +817,11 @@ func (t *xwtr) again(to int64) bool {
 		t.flags()
 		t.C.LocalSet(t.fl)
 	}
+	if t.zagain != 0 {
+		t.C.I32Const(1)
+		t.C.LocalSet(t.zagain - 1)
+	}
+	t.uncross()
 	t.Again()
 	return true
 }
@@ -714,18 +838,33 @@ func (t *xwtr) body() int {
 		t.k = k
 		t.ResetTmp()
 		t.at = append(t.at[:k], at)
-		if at >= 4096 || k == xMaxBlock {
+		if uint64(len(t.code))-at < 15 && t.more != nil {
+			// Near the end of the page: the page after, if there is one.
+			if c := t.more(); c != nil {
+				t.code = c
+			}
+			t.more = nil
+		}
+		// The second time, as a loop, the block is as long as it was:
+		// its code is not the same size.
+		if at >= uint64(len(t.code)) || k == xMaxBlock || k > 0 && !t.Loop && t.C.Len() > xMaxCode {
 			t.ExitIn(-1, int64(at), w.ResultContinue)
 			return k
 		}
 		inst, ok := t.decode(at)
+		if !ok && uint64(len(t.code))-at < 15 {
+			// One that code may not have all of: it starts a block of
+			// its own, which may have the page after it.
+			t.ExitIn(-1, int64(at), w.ResultContinue)
+			return k
+		}
 		if ok {
 			t.inst = inst
 			t.at = append(t.at[:k+1], at+uint64(inst.Len))
 		}
 		s := t.save()
 		end := false
-		t.follow = -1
+		t.follow, t.zdepth = -1, t.C.Depth()
 		if ok {
 			ok, end = t.one()
 		}
@@ -734,6 +873,8 @@ func (t *xwtr) body() int {
 			t.ExitIn(-1, int64(at), w.ResultHost)
 			return k
 		}
+		t.uncross()
+		t.crossing = xcNone
 		t.end = max(t.end, at+uint64(inst.Len))
 		if end {
 			return k + 1
@@ -744,10 +885,10 @@ func (t *xwtr) body() int {
 	}
 }
 
-// decode decodes the instruction at offset at, if it is all in the page and
-// one that the interpreter would run.
+// decode decodes the instruction at offset at, if it is all in code and one
+// that the interpreter would run.
 func (t *xwtr) decode(at uint64) (x.Inst, bool) {
-	data := t.page[at:]
+	data := t.code[at:]
 	var inst x.Inst
 	var err error
 	if len(data) >= 15 && t.cpu != nil {
@@ -772,6 +913,9 @@ func (t *xwtr) decode(at uint64) (x.Inst, bool) {
 // their order: the first that takes it.
 func (t *xwtr) one() (ok, end bool) {
 	i := &t.inst
+	if x64.IsEVEX(i) {
+		return t.evex(), false
+	}
 	for _, arg := range i.Args[:2] {
 		if r, isReg := arg.(x.Reg); isReg && r >= x.M0 && r <= x.M7 {
 			return false, false // MMX
@@ -812,20 +956,22 @@ func (t *xwtr) args() (op x.Op, a, b x.Arg, n int) {
 	return i.Op, i.Args[0], i.Args[1], t.width(i.Args[0])
 }
 
-// translate translates the block at offset off of page, for a host whose
+// translate translates the block at offset off of page, which may go on
+// into the page after that more gives (w.ISA.Translate), for a host whose
 // WebAssembly does feat beyond what every block needs.
-func translate(cpu *x64.CPU, page []byte, off uint64, feat w.Features) (f w.Func, n int, targets []uint64) {
-	t := newXwtr(cpu, page, off, feat)
+func translate(cpu *x64.CPU, page []byte, off uint64, more func() []byte, feat w.Features) (f w.Func, n int, targets []uint64) {
+	t := newXwtr(cpu, page, off, more, feat)
 	defer func() { t.free() }()
 	n = t.body()
 	if n == 0 {
 		return f, 0, nil
 	}
 	if t.SelfLoop && optLoops {
-		// Again, as a loop.
+		// Again, as a loop, of the code that the block was made of.
+		code, round := t.code, t.zround
 		t.free()
-		t = newXwtr(cpu, page, off, feat)
-		t.Loop = true
+		t = newXwtr(cpu, code, off, nil, feat)
+		t.Loop, t.zloop = true, round
 		if t.body() != n {
 			panic("x64: a block translates to another length as a loop")
 		}
