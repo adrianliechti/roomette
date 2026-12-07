@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -62,15 +63,15 @@ func balloonConfig(d *virtiotest.Driver) (target, given uint32) {
 // The host asks for pages through the configuration, and the driver gives
 // and takes them back on the inflating and deflating queues.
 func TestBalloonInflates(t *testing.T) {
-	var bal Balloon
-	d := virtiotest.New(t, &bal.dev, 1<<20)
-	bal.dev.attach(d.Mem, host.Discard)
+	var bal balloon
+	d := virtiotest.New(t, &bal, 1<<20)
+	bal.attach(d.Mem, host.Discard)
 	if want := uint64(balloonDeflateOnOOM | balloonReporting); d.Features&0xffffff != want {
 		t.Fatalf("features %#x, want %#x", d.Features, want)
 	}
 
 	generation := d.Generation()
-	bal.Ask(64 << 10)
+	bal.ask(16)
 	select {
 	case <-d.Woken:
 	default:
@@ -101,7 +102,7 @@ func TestBalloonInflates(t *testing.T) {
 	if used := d.Used(balloonInflate); len(used) != 1 {
 		t.Fatalf("%d chains returned, want 1", len(used))
 	}
-	if got := bal.Given(); got != 64<<10 {
+	if got := bal.givenBytes(); got != 64<<10 {
 		t.Fatalf("given %d, want %d", got, 64<<10)
 	}
 	if _, given := balloonConfig(d); given != 16 {
@@ -117,7 +118,7 @@ func TestBalloonInflates(t *testing.T) {
 	d.Add(balloonDeflate, [][]byte{pfns(100, 8)})
 	d.Kick(balloonDeflate)
 	d.Used(balloonDeflate)
-	if got := bal.Given(); got != 32<<10 {
+	if got := bal.givenBytes(); got != 32<<10 {
 		t.Fatalf("given %d after deflating, want %d", got, 32<<10)
 	}
 	// Page numbers beyond the memory are not the host's to give back, nor
@@ -126,7 +127,7 @@ func TestBalloonInflates(t *testing.T) {
 	d.Add(balloonInflate, [][]byte{pfns(1<<20, 4)})
 	d.Add(balloonInflate, [][]byte{pfns(1<<32-2, 2)})
 	d.Kick(balloonInflate)
-	if got := bal.Given(); got != 32<<10 {
+	if got := bal.givenBytes(); got != 32<<10 {
 		t.Fatalf("given %d, want %d", got, 32<<10)
 	}
 	// A page counts once, however often the guest names it, and one that
@@ -135,12 +136,8 @@ func TestBalloonInflates(t *testing.T) {
 	d.Add(balloonDeflate, [][]byte{pfns(200, 8)})
 	d.Kick(balloonInflate)
 	d.Kick(balloonDeflate)
-	if got := bal.Given(); got != 32<<10 {
+	if got := bal.givenBytes(); got != 32<<10 {
 		t.Fatalf("given %d, want %d", got, 32<<10)
-	}
-	// Another guest's memory is not this balloon's while it has one.
-	if bal.dev.attach(make([]byte, balloonPage), host.Discard) {
-		t.Fatal("a balloon took the memory of a second guest")
 	}
 }
 
@@ -148,10 +145,10 @@ func TestBalloonInflates(t *testing.T) {
 // that are the same memory over and over: the host keeps no more of them
 // than a batch, and counts no page that the guest does not have.
 func TestBalloonManyPageNumbers(t *testing.T) {
-	var bal Balloon
+	var bal balloon
 	const size = 4 << 20
-	d := virtiotest.New(t, &bal.dev, size)
-	bal.dev.attach(d.Mem, host.Discard)
+	d := virtiotest.New(t, &bal, size)
+	bal.attach(d.Mem, host.Discard)
 	// The numbers are of the guest's upper half and of as much beyond it:
 	// the queue and the numbers themselves are in the lower half, which
 	// the host does not discard under them.
@@ -174,21 +171,21 @@ func TestBalloonManyPageNumbers(t *testing.T) {
 	binary.LittleEndian.PutUint16(d.Mem[avail+4:], 0)
 	binary.LittleEndian.PutUint16(d.Mem[avail+2:], 1)
 	d.Kick(balloonInflate)
-	if held := cap(bal.dev.pages); held > balloonBatch {
+	if held := cap(bal.pages); held > balloonBatch {
 		t.Errorf("the host kept %d page numbers of one request", held)
 	}
 	// 1024 page numbers are read, as many as the guest has pages, and
 	// half of them are pages of the guest.
-	if got := bal.Given(); got != 512*balloonPage {
+	if got := bal.givenBytes(); got != 512*balloonPage {
 		t.Errorf("given %d, want %d", got, 512*balloonPage)
 	}
 }
 
-// A guest that gives a page now and then does not keep Reclaim.
+// A guest that gives a page now and then does not keep reclaim.
 func TestBalloonReclaimSettles(t *testing.T) {
-	var bal Balloon
-	d := virtiotest.New(t, &bal.dev, 1<<20)
-	bal.dev.attach(d.Mem, host.Discard)
+	var bal balloon
+	d := virtiotest.New(t, &bal, 1<<20)
+	bal.attach(d.Mem, host.Discard)
 	done, driven := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(driven)
@@ -206,17 +203,18 @@ func TestBalloonReclaimSettles(t *testing.T) {
 	defer func() { close(done); <-driven }()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	if _, err := bal.Reclaim(ctx); err != nil {
-		t.Errorf("Reclaim did not settle: %v", err)
+	bal.reclaim(ctx)
+	if ctx.Err() != nil {
+		t.Error("reclaim did not settle")
 	}
 }
 
 // A report is the free memory itself, which comes back to the guest with
 // the chain.
 func TestBalloonReports(t *testing.T) {
-	var bal Balloon
-	d := virtiotest.New(t, &bal.dev, 1<<20)
-	bal.dev.attach(d.Mem, host.Discard)
+	var bal balloon
+	d := virtiotest.New(t, &bal, 1<<20)
+	bal.attach(d.Mem, host.Discard)
 	r := d.Add(balloonReports, nil, 3*balloonPage)
 	for i := range r.In[0] {
 		r.In[0][i] = 1
@@ -227,25 +225,18 @@ func TestBalloonReports(t *testing.T) {
 	if used := d.Used(balloonReports); len(used) != 1 || used[0].Head != r.Head {
 		t.Fatalf("returned %v, want the report", used)
 	}
-	if bal.Given() != 0 {
+	if bal.givenBytes() != 0 {
 		t.Fatal("reported memory counts as given")
 	}
 }
 
-// Reclaim asks for everything until the guest gives no more, then lets it
-// have its memory again.
-func TestBalloonReclaim(t *testing.T) {
-	var bal Balloon
-	if _, err := bal.Reclaim(t.Context()); err == nil {
-		t.Fatal("Reclaim without a driver did not fail")
-	}
-	d := virtiotest.New(t, &bal.dev, 1<<20)
-	bal.dev.attach(d.Mem, host.Discard)
-
-	// The driver gives what is asked as far as its 64 pages from page 128
-	// go, 16 at a time, and takes them back as the host asks for less.
+// drive is a driver that gives what the host asks for as far as its 64
+// pages from page 128 go, 16 at a time, and takes them back as the host
+// asks for less, until the test ends.
+func drive(t *testing.T, d *virtiotest.Driver) {
 	done := make(chan struct{})
 	driven := make(chan struct{})
+	t.Cleanup(func() { close(done); <-driven })
 	go func() {
 		defer close(driven)
 		var held uint32
@@ -275,21 +266,78 @@ func TestBalloonReclaim(t *testing.T) {
 			}
 		}
 	}()
-	defer func() { close(done); <-driven }()
+}
+
+// deflated waits until the guest has all of its memory again.
+func deflated(t *testing.T, bal *balloon) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); bal.givenBytes() != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the guest kept %d bytes after reclaim", bal.givenBytes())
+		}
+	}
+}
+
+// reclaim asks for everything until the guest gives no more, then lets it
+// have its memory again. Without a driver, there is nothing to ask.
+func TestBalloonReclaim(t *testing.T) {
+	var bal balloon
+	if got := bal.reclaim(t.Context()); got != 0 {
+		t.Fatalf("reclaim without a driver got %d bytes", got)
+	}
+	d := virtiotest.New(t, &bal, 1<<20)
+	bal.attach(d.Mem, host.Discard)
+	drive(t, d)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	got, err := bal.Reclaim(ctx)
-	if err != nil {
-		t.Fatal(err)
+	if got := bal.reclaim(ctx); got != 64*balloonPage {
+		t.Fatalf("reclaim got %d bytes, want %d", got, 64*balloonPage)
 	}
-	if got != 64*balloonPage {
-		t.Fatalf("Reclaim got %d bytes, want %d", got, 64*balloonPage)
+	if ctx.Err() != nil {
+		t.Fatal("reclaim did not settle")
 	}
-	for deadline := time.Now().Add(5 * time.Second); bal.Given() != 0; time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("the guest kept %d bytes after Reclaim", bal.Given())
+	deflated(t, &bal)
+}
+
+// The host reclaims a guest's memory when its own runs short, and only
+// then.
+func TestBalloonWatch(t *testing.T) {
+	var short atomic.Bool
+	got := make(chan int64, 1)
+	memoryShort = short.Load
+	reclaimed = func(given int64) { got <- given }
+	t.Cleanup(func() { memoryShort, reclaimed = host.MemoryShort, func(int64) {} })
+
+	var bal balloon
+	d := virtiotest.New(t, &bal, 1<<20)
+	bal.attach(d.Mem, host.Discard)
+	drive(t, d)
+	ctx, cancel := context.WithCancel(t.Context())
+	watched := make(chan struct{})
+	defer func() { cancel(); <-watched }()
+	go func() { defer close(watched); bal.watch(ctx) }()
+
+	select {
+	case <-got:
+		t.Fatal("the host reclaimed while it had memory enough")
+	case <-time.After(pressurePoll + pressurePoll/2):
+	}
+	short.Store(true)
+	select {
+	case given := <-got:
+		if given != 64*balloonPage {
+			t.Fatalf("the guest gave %d bytes, want %d", given, 64*balloonPage)
 		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the host did not reclaim when its memory ran short")
+	}
+	deflated(t, &bal)
+	// Once it has, it leaves the guest alone for a while.
+	select {
+	case <-got:
+		t.Fatal("the host reclaimed again at once")
+	case <-time.After(pressurePoll + pressurePoll/2):
 	}
 }
 

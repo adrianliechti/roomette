@@ -5,7 +5,6 @@ package roomette
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"os"
 	"slices"
 	"sync"
@@ -16,15 +15,18 @@ import (
 )
 
 // A guest has a virtio-balloon device (virtio 1.2, 5.5), through which the
-// host gets memory of the guest back, in two ways that the stock driver
-// has. One is free page reporting: the guest's kernel tells the host which
-// memory it has no use for, in blocks of 4 MiB, a while after it became
-// free, and the host gives that memory back to its own system. So a guest
-// takes the memory that it uses, not what it used at most. The other is
-// the balloon itself, with which the host asks for memory (Balloon): the
-// driver takes pages from the guest's use, dropping page cache for them
-// where it has to, and tells the host which, and the host gives them back.
-// The memory comes back to the guest when it writes to it again.
+// host gets memory of the guest back, in the two ways that the stock driver
+// has, and with nothing for a program to call. One is free page reporting:
+// the guest's kernel tells the host which memory it has no use for, in
+// blocks of 4 MiB, a while after it became free, and the host gives that
+// memory back to its own system. So a guest takes the memory that it uses,
+// not what it used at most. The other is the balloon itself, which the host
+// inflates when its memory runs short (host.MemoryShort): the driver takes
+// pages from the guest's use, dropping page cache for them where it has
+// to, and tells the host which, and the host gives them back. Then the
+// host lets the guest have them again, and the guest takes memory back as
+// it needs it. What the guest gives so is mostly a copy of what the host
+// has in its own page cache: the files of its disks and shares.
 const (
 	balloonDeflateOnOOM = 1 << 2 // VIRTIO_BALLOON_F_DEFLATE_ON_OOM
 	balloonReporting    = 1 << 5 // VIRTIO_BALLOON_F_REPORTING
@@ -42,52 +44,51 @@ const (
 	// balloonBatch is how many page numbers of a request are sorted
 	// together into runs: the stock driver sends no more with one.
 	balloonBatch = 256
+
+	// How often the host looks at its memory, and how long it leaves a
+	// guest alone after it took what the guest could give: the guest's
+	// programs may wait for memory while it gives, and what it gives
+	// again so soon is little.
+	pressurePoll = time.Second
+	reclaimPause = 30 * time.Second
 )
 
-// A Balloon asks a running guest for memory back (Config.Balloon). The
-// guest gives what it can spare of what the host asks for: memory that is
-// free, and page cache that it drops. It keeps what it gave from use until
-// the host asks for less again, and with too little memory left for its
-// programs it takes some back. A Balloon is for one guest at a time.
-//
-// Memory that the guest frees comes back to the host without a Balloon, a
-// few seconds after: a Balloon is for the memory that the guest still
-// uses, such as files that it read.
-type Balloon struct {
-	dev     balloon
-	reclaim sync.Mutex // one Reclaim at a time
+// memoryShort says whether the host's memory runs short, and reclaimed is
+// told how much a guest gave each time it was asked: variables for the
+// tests.
+var (
+	memoryShort = host.MemoryShort
+	reclaimed   = func(given int64) {}
+)
+
+// watch reclaims the guest's memory whenever the host's runs short, until
+// ctx ends.
+func (b *balloon) watch(ctx context.Context) {
+	tick := time.NewTicker(pressurePoll)
+	defer tick.Stop()
+	var last time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		if !last.IsZero() && time.Since(last) < reclaimPause || !b.started() || !memoryShort() {
+			continue
+		}
+		reclaimed(b.reclaim(ctx))
+		last = time.Now()
+	}
 }
 
-// Ask asks the guest to give the host n bytes of its memory, in pages of
-// 4 KiB, or to take back what it gave beyond that. It returns at once: the
-// guest gives the memory a while after, as far as it can (Given).
-func (b *Balloon) Ask(n int64) {
-	b.dev.ask(uint32(max(0, min(n, MaxMemory)) / balloonPage))
-}
-
-// Given is how much of its memory the guest has given the host: the pages
-// of its memory that it named and did not take back, each counted once.
-func (b *Balloon) Given() int64 {
-	b.dev.mu.Lock()
-	defer b.dev.mu.Unlock()
-	return int64(b.dev.given) * balloonPage
-}
-
-// Reclaim asks the guest for all of its memory until it gives less than a
+// reclaim asks the guest for all of its memory until it gives less than a
 // mebibyte in half a second, then lets it have its memory again, and
 // returns how much it gave. What the guest could spare, such as its page
 // cache, is the host's again, and the guest takes memory back as it needs
-// it. Its programs may wait for memory while the guest gives. A guest that
-// gives slowly keeps Reclaim until ctx ends. Reclaim fails if the guest's
-// driver does not have the device, and one Reclaim waits for another.
-func (b *Balloon) Reclaim(ctx context.Context) (int64, error) {
-	b.reclaim.Lock()
-	defer b.reclaim.Unlock()
-	if !b.dev.started() {
-		return 0, errors.New("roomette: the guest has no balloon driver")
-	}
-	defer b.Ask(0)
-	b.Ask(MaxMemory)
+// it. A guest that gives slowly keeps reclaim until ctx ends.
+func (b *balloon) reclaim(ctx context.Context) int64 {
+	defer b.ask(0)
+	b.ask(MaxMemory / balloonPage)
 	// The stock driver gives a mebibyte with each request, and pauses for
 	// 200 ms where it found no page to give before it looks again: the
 	// guest has given all it can when it gave less for longer.
@@ -95,23 +96,32 @@ func (b *Balloon) Reclaim(ctx context.Context) (int64, error) {
 		settle = 500 * time.Millisecond
 		step   = balloonBatch * balloonPage
 	)
-	most := b.Given()
+	most := b.givenBytes()
 	mark, since := most, time.Now()
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
-	for time.Since(since) < settle && b.dev.started() {
+	for time.Since(since) < settle && b.started() {
 		select {
 		case <-ctx.Done():
-			return most, ctx.Err()
+			return most
 		case <-tick.C:
 		}
-		n := b.Given()
+		n := b.givenBytes()
 		most = max(most, n)
 		if n >= mark+step {
 			mark, since = n, time.Now()
 		}
 	}
-	return most, nil
+	return most
+}
+
+// givenBytes is how much of its memory the guest has given the host: the
+// pages of its memory that it named and did not take back, each counted
+// once.
+func (b *balloon) givenBytes() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return int64(b.given) * balloonPage
 }
 
 type balloon struct {
@@ -132,16 +142,11 @@ type balloon struct {
 	changed       bool
 }
 
-// attach gives the balloon the memory of the guest that it is for, and
-// reports whether it had none: it is for one guest at a time.
-func (b *balloon) attach(mem []byte, release func([]byte)) bool {
+// attach gives the balloon the memory of the guest that it is for.
+func (b *balloon) attach(mem []byte, release func([]byte)) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.mem != nil {
-		return false
-	}
 	b.mem, b.release = mem, release
-	return true
+	b.mu.Unlock()
 }
 
 // detach takes the memory away when the guest has ended.

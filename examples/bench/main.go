@@ -24,7 +24,9 @@
 // 512 MiB. So do the reclaim workloads, which fill a gibibyte of the
 // guest's page cache and print how much memory the host process has
 // (Linux only) after each step. They run last: the memory that they give
-// back, the host has to fault in again for whatever runs after them.
+// back, the host has to fault in again for whatever runs after them. The
+// guest's page cache the host gets back only when its own memory runs
+// short, which a bench does not arrange.
 //
 // The net workloads move data over TCP between the guest and a listener on
 // the gateway (Network.Listen, and ListenAt for IPv6), and between the
@@ -127,13 +129,12 @@ var workloads = []workload{
 	{"rng", "hwrng", 4, `[ -e /dev/hwrng ] && $B dd if=/dev/hwrng of=/dev/null bs=4k count=1024 status=none || echo "no /dev/hwrng"`},
 
 	// The host's memory: after a boot, with a gibibyte in the page cache,
-	// after a gibibyte that the guest freed, and after the host asked for
-	// what it can have back. The disk stays open from the second on: the
-	// kernel drops the pages of a disk that no program has open.
+	// and after a gibibyte that the guest freed. The disk stays open from
+	// the second on: the kernel drops the pages of a disk that no program
+	// has open.
 	{"reclaim", "rss boot", 0, `host rss`},
 	{"reclaim", "page cache 1 GiB", 1024, `exec 9< /dev/vda; $B dd if=/dev/vda of=/dev/null bs=1M count=1024 status=none; host rss`},
 	{"reclaim", "tmpfs 1 GiB freed", 0, `$B dd if=/dev/zero of=/tmp/r bs=1M count=1024 status=none; $B rm /tmp/r; $B sleep 4; host rss`},
-	{"reclaim", "ask back", 0, `host reclaim; host rss`},
 }
 
 // netMiB is how much each of the net workloads moves.
@@ -297,7 +298,7 @@ func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox, simd s
 
 	files["init"] = []byte(strings.NewReplacer(vars...).Replace(script.String()))
 	input, answer := io.Pipe()
-	t := &timer{start: time.Now(), answer: answer, balloon: &roomette.Balloon{}}
+	t := &timer{start: time.Now(), answer: answer}
 	err = roomette.Run(context.Background(), roomette.Config{
 		Kernel:       kernel,
 		Console:      t,
@@ -307,7 +308,6 @@ func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox, simd s
 		Memory:       memory,
 		CPUs:         cpus,
 		Network:      n,
-		Balloon:      t.balloon,
 	})
 	fmt.Printf("%-22s %8.3f s\n", "total", time.Since(t.start).Seconds())
 	return err
@@ -340,8 +340,7 @@ type timer struct {
 	answer       io.Writer
 	// failed is that the guest printed something during the workload,
 	// which is an error: the workloads print nothing else.
-	failed  bool
-	balloon *roomette.Balloon
+	failed bool
 }
 
 func (t *timer) Write(p []byte) (int, error) {
@@ -395,13 +394,6 @@ func (t *timer) hostRequest(request string) string {
 	switch request {
 	case "rss":
 		return fmt.Sprintf("  %-20s %10s", "host memory", rss())
-	case "reclaim":
-		start := time.Now()
-		n, err := t.balloon.Reclaim(context.Background())
-		if err != nil {
-			return fmt.Sprintf("  %-20s %v", "asked back", err)
-		}
-		return fmt.Sprintf("  %-20s %6d MiB in %.3f s", "given back", n>>20, time.Since(start).Seconds())
 	}
 	return "unknown host request " + request
 }

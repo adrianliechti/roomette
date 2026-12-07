@@ -41,7 +41,7 @@ The devices are virtio-mmio devices (virtio 1.2, 4.2), the console among them, w
 | virtio-console (`CONFIG_VIRTIO_CONSOLE`) | [`console.go`](../../console.go) | `hvc0`, the console: what the guest writes goes to `Config.Console`, and `Config.ConsoleInput` is what it reads. In the browser, the page's terminal. Input waits until the guest runs its first program: the driver drops what comes before its port is set up, and a device with one port is not told when that is. |
 | virtio-blk (`CONFIG_VIRTIO_BLK`) | [`blk.go`](../../blk.go) | `/dev/vda`, `/dev/vdb`, …, with a queue for each CPU, flush, discard and write-zeroes |
 | virtio-net (`CONFIG_VIRTIO_NET`) | [`net.go`](../../net.go) | `eth0`, with checksums and TCP segmentation left to the host in both directions |
-| virtio-balloon (`CONFIG_VIRTIO_BALLOON`, `CONFIG_PAGE_REPORTING`) | [`balloon.go`](../../balloon.go) | free page reporting: memory that the guest frees goes back to the host; and the balloon, with which the host asks for memory that the guest uses (`Config.Balloon`), deflated on OOM |
+| virtio-balloon (`CONFIG_VIRTIO_BALLOON`, `CONFIG_PAGE_REPORTING`) | [`balloon.go`](../../balloon.go) | free page reporting: memory that the guest frees goes back to the host; and the balloon, which the host inflates when its own memory runs short, deflated on OOM |
 | virtio-rng (`CONFIG_HW_RANDOM_VIRTIO`) | [`rng.go`](../../rng.go) | `/dev/hwrng`, and entropy for the kernel's random number generator, from the host's |
 | virtio-vsock (`CONFIG_VIRTIO_VSOCKETS`) | [`vsock`](../../vsock) | `AF_VSOCK` streams to the host |
 | virtio-fs (`CONFIG_VIRTIO_FS`) | [`virtiofs`](../../virtiofs) | `mount -t virtiofs` of the host's directories |
