@@ -24,3 +24,5 @@ The initramfs's `/init`, the scripts under `/usr/lib/kw/`, `kw-overlay` and `kwb
 ## Build tools
 
 These run during the kernel build and do not end up in the bundle: LLVM with Roomette's [wasm-ld patches](../tools/kernel/patches/llvm) (Apache-2.0 WITH LLVM-exception), Binaryen (Apache-2.0), and the Kbuild toolchain shim [`llvm-wrapper.py`](../tools/kernel/llvm-wrapper.py), adapted from linux-wasm (GPL-2.0-only).
+
+[tools/syscalls](../tools/syscalls) builds and runs gVisor's system call tests (Apache-2.0) with abseil, googletest and benchmark (Apache-2.0), which it fetches when it runs: none of them is part of Roomette or of its repository.

@@ -19,3 +19,9 @@ tasks:
     dir: '{{.TASKFILE_DIR}}'
     cmds:
       - python3 tools/checklocks/run.py
+
+  syscalls:
+    desc: Run gVisor's system call tests in guests (arguments go to tools/syscalls/run.py)
+    dir: '{{.TASKFILE_DIR}}'
+    cmds:
+      - python3 tools/syscalls/run.py {{.CLI_ARGS}}

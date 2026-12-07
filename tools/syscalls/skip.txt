@@ -1,0 +1,119 @@
+# The tests and cases of gVisor's system call tests that run.py leaves out,
+# a line each, with why after #: a test's name for the whole test, or the
+# test and a googletest pattern of its cases, name:Suite.Case (* matches
+# any characters). [x86_64] or [aarch64] before one is for the programs of
+# that architecture only.
+
+# -- What gVisor's runner gives a test and run.py does not --------------------
+
+bind_external_test     # binds to sockets that gVisor's runner makes on the host
+connect_external_test  # connects to sockets that gVisor's runner serves on the host
+pipe_external_test     # opens named pipes that gVisor's runner makes on the host
+host_pty_test          # takes a terminal of the host from gVisor's runner
+vfio_pci_device_test   # opens a VFIO device of the host
+prctl_test:PrctlTest.OrphansReparentedToSubreaper  # runs test/cmd/test_app, a Go program that is not built
+
+# -- What the guest's kernel is not built with (roomette_defconfig) -----------
+
+keys_test       # no keyrings (CONFIG_KEYS)
+proc_keys_test  # no keyrings (CONFIG_KEYS)
+mempolicy_test  # no NUMA (CONFIG_NUMA): get_mempolicy and set_mempolicy fail with ENOSYS
+unshare_test:*MbindMoveAll  # mbind, without NUMA
+iptables_test   # no iptables (CONFIG_IP_NF_IPTABLES): netfilter is nftables
+ip6tables_test  # no ip6tables (CONFIG_IP6_NF_IPTABLES)
+cgroup2_test:Cgroup2Test.MemoryCurrent  # no memory controller (CONFIG_MEMCG)
+cgroup2_test:Cgroup2Test.MemoryIsChargedToNearestAncestorWithController  # no memory controller (CONFIG_MEMCG)
+socket_netlink_route_test:*AddAndRemoveRule/1  # no IPv6 policy routing (CONFIG_IPV6_MULTIPLE_TABLES): EAFNOSUPPORT
+socket_netlink_netfilter_test:MasqRuleTest/*  # no nft masq expression (CONFIG_NFT_MASQ)
+socket_netlink_netfilter_test:CTRuleTest/*    # no nft ct expression (CONFIG_NFT_CT)
+socket_netlink_netfilter_test:FibRuleTest/*   # no nft fib expressions (CONFIG_NFT_FIB_INET)
+socket_netlink_netfilter_test:NetlinkNetfilterTest.CommentMatchRevision  # no comment match (CONFIG_NETFILTER_XT_MATCH_COMMENT)
+socket_netlink_netfilter_test:CompatCommentTests/*AddCompatRule/IPv4  # no comment match (CONFIG_NETFILTER_XT_MATCH_COMMENT)
+socket_netlink_netfilter_test:CompatCommentTests/*AddCompatRule/IPv6  # no comment match
+socket_netlink_netfilter_test:CompatCommentTests/*AddCompatRule/Inet  # no comment match
+socket_netlink_netfilter_test:CompatCommentTests/*AddCompatRule/InfoToo*  # no comment match
+socket_netlink_netfilter_test:CompatRuleDumpTests/*RuleDump/CommentMatch  # no comment match
+
+# The kernel ticks 100 times a second (HZ=100), and Linux keeps a socket's
+# timeouts in ticks: the 44 ms or 8 ms that these set reads back as 40 ms
+# or 10 ms. (They take a tick to be a divisor of 4 ms, as at HZ 250 or
+# 1000.)
+socket_abstract_test:*.SetGet*Timeout*       # HZ=100
+socket_domain_test:*.SetGet*Timeout*         # HZ=100
+socket_filesystem_test:*.SetGet*Timeout*     # HZ=100
+socket_ip_tcp_loopback_test:*.SetGet*Timeout*  # HZ=100
+socket_ip_udp_loopback_test:*.SetGet*Timeout*  # HZ=100
+socket_netlink_test:*.GetReceiveTimeout/*    # HZ=100
+
+# -- What Roomette's guest does differently -----------------------------------
+
+# A task stays on the CPU that it starts on (ARCH_TASKS_STAY_ON_CPU): its
+# affinity is that CPU alone, where the tests take it to be more than one
+# (and LargeCpuMask's mask of every CPU is refused with EINVAL).
+affinity_test:AffinityTest.NewThread
+affinity_test:AffinityTest.ConsistentWithProcCpuInfo
+affinity_test:AffinityTest.ConsistentWithProcStat
+affinity_test:AffinityTest.SmallCpuMask
+affinity_test:AffinityTest.SetAffinityOtherUidRequiresCapSysNice
+affinity_test:AffinityTest.LargeCpuMask
+
+# vmalloc() hands out physically contiguous memory (VMALLOC_FLAT), as
+# kmalloc does: a file table for 4M descriptors (32 MiB) cannot be had.
+dup_test:RlimitTest.DupLimitedByNROpenSysctl  # ENOMEM
+
+# A program's bss and brk are mapped executable as well: arch/wasm keeps
+# Linux's default VMA_DATA_DEFAULT_FLAGS (VMA_DATA_FLAGS_EXEC), where arm64
+# and x86 have VMA_DATA_FLAGS_TSK_EXEC, so /proc/PID/maps reads rwxp where
+# the test expects rw-p.
+exec_binary_test:ElfTest.DataSegment
+exec_binary_test:ElfTest.AnonOnlySegment
+exec_binary_test:ElfTest.PIE
+exec_binary_test:ElfTest.PIENonZeroStart
+
+# The a64 translator has no top-byte ignore: PR_SET_TAGGED_ADDR_CTRL fails
+# with EINVAL, and fault_test's program dies of SIGSEGV with a tagged
+# address.
+[aarch64] fault_test:TaggedAddressesTest.*
+[aarch64] prctl_test:PrctlTest.TaggedAddrCtrl
+
+# With two CPUs, IPv6's duplicate address detection, which a kernel worker
+# finishes after the address is added (on loopback without probing), is
+# mostly not done when the test binds to the address right after: 3 of 20
+# runs pass, and 20 of 20 on one CPU.
+network_namespace_test:NetworkNamespaceTest.IPv6FlushedOnDown
+
+# The guest takes a timer interrupt at the end of a slice of user code, in
+# the idle loop or in cond_resched(), not at a system call: a task that
+# runs for less than a slice and then sleeps is never the one running at a
+# tick, and the CPU-time limits and timers that Linux checks at the tick
+# (here RLIMIT_CPU's SIGKILL) are not checked for it. The test's
+# grandchild burns the CPU between ppoll()s of a microsecond and is never
+# killed; one that only burns is killed on time. (On Linux, too, such a
+# task is checked only at the ticks that come while it runs: 12 s of CPU
+# went by before a limit of 3 s killed it on Linux 6.18.)
+timers_test:TimerTest.RlimitCpuInheritedAcrossFork
+
+# -- What the tests take of Linux that Linux does not do ----------------------
+
+# Linux 6.18 and 7.3 let a socket bind to 127.0.0.1 in a new network
+# namespace before its loopback interface is up; the test expects
+# EADDRNOTAVAIL.
+network_namespace_test:NetworkNamespaceTest.LoopbackAddressesAddedOnUp
+
+# Expects a packet longer than a frame of the ring to be copied to the
+# socket's queue as well (TP_STATUS_COPY), which Linux does only with
+# PACKET_COPY_THRESH set, and the test does not set it: recvfrom() waits
+# forever.
+packet_mmap_test:PacketMmapTest.MmapCopy
+
+# Writes to the TUN device without bringing it up, which Linux refuses with
+# EIO (drivers/net/tun.c), and then reads for the reply forever. gVisor's
+# interfaces start up.
+tuntap_test:TuntapTest.TUNNoPacketInfo
+
+# -- What the build gets wrong ------------------------------------------------
+
+# GCC drops the store to an "=m" output of an asm statement whose result
+# is not read again, so the test checks a value that was never written
+# (on Linux on arm64 as well).
+[aarch64] fpsig_nested_test:FPSigTest.NestedSignals
