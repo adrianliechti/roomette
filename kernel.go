@@ -57,9 +57,10 @@ type Config struct {
 	Network *Network
 	// Certificates are certificate authorities for the guest to trust
 	// besides its distribution's, such as HostCertificates(). Before the
-	// distribution's init starts, the boot layer's rc adds them to its
-	// trust store, with update-ca-certificates or update-ca-trust, or else
-	// at the end of its bundle of certificates. It does where they changed
+	// distribution's init starts, the boot layer's rc adds those that the
+	// bundle of its image lacks to its trust store, with
+	// update-ca-certificates or update-ca-trust, or else at the end of its
+	// bundle of certificates. It does where they changed
 	// since the last boot of a distribution whose changes the data disk
 	// keeps, and takes them out again when there are none.
 	Certificates []*x509.Certificate
