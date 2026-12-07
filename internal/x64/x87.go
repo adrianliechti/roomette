@@ -262,7 +262,8 @@ func (c *CPU) x87() bool {
 		c.setST(0, r)
 		c.setST(idx, l)
 		return true
-	case x.FCOM, x.FCOMP, x.FCOMPP, x.FCOMI, x.FCOMIP, x.FUCOM, x.FUCOMP, x.FUCOMPP, x.FUCOMI, x.FUCOMIP, x.FTST:
+	case x.FCOM, x.FCOMP, x.FCOMPP, x.FCOMI, x.FCOMIP, x.FUCOM, x.FUCOMP, x.FUCOMPP, x.FUCOMI, x.FUCOMIP, x.FTST,
+		x.FICOM, x.FICOMP:
 		left := c.x87arg(nil, false)
 		arg := b
 		if arg == nil {
@@ -271,7 +272,7 @@ func (c *CPU) x87() bool {
 		if arg == nil {
 			arg = x.F1
 		}
-		right := c.x87arg(arg, false)
+		right := c.x87arg(arg, op == x.FICOM || op == x.FICOMP)
 		if op == x.FTST {
 			right = extended{}
 		}
@@ -291,19 +292,39 @@ func (c *CPU) x87() bool {
 			c.r.fpuSW = c.r.fpuSW&^0x4500 | uint16(flag(less, 1<<8)|flag(equal, 1<<14)|flag(unordered, 1<<10))
 		}
 		switch op {
-		case x.FCOMP, x.FCOMIP, x.FUCOMP, x.FUCOMIP:
+		case x.FCOMP, x.FCOMIP, x.FUCOMP, x.FUCOMIP, x.FICOMP:
 			c.popST()
 		case x.FCOMPP, x.FUCOMPP:
 			c.popST()
 			c.popST()
 		}
 		return true
-	case x.FADD, x.FADDP, x.FSUB, x.FSUBP, x.FSUBR, x.FSUBRP, x.FMUL, x.FMULP, x.FDIV, x.FDIVP, x.FDIVR, x.FDIVRP:
+	case x.FADD, x.FADDP, x.FSUB, x.FSUBP, x.FSUBR, x.FSUBRP, x.FMUL, x.FMULP, x.FDIV, x.FDIVP, x.FDIVR, x.FDIVRP,
+		x.FIADD, x.FISUB, x.FISUBR, x.FIMUL, x.FIDIV, x.FIDIVR:
+		// The FI forms take a 16- or 32-bit integer from memory, and are
+		// the operation of the same name on ST(0) otherwise.
+		integer := true
+		switch op {
+		case x.FIADD:
+			op = x.FADD
+		case x.FISUB:
+			op = x.FSUB
+		case x.FISUBR:
+			op = x.FSUBR
+		case x.FIMUL:
+			op = x.FMUL
+		case x.FIDIV:
+			op = x.FDIV
+		case x.FIDIVR:
+			op = x.FDIVR
+		default:
+			integer = false
+		}
 		dst, src := x.F0, a
 		if d, ok := a.(x.Reg); ok && b != nil {
 			dst, src = d, b
 		}
-		l, r := c.x87arg(dst, false), c.x87arg(src, false)
+		l, r := c.x87arg(dst, false), c.x87arg(src, integer)
 		if c.event != running {
 			return true
 		}
