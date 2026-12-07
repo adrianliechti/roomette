@@ -122,6 +122,10 @@ var workloads = []workload{
 	{"net", "tcp6 host down", netMiB, `$B nc @HOST6@ @HOSTDOWN@ > /dev/null < /dev/null`},
 	{"net", "tcp6 host up", netMiB, `$B dd if=/dev/zero bs=1M count=@MIB@ status=none | $B nc @HOST6@ @HOSTUP@ > /dev/null`},
 	{"net", "tcp connect x500", 0, `i=0; while [ $i -lt 500 ]; do $B nc @HOST@ @HOSTECHO@ < /dev/null > /dev/null; i=$((i+1)); done`},
+	// Four connections at once, over the device's one pair of queues: what
+	// -cpus gains for the network.
+	{"net", "4x tcp gateway down", 4 * netMiB, `for j in 1 2 3 4; do ($B nc @GW@ @GWDOWN@ > /dev/null < /dev/null) & done; wait`},
+	{"net", "4x tcp gateway up", 4 * netMiB, `for j in 1 2 3 4; do ($B dd if=/dev/zero bs=1M count=@MIB@ status=none | $B nc @GW@ @GWUP@ > /dev/null) & done; wait`},
 
 	// Random numbers: the kernel's own, and the host's through virtio-rng
 	// where the guest has it.
