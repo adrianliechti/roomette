@@ -43,6 +43,7 @@ const (
 // The features of every device: the transport's own.
 const (
 	featureIndirect = 1 << 28 // VIRTIO_RING_F_INDIRECT_DESC
+	featureEventIdx = 1 << 29 // VIRTIO_RING_F_EVENT_IDX
 	featureVersion1 = 1 << 32 // VIRTIO_F_VERSION_1
 )
 
@@ -159,7 +160,7 @@ func (s *slot) reset() {
 		s.dev.Stop()
 	}
 	for _, q := range s.queues {
-		q.set(nil, 0, 0, 0, 0)
+		q.set(nil, 0, 0, 0, 0, false)
 	}
 	s.queues = nil
 	s.regs = registers{}
@@ -192,17 +193,24 @@ func (s *slot) setQueue(q int, n uint32, desc, avail, used uint64) bool {
 		s.queues = append(s.queues, &Queue{slot: s})
 	}
 	if n == 0 {
-		s.queues[q].set(nil, 0, 0, 0, 0)
+		s.queues[q].set(nil, 0, 0, 0, 0, false)
 		return true
 	}
 	mem := s.bus.mem
 	size := uint64(len(mem))
 	in := func(at, length uint64) bool { return length <= size && at <= size-length }
+	// With event indices each ring has 16 bits more, which the host reads
+	// and writes in the word that has them.
+	event := s.regs.accepted&featureEventIdx != 0
+	more := uint64(2)
+	if event {
+		more = 4
+	}
 	if n > uint32(s.sizes[q]) || n&(n-1) != 0 || desc%8 != 0 || avail%4 != 0 || used%4 != 0 ||
-		!in(desc, 16*uint64(n)) || !in(avail, 6+2*uint64(n)) || !in(used, 6+8*uint64(n)) {
+		!in(desc, 16*uint64(n)) || !in(avail, 4+more+2*uint64(n)) || !in(used, 4+more+8*uint64(n)) {
 		return false
 	}
-	s.queues[q].set(mem, n, desc, avail, used)
+	s.queues[q].set(mem, n, desc, avail, used, event)
 	return true
 }
 
