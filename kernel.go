@@ -2,8 +2,10 @@
 package roomette
 
 import (
+	"crypto/x509"
 	_ "embed"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"os"
 	"sync/atomic"
@@ -53,14 +55,14 @@ type Config struct {
 	// Network, from NewNetwork, is the guest's eth0. Without it the guest
 	// has no network.
 	Network *Network
-	// Certificates, PEM, are certificate authorities for the guest to
-	// trust besides its distribution's, such as HostCertificates(). Before
-	// the distribution's init starts, the boot layer's rc adds them to its
+	// Certificates are certificate authorities for the guest to trust
+	// besides its distribution's, such as HostCertificates(). Before the
+	// distribution's init starts, the boot layer's rc adds them to its
 	// trust store, with update-ca-certificates or update-ca-trust, or else
 	// at the end of its bundle of certificates. It does where they changed
 	// since the last boot of a distribution whose changes the data disk
 	// keeps, and takes them out again when there are none.
-	Certificates []byte
+	Certificates []*x509.Certificate
 	// Sockets is the guest's AF_VSOCK device: streams between programs of
 	// the guest and the host, with no network between them (vsock.New).
 	// Without it the guest has no such sockets.
@@ -82,6 +84,31 @@ type Config struct {
 	// instead where the host has no translator for them, and those for
 	// x86-64 do on an ARM64 host.
 	CPUs int
+}
+
+// An ExitError is Run's error for a guest that ended, but not by powering
+// off. Code says how: ExitHalt, ExitRestart or ExitPanic.
+type ExitError struct {
+	Code int
+}
+
+// The codes of an ExitError.
+const (
+	ExitHalt    = 1   // the guest halted, which is how one reports failure
+	ExitRestart = 2   // the guest restarted
+	ExitPanic   = 253 // the guest's kernel panicked: the console says why
+)
+
+func (e *ExitError) Error() string {
+	switch e.Code {
+	case ExitHalt:
+		return "roomette: the guest halted"
+	case ExitRestart:
+		return "roomette: the guest restarted"
+	case ExitPanic:
+		return "roomette: the guest's kernel panicked"
+	}
+	return fmt.Sprintf("roomette: the guest exited with code %d", e.Code)
 }
 
 // MaxCPUs is the most CPUs a guest may have: what the kernel is built for

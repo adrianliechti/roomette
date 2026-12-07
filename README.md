@@ -54,7 +54,7 @@ func main() {
 hello from Linux 7.3.7+ aarch64
 ```
 
-`Run` blocks until the guest powers off or the context is cancelled. It returns an error if the guest halts instead, which is how a guest reports failure.
+`Run` blocks until the guest powers off or the context is cancelled. If the guest ends another way it returns an `*ExitError`, whose `Code` says how: `ExitHalt` when it halts, which is how a guest reports failure, `ExitRestart` when it restarts, and `ExitPanic` when its kernel panics.
 
 | Field | Purpose |
 | --- | --- |
@@ -64,7 +64,7 @@ hello from Linux 7.3.7+ aarch64
 | `ConsoleInput` | Optional. What the guest's programs read from the console, as if typed at a terminal; it waits until the guest runs its first program. `Console` is never read from. |
 | `Disks` | Files attached as block devices `/dev/vda`, `/dev/vdb` and so on. |
 | `Network` | An optional private network from `NewNetwork`: the guest's `eth0`. |
-| `Certificates` | Optional. Certificate authorities, as PEM, for the guest to trust besides its distribution's. `HostCertificates()` gives those that the host trusts, such as a company's root for a proxy that inspects TLS. See [Proxies and certificates](#proxies-and-certificates). |
+| `Certificates` | Optional. Certificate authorities (`[]*x509.Certificate`) for the guest to trust besides its distribution's. `HostCertificates()` gives those that the host trusts, such as a company's root for a proxy that inspects TLS. See [Proxies and certificates](#proxies-and-certificates). |
 | `Sockets` | The guest's `AF_VSOCK` sockets, from `vsock.New`: streams between guest programs and this process with no network between them. See [Sockets](#sockets). |
 | `Shares` | File systems of the host, such as a directory, that the guest mounts with `mount -t virtiofs`. See [Shared directories](#shared-directories). |
 | `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 128 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory, and those that it frees go back to the host within seconds. The kernel touches about 1.5 % of them when it boots, for its record of every page: 2 GiB and a second for a guest of 128 GiB. |
@@ -105,7 +105,7 @@ The bundled kernel runs little-endian Linux ELF64 programs. Linux reads the mach
 | --- | --- | --- |
 | AArch64 Linux (`linux/arm64`), ARMv8.0 up to what Docker's Linux VM offers on Apple silicon, and SVE | Translated | Translated |
 | x86-64 Linux (`linux/amd64`), baseline, v2 or v3 | Translated | Translated |
-| x86-64-v4 (AVX-512), with `ROOMETTE_X64_LEVEL=v4` | Translated | Translated |
+| x86-64-v4 (AVX-512) | Unsupported | Translated where the host's processor has AVX-512 |
 | AArch64 with SVE2, SME or MTE | Unsupported | Unsupported |
 | 32-bit Arm, i386, RISC-V and other Linux targets | Unsupported | Unsupported |
 | Mach-O, PE, or a standalone Wasm/WASI program | Unsupported | Unsupported |
@@ -114,11 +114,11 @@ Run `file ./app` on the host to see a program's format and target. A static ELF 
 
 **AArch64 guests** see the features that Docker's Linux VM reports on Apple silicon, in `/proc/cpuinfo` and `AT_HWCAP` alike: AES, PMULL, SHA1, SHA2, SHA3, SHA512, CRC32, LSE and LSE2, RDM, DotProd, FP16 and FHM, BF16, FCMA, JSCVT, FRINT32/64, LRCPC and LRCPC2, FlagM and FlagM2, DPB and DPB2, DIT, SB, pointer authentication and AFP. Pointer authentication uses an implementation-defined algorithm whose PAC is zero: a signed pointer looks unsigned, and a failed authentication leaves a pointer that faults where Apple's processors trap.
 
-They see SVE too, with vectors of 128 bits (`sve`, and `svebf16` with BF16): signal frames with an SVE record, `PR_SVE_SET_VL` and `PR_SVE_GET_VL`, and `NT_ARM_SVE` for `ptrace`, as on arm64. Every translator runs SVE with the host's 128-bit vectors (AdvSIMD on ARM64 hosts, which Apple's processors need, SSE or AVX on x86-64 hosts, SIMD128 in a browser) and predicates as masks of bytes, so a program built for SVE runs about as fast as its AdvSIMD build. glibc picks its SVE `memcpy`, `memmove` and `memset` then, which are as fast as the others. Gathers and scatters, the loads and stores of 2 to 4 vectors, half precision and a few rarer instructions run on the interpreter. `ROOMETTE_A64_SVE=0` takes SVE away.
+They see SVE too, with vectors of 128 bits (`sve`, and `svebf16` with BF16): signal frames with an SVE record, `PR_SVE_SET_VL` and `PR_SVE_GET_VL`, and `NT_ARM_SVE` for `ptrace`, as on arm64. Every translator runs SVE with the host's 128-bit vectors (AdvSIMD on ARM64 hosts, which Apple's processors need, SSE or AVX on x86-64 hosts, SIMD128 in a browser) and predicates as masks of bytes, so a program built for SVE runs about as fast as its AdvSIMD build. glibc picks its SVE `memcpy`, `memmove` and `memset` then, which are as fast as the others. Gathers and scatters, the loads and stores of 2 to 4 vectors, half precision and a few rarer instructions run on the interpreter.
 
-**x86-64 guests** see x86-64-v3 by default: v2 (CX16, LAHF/SAHF, POPCNT, SSE3, SSSE3, SSE4.1, SSE4.2) plus AVX, AVX2, FMA, F16C, BMI1, BMI2, LZCNT, MOVBE and XSAVE with 256-bit state. `ROOMETTE_X64_LEVEL=v2` offers v2 and only the scalar v3 extensions. `ROOMETTE_X64_LEVEL=v4` offers x86-64-v4 as well: AVX-512 F, DQ, CD, BW and VL, with ZMM0-31 and the opmask registers in XSAVE, signal frames and `ptrace`, and `avx512f`, `avx512dq`, `avx512cd`, `avx512bw` and `avx512vl` in `/proc/cpuinfo`. Guests see the same features on either host.
+**x86-64 guests** see x86-64-v3: v2 (CX16, LAHF/SAHF, POPCNT, SSE3, SSSE3, SSE4.1, SSE4.2) plus AVX, AVX2, FMA, F16C, BMI1, BMI2, LZCNT, MOVBE and XSAVE with 256-bit state. On an x86-64 host whose processor has AVX-512 they see x86-64-v4 as well: AVX-512 F, DQ, CD, BW and VL, with ZMM0-31 and the opmask registers in XSAVE, signal frames and `ptrace`, and `avx512f`, `avx512dq`, `avx512cd`, `avx512bw` and `avx512vl` in `/proc/cpuinfo`. The host decides; there is no setting. AArch64 guests see the same features on every host.
 
-x86-64-v4 is not the default because programs that were not built for it gain nothing, and on a host without AVX-512 of its own they lose a little: glibc picks its EVEX string functions once AVX512VL and AVX512BW are there, whose opmasks translated code computes with AVX2, and they run up to a sixth slower than its AVX2 ones there. On a host with AVX-512 they run as they compare on the processor itself, where glibc's EVEX `memcpy` takes 5 % longer than its AVX2 one and its `strlen` and `memchr` 2 % and 6 % less. Every translator runs AVX-512: as the guest wrote it on x86-64 hosts with AVX-512, with AVX2 on those without, with AdvSIMD on ARM64 hosts and with WebAssembly's 128-bit SIMD in a browser. A program built for v4 runs faster or slower as it does natively: its `dot` takes 266 ms on the Xeon itself, against 160 ms for v3's. Small C programs built for v3 and for v4, on the engine alone, in milliseconds on a 4-core Intel Xeon (Emerald Rapids), the best of 13 runs; the last two columns leave the host's AVX-512 unused, as on a processor without it (`memcpy`, `strlen` and `memchr` are glibc's):
+x86-64-v4 is offered only there because only there it costs nothing. Translated code then runs a guest's AVX-512 as the guest wrote it, and glibc's EVEX string functions, which glibc picks for every program once it sees AVX512VL and AVX512BW, compare with its AVX2 ones as they do on the processor itself: its EVEX `memcpy` takes 5 % longer there, its `strlen` and `memchr` 2 % and 6 % less. On a host without AVX-512, translated code would compute the opmasks with AVX2, and those functions would take up to a sixth longer than the AVX2 ones that a v3 guest gets, for programs that gain nothing from v4. The translators for such hosts are in the tree and tested (AVX2 on x86-64 hosts, AdvSIMD on ARM64 hosts, WebAssembly's 128-bit SIMD in a browser), but no guest is offered v4 on them. A program built for v4 runs faster or slower as it does natively: its `dot` takes 266 ms on the Xeon itself, against 160 ms for v3's. Small C programs built for v3 and for v4, on the engine alone, in milliseconds on a 4-core Intel Xeon (Emerald Rapids), the best of 13 runs; the last two columns are what a host without AVX-512 would pay, measured with the Xeon's left unused (`memcpy`, `strlen` and `memchr` are glibc's):
 
 | Workload | v3 program, v3 guest | v3 program, v4 guest | v4 program, v4 guest | v3 program, v4 guest, no AVX-512 on the host | v4 program, v4 guest, no AVX-512 on the host |
 | --- | --: | --: | --: | --: | --: |
@@ -154,7 +154,7 @@ The network stack logs through logrus at info level. Call `logrus.SetLevel(logru
 A guest behind a company's proxy needs the host's proxy servers and the certificate authority that the proxy signs with when it inspects TLS.
 
 - `Proxies(os.Environ())` gives the host's proxy servers as environment variables for the guest's programs: `http_proxy`, `https_proxy`, `ftp_proxy`, `all_proxy` and `no_proxy`, in lower and upper case. They are the environment's, or where it sets none, the proxy servers of macOS's or Windows' network settings; an automatic configuration (PAC) is not read. A proxy on the host's loopback, such as one that signs in to the company's, is reached at `HostIP`. `no_proxy` adds `localhost` and the guest's, the gateway's and the host's addresses and names to the host's list.
-- `HostCertificates()` gives the certificate authorities that the host trusts for TLS servers, as PEM: on Linux and the BSDs the files that Go's `crypto/x509` reads, so `SSL_CERT_FILE` and `SSL_CERT_DIR` where they are set; on macOS the system's roots and the authorities in the System and login keychains that the system trusts; on Windows the `ROOT` stores of the user and the machine, with group policy's and the enterprise's, less what a `Disallowed` store holds. Expired ones are left out.
+- `HostCertificates()` gives the certificate authorities that the host trusts for TLS servers: on Linux and the BSDs the files that Go's `crypto/x509` reads, so `SSL_CERT_FILE` and `SSL_CERT_DIR` where they are set; on macOS the system's roots and the authorities in the System and login keychains that the system trusts; on Windows the `ROOT` stores of the user and the machine, with group policy's and the enterprise's, less what a `Disallowed` store holds. Expired ones are left out.
 - `Config.Certificates` puts certificates into the guest's trust store. Before the distribution's init starts, the boot layer's `/usr/lib/kw/rc` copies them where the distribution keeps those that an administrator adds, as `roomette-*.crt`, and runs `update-ca-certificates` (Debian, Ubuntu, Alpine, openSUSE) or `update-ca-trust` (Fedora, RHEL, Arch). A distribution without either program gets them at the end of its bundle instead, such as Alpine's `ca-certificates-bundle`, between two lines of their own: what else the bundle has stays as it is. It happens only when they changed since the last start of a root whose changes the data disk keeps, and is undone when the host gives none. Programs that bring a bundle of their own, such as Node.js, do not read the distribution's.
 
 ## Sockets
@@ -344,8 +344,6 @@ Both CPUs are checked against real hardware:
 | --- | --- |
 | `ROOMETTE_NATIVE=0` | Run all guest user code in the Go interpreters. |
 | `ROOMETTE_X64_NATIVE=0` | Interpret x86-64 code while still translating AArch64 code. |
-| `ROOMETTE_X64_LEVEL=v2`, `v4` | Offer x86-64 guests v2 and the scalar v3 extensions only, or x86-64-v4 (AVX-512) as well. The default is v3. |
-| `ROOMETTE_A64_SVE=0` | Do not offer AArch64 guests SVE. |
 | `ROOMETTE_NATIVE_CODE=<MiB>` | Code cache size. The defaults are 96 MiB for AArch64 guests, and for x86-64 guests 120 MiB on ARM64 hosts and 256 MiB on x86-64 hosts. The x86-64 cache is mapped when the first x86-64 program runs. |
 | `ROOMETTE_NATIVE_STATS=1` | Print what was translated and handed back, by instruction kind (`2`: by instruction), and time the run: translated code, translation, the kernel and each host call, with per-disk I/O. On macOS trust these over a CPU profile, which overcounts code that enters the kernel often. |
 | `ROOMETTE_A64_TESTS=<dir>` | Directory of the upstream static AArch64 instruction-test programs, for `TestNativeInstructions`. |
@@ -365,7 +363,7 @@ The kernel command line takes `kw.isa=` and `kw.x86isa=` to offer guests fewer f
 - A share serves a request on the guest CPU that makes it, and that CPU waits for the host's file system: a directory on a slow drive holds it for as long.
 - A system call crosses from compiled kernel code into Go and from there into translated code, and back, so code that makes many system calls runs slower.
 - An x86-64 host has fewer registers to spare than an AArch64 guest uses, so most AArch64 guest registers live in memory there.
-- SVE2, SME and MTE are not implemented. AVX-512's embedded rounding, gathers and scatters, and a few of its rarer instructions run on the interpreter, except on x86-64 hosts with AVX-512.
+- SVE2, SME and MTE are not implemented. AVX-512's gathers and scatters run on the interpreter, and so do VRCP14 and VRSQRT14 on processors whose approximations are not the interpreter's.
 
 ## Development
 

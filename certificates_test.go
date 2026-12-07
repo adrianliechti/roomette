@@ -50,25 +50,18 @@ func pemOf(certs ...*x509.Certificate) []byte {
 	return b.Bytes()
 }
 
-// The host's certificates are each there once, without expired ones, in an
-// order of their own.
-func TestEncodeCertificates(t *testing.T) {
+// Certificates are each there once, in an order of their own.
+func TestDistinctCertificates(t *testing.T) {
 	year := time.Now().AddDate(1, 0, 0)
 	a, b := testCA(t, "a", year), testCA(t, "b", year)
-	old := testCA(t, "old", time.Now().Add(-time.Minute))
-	one := encodeCertificates([]*x509.Certificate{a, b, a, old}, time.Now())
-	two := encodeCertificates([]*x509.Certificate{b, old, a}, time.Now())
-	if !bytes.Equal(one, two) {
-		t.Fatalf("the order depends on the host's:\n%s\n%s", one, two)
-	}
-	got := parseCertificates(one)
-	if len(got) != 2 || !(got[0].Equal(a) && got[1].Equal(b) || got[0].Equal(b) && got[1].Equal(a)) {
-		t.Fatalf("got %d certificates, want a and b", len(got))
+	one, two := distinct([]*x509.Certificate{a, b, nil, a}), distinct([]*x509.Certificate{b, a})
+	if len(one) != 2 || len(two) != 2 || !one[0].Equal(two[0]) || !one[1].Equal(two[1]) || one[0].Equal(one[1]) {
+		t.Fatalf("got %d and %d certificates, want a and b in one order", len(one), len(two))
 	}
 }
 
 // On Linux, the host's certificates are those that SSL_CERT_FILE and
-// SSL_CERT_DIR name, as for crypto/x509.
+// SSL_CERT_DIR name, as for crypto/x509, without the expired ones.
 func TestHostCertificatesFromEnvironment(t *testing.T) {
 	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
 		t.Skip("the host's store is not files")
@@ -76,38 +69,38 @@ func TestHostCertificatesFromEnvironment(t *testing.T) {
 	dir := t.TempDir()
 	year := time.Now().AddDate(1, 0, 0)
 	a, b := testCA(t, "file", year), testCA(t, "dir", year)
+	old := testCA(t, "old", time.Now().Add(-time.Minute))
 	file := filepath.Join(dir, "bundle.pem")
-	os.WriteFile(file, append([]byte("junk\n"), pemOf(a)...), 0o644)
+	os.WriteFile(file, append([]byte("junk\n"), pemOf(a, old)...), 0o644)
 	os.Mkdir(filepath.Join(dir, "certs"), 0o755)
-	os.WriteFile(filepath.Join(dir, "certs", "b.pem"), pemOf(b), 0o644)
+	os.WriteFile(filepath.Join(dir, "certs", "b.pem"), pemOf(b, a), 0o644)
 	t.Setenv("SSL_CERT_FILE", file)
 	t.Setenv("SSL_CERT_DIR", filepath.Join(dir, "certs")+":"+filepath.Join(dir, "missing"))
-	out, err := HostCertificates()
+	got, err := HostCertificates()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := parseCertificates(out); len(got) != 2 {
-		t.Fatalf("got %d certificates, want 2:\n%s", len(got), out)
+	if len(got) != 2 || !(got[0].Equal(a) && got[1].Equal(b) || got[0].Equal(b) && got[1].Equal(a)) {
+		t.Fatalf("got %d certificates, want the two that have not expired, each once", len(got))
 	}
 }
 
-// Config.Certificates holds certificates only, each of which parses.
+// Config.Certificates are files of the initramfs, the same ones in
+// whatever order they come.
 func TestCertificateFiles(t *testing.T) {
 	year := time.Now().AddDate(1, 0, 0)
 	a, b := testCA(t, "a", year), testCA(t, "b", year)
-	files, err := certificateFiles(append([]byte("# comment\n"), pemOf(a, b)...))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(files) != 3 || files["kw/certificates/"] != nil || !bytes.Equal(files["kw/certificates/0001.crt"], pemOf(b)) {
+	files, again := certificateFiles([]*x509.Certificate{a, b}), certificateFiles([]*x509.Certificate{b, a, b})
+	if len(files) != 3 || files["kw/certificates/"] != nil || len(again) != 3 {
 		t.Fatalf("files: %q", files)
 	}
-	key := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte{1}})
-	bad := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte{1, 2, 3}})
-	for name, data := range map[string][]byte{"key": append(pemOf(a), key...), "none": []byte("text"), "broken": bad} {
-		if _, err := certificateFiles(data); err == nil {
-			t.Errorf("%s: no error", name)
+	for name, data := range files {
+		if !bytes.Equal(again[name], data) {
+			t.Errorf("%s differs with the order of the certificates", name)
 		}
+	}
+	if got := parseCertificates(append(files["kw/certificates/0000.crt"], files["kw/certificates/0001.crt"]...)); len(got) != 2 {
+		t.Errorf("the files hold %d certificates, want 2", len(got))
 	}
 }
 
@@ -124,7 +117,7 @@ func TestCertificatesInGuest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	year := time.Now().AddDate(1, 0, 0)
-	certs := pemOf(testCA(t, "a", year), testCA(t, "b", year))
+	certs := []*x509.Certificate{testCA(t, "a", year), testCA(t, "b", year)}
 	script := `#!/bin/busybox sh
 export PATH=/bin
 mount -t proc proc /proc

@@ -220,8 +220,9 @@ func (v *vcpu) switchTo(t *kernel.Task, a []uint64) {
 }
 
 // Run boots the guest and blocks until it powers off or the context is
-// cancelled. It returns an error if the guest halts instead, which is how a
-// guest reports failure.
+// cancelled. It returns an *ExitError if the guest ends another way: it
+// halts, which is how a guest reports failure, it restarts, or its kernel
+// panics.
 //
 // The kernel is a WebAssembly module. Run compiles it to the host's machine
 // code (internal/kernel) and serves what it imports: the devices, the clock
@@ -233,9 +234,6 @@ func Run(parent context.Context, c Config) error {
 	}
 	if size < MinMemory || size > MaxMemory || size%(64<<10) != 0 {
 		return fmt.Errorf("roomette: memory of %d bytes: it must be a multiple of 64 KiB from %d MiB to %d GiB", size, MinMemory>>20, MaxMemory>>30)
-	}
-	if err := x64.CheckLevel(); err != nil {
-		return fmt.Errorf("roomette: %w", err)
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -266,15 +264,11 @@ func Run(parent context.Context, c Config) error {
 	}
 	initFiles := c.InitFiles
 	if len(c.Certificates) > 0 {
-		certs, err := certificateFiles(c.Certificates)
-		if err != nil {
-			return fmt.Errorf("roomette: %w", err)
-		}
 		initFiles = maps.Clone(initFiles)
 		if initFiles == nil {
 			initFiles = map[string][]byte{}
 		}
-		maps.Copy(initFiles, certs)
+		maps.Copy(initFiles, certificateFiles(c.Certificates))
 	}
 	initrd, err := Section(c.Kernel, "roomette.initrd")
 	if err != nil {
@@ -721,7 +715,7 @@ func Run(parent context.Context, c Config) error {
 			return adapt(ft, func(s []uint64) {
 				var err error
 				if code := uint32(s[0]); code != 0 {
-					err = fmt.Errorf("guest exited with code %d", code)
+					err = &ExitError{Code: int(code)}
 				}
 				select {
 				case m.finished <- err:
