@@ -111,6 +111,15 @@ packet_mmap_test:PacketMmapTest.MmapCopy
 # interfaces start up.
 tuntap_test:TuntapTest.TUNNoPacketInfo
 
+# Expects TUNGETIFF to give back IFF_TUN_EXCL, which Linux leaves out of
+# what it reports (tun_flags()), and a second exclusive TUNSETIFF to fail
+# with EEXIST, where Linux's fails with EBUSY.
+tuntap_test:TuntapTest.CreateWithExclFlag
+
+# Expects a write of a frame longer than the MTU to a TAP device to fail
+# with EMSGSIZE; Linux takes frames up to 64 KiB.
+tuntap_test:TuntapTest.LargeWritesFailWithEMSGSIZE
+
 # -- What the build gets wrong ------------------------------------------------
 
 # GCC drops the store to an "=m" output of an asm statement whose result

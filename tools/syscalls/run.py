@@ -436,6 +436,10 @@ def skips(path, arch):
 
 SCRIPT = """#!/bin/busybox sh
 B=/bin/busybox
+# A session for the script, which init is not in: the tests are in it and
+# in its process group, as under gVisor's runner, and lead neither, so
+# that they can make their own.
+[ -n "$SESSION" ] || SESSION=1 exec $B setsid $B sh "$0"
 $B mkdir -p /proc /sys /dev /tmp {tests} {out}
 $B mount -t proc proc /proc
 $B mount -t sysfs sysfs /sys
@@ -451,6 +455,8 @@ $B mount -t virtiofs out {out} || exec $B poweroff -f
 # for.
 $B mkdir -p /etc /lib /usr /sbin
 [ -e /dev/fd ] || $B ln -s /proc/self/fd /dev/fd
+# What udev makes of a device node that every user may open.
+[ -e /dev/net/tun ] && $B chmod 666 /dev/net/tun
 [ -e /bin/bash ] || printf '#!/bin/busybox sh\\nexec /bin/busybox sh "$@"\\n' > /bin/bash
 $B chmod 755 /bin/bash
 # As many open files as a container gets, which some tests need.
@@ -469,10 +475,9 @@ one() {{
   # its ephemeral ports if it limits them. It has namespaces of its own,
   # as with gVisor's runner: what it changes of the network (its sysctls
   # among it), the host's name or the mounts, the tests after it do not
-  # see. It leads a session and a process group of its own, as under a
-  # shell.
+  # see.
   $B mkdir -p /tmp/t
-  (cd /tmp/t && TEST_TMPDIR=/tmp/t $B unshare -m -n -u -i -- $B setsid $B sh -c '
+  (cd /tmp/t && TEST_TMPDIR=/tmp/t $B unshare -m -n -u -i -- $B sh -c '
       $0 ip link set lo up || exit 125
       [ -z "$1" ] || echo "$1" > /proc/sys/net/ipv4/ip_local_port_range || exit 125
       shift; exec $0 timeout "$@"' \\
@@ -496,6 +501,8 @@ run() {{
       echo "@@case $1 $c"
       one "$1" "$c" "$3" {out}/"$1".cases/$n.json "$5" || rc=$?
     done
+    # A program with no cases for this architecture says so itself.
+    [ $n -gt 0 ] || one "$1" "$2" "$3" {out}/"$1".json "$5" || rc=$?
   else
     one "$1" "$2" "$3" {out}/"$1".json "$5" || rc=$?
   fi
@@ -594,7 +601,7 @@ def cases(out, name):
     skipped. None if the test wrote none (it crashed or was stopped)."""
     paths = [os.path.join(out, name + ".json")]
     each = os.path.join(out, name + ".cases")
-    if os.path.isdir(each):
+    if os.path.isdir(each) and os.listdir(each):
         paths = [os.path.join(each, f) for f in sorted(os.listdir(each))]
     result = None
     for path in paths:
