@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Mon, 7 Dec 2026 20:20:00 +0000
+Subject: [PATCH] open, proc: openat2 and fdinfo of arch/wasm's x86-64 tasks
+
+arch/wasm runs x86-64 programs beside arm64 ones (CONFIG_WASM_X86), and
+x86-64 numbers O_DIRECT, O_LARGEFILE, O_DIRECTORY and O_NOFOLLOW
+otherwise than arm64, whose numbers the kernel has. The arch translates
+them for open, openat, open_by_handle_at and fcntl. openat2 takes them
+in struct open_how, which the arch's table could not reach, so x86 tasks
+had none (ENOSYS); now sys_openat2() translates the struct's flags for a
+task with TIF_X86 and is their openat2. /proc/PID/fdinfo shows such a
+reader the flags in x86-64's numbers, as fcntl(F_GETFL) does: it read
+arm64's O_LARGEFILE (0400000), which x86-64 has as O_NOFOLLOW.
+
+diff --git a/arch/wasm/include/asm/x86.h b/arch/wasm/include/asm/x86.h
+--- a/arch/wasm/include/asm/x86.h
++++ b/arch/wasm/include/asm/x86.h
+@@ -230,6 +230,13 @@ void x86_do_signal_or_restart(struct pt_regs *regs);
+ /* x86_sys.c (process setup) */
+ void x86_start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp);
+ int x86_copy_thread(struct pt_regs *childregs, const struct kernel_clone_args *args);
++/*
++ * Open flags as x86-64 numbers them (O_DIRECT, O_LARGEFILE, O_DIRECTORY
++ * and O_NOFOLLOW differ from arm64's) and as the kernel does: openat2 and
++ * /proc/PID/fdinfo of an x86 task use these too (fs/open.c, fs/proc/fd.c).
++ */
++unsigned long x86_oflags_from_user(unsigned long f);
++long x86_oflags_to_user(long f);
+ void x86_show_regs(struct pt_regs *regs);
+ /* x86_fpu.c */
+ void kw_save_fxsave(const struct kw_x64_regs *r, struct user_fpregs_struct *fx);
+diff --git a/arch/wasm/kernel/syscalls/syscall_x86_64.tbl b/arch/wasm/kernel/syscalls/syscall_x86_64.tbl
+--- a/arch/wasm/kernel/syscalls/syscall_x86_64.tbl
++++ b/arch/wasm/kernel/syscalls/syscall_x86_64.tbl
+@@ -4,7 +4,7 @@
+ # arch/x86/entry/syscalls/syscall_64.tbl without its x32 entries. The
+ # entry points are the generic wrappers, except where x86-64's ABI is not
+ # the one the kernel implements for arm64 (sys_x86_*: x86_sys.c,
+-# x86_signal.c). modify_ldt, iopl, ioperm and openat2 have none (ENOSYS).
++# x86_signal.c). modify_ldt, iopl and ioperm have none (ENOSYS).
+ #
+ # <number> <abi> <name> <entry point> [<compat entry point> [noreturn]]
+ #
+@@ -358,7 +358,7 @@
+ 434	common	pidfd_open			sys_pidfd_open
+ 435	common	clone3			sys_clone3
+ 436	common	close_range			sys_close_range
+-437	common	openat2
++437	common	openat2			sys_openat2
+ 438	common	pidfd_getfd			sys_pidfd_getfd
+ 439	common	faccessat2			sys_faccessat2
+ 440	common	process_madvise			sys_process_madvise
+diff --git a/arch/wasm/kernel/x86_sys.c b/arch/wasm/kernel/x86_sys.c
+--- a/arch/wasm/kernel/x86_sys.c
++++ b/arch/wasm/kernel/x86_sys.c
+@@ -140,7 +140,7 @@ static const struct { unsigned int x86, kernel; } x86_oflags[] = {
+ };
+ #define X86_OFLAGS_DIFFER (X86_O_DIRECT | X86_O_LARGEFILE | X86_O_DIRECTORY | X86_O_NOFOLLOW)
+ 
+-static unsigned long oflags_from_x86(unsigned long f)
++unsigned long x86_oflags_from_user(unsigned long f)
+ {
+ 	unsigned long out = f & ~(unsigned long)X86_OFLAGS_DIFFER;
+ 	int i;
+@@ -151,7 +151,7 @@ static unsigned long oflags_from_x86(unsigned long f)
+ 	return out;
+ }
+ 
+-static long oflags_to_x86(long f)
++long x86_oflags_to_user(long f)
+ {
+ 	long out = f & ~(long)X86_OFLAGS_DIFFER;
+ 	int i;
+@@ -166,7 +166,7 @@ SYSCALL_DEFINE0(x86_open)
+ {
+ 	struct pt_regs *regs = current_pt_regs();
+ 
+-	regs->user.x[1] = oflags_from_x86(regs->user.x[1]);
++	regs->user.x[1] = x86_oflags_from_user(regs->user.x[1]);
+ 	return __wasm_sys_open(regs);
+ }
+ 
+@@ -174,7 +174,7 @@ SYSCALL_DEFINE0(x86_openat)
+ {
+ 	struct pt_regs *regs = current_pt_regs();
+ 
+-	regs->user.x[2] = oflags_from_x86(regs->user.x[2]);
++	regs->user.x[2] = x86_oflags_from_user(regs->user.x[2]);
+ 	return __wasm_sys_openat(regs);
+ }
+ 
+@@ -182,7 +182,7 @@ SYSCALL_DEFINE0(x86_open_by_handle_at)
+ {
+ 	struct pt_regs *regs = current_pt_regs();
+ 
+-	regs->user.x[2] = oflags_from_x86(regs->user.x[2]);
++	regs->user.x[2] = x86_oflags_from_user(regs->user.x[2]);
+ 	return __wasm_sys_open_by_handle_at(regs);
+ }
+ 
+@@ -193,10 +193,10 @@ SYSCALL_DEFINE0(x86_fcntl)
+ 	long ret;
+ 
+ 	if (cmd == F_SETFL)
+-		regs->user.x[2] = oflags_from_x86(regs->user.x[2]);
++		regs->user.x[2] = x86_oflags_from_user(regs->user.x[2]);
+ 	ret = __wasm_sys_fcntl(regs);
+ 	if (cmd == F_GETFL && ret >= 0)
+-		ret = oflags_to_x86(ret);
++		ret = x86_oflags_to_user(ret);
+ 	return ret;
+ }
+ 
+diff --git a/fs/open.c b/fs/open.c
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -35,6 +35,9 @@
+ #include <linux/filelock.h>
+ 
+ #include "internal.h"
++#ifdef CONFIG_WASM_X86
++#include <asm/x86.h>
++#endif
+ 
+ int do_truncate(struct mnt_idmap *idmap, struct dentry *dentry,
+ 		loff_t length, unsigned int time_attrs, struct file *filp)
+@@ -1458,6 +1461,12 @@ SYSCALL_DEFINE4(openat2, int, dfd, const char __user *, filename,
+ 	if (err)
+ 		return err;
+ 
++#ifdef CONFIG_WASM_X86
++	/* arch/wasm's x86-64 tasks number some flags as x86-64 does. */
++	if (test_thread_flag(TIF_X86))
++		tmp.flags = x86_oflags_from_user(tmp.flags);
++#endif
++
+ 	audit_openat2_how(&tmp);
+ 
+ 	/* O_LARGEFILE is only allowed for non-O_PATH. */
+diff --git a/fs/proc/fd.c b/fs/proc/fd.c
+--- a/fs/proc/fd.c
++++ b/fs/proc/fd.c
+@@ -19,6 +19,9 @@
+ #include "../mount.h"
+ #include "internal.h"
+ #include "fd.h"
++#ifdef CONFIG_WASM_X86
++#include <asm/x86.h>
++#endif
+ 
+ static int seq_show(struct seq_file *m, void *v)
+ {
+@@ -54,6 +57,12 @@ static int seq_show(struct seq_file *m, void *v)
+ 	if (ret)
+ 		return ret;
+ 
++#ifdef CONFIG_WASM_X86
++	/* An x86-64 task of arch/wasm reads them as x86-64 numbers them. */
++	if (test_thread_flag(TIF_X86))
++		f_flags = x86_oflags_to_user(f_flags);
++#endif
++
+ 	seq_printf(m, "pos:\t%lli\nflags:\t0%o\nmnt_id:\t%i\nino:\t%llu\n",
+ 		   (long long)file->f_pos, f_flags,
+ 		   real_mount(file->f_path.mnt)->mnt_id,
