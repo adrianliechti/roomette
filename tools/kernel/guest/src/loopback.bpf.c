@@ -92,16 +92,26 @@ static u64 (*const get_netns_cookie)(void *ctx) = (void *)122;
  * IPv4 or of IPv6. Either family counts for both, so that a program which
  * tries ::1 before 127.0.0.1 does not reach the host where the guest serves
  * the port over IPv4 only.
+ *
+ * A UDP socket that is connected counts for its peer alone, which the
+ * sender's own port tells: a service of the guest that answers a datagram
+ * of the host's sends to such a socket, a relay's (kwbox loopback), and
+ * its answer is the relay's to take to the host, not the host's address's.
  */
 INLINE int bound(struct bpf_sock_addr *ctx, u16 port)
 {
 	struct bpf_sock_tuple t;
-	struct bpf_sock *sk;
+	struct bpf_sock *sk = ctx->sk;
 	int tcp = ctx->protocol == IPPROTO_TCP;
+	u16 from = 0;
 
+	/* The socket has its port in the host's byte order. */
+	if (!tcp && sk)
+		from = __builtin_bswap16((u16)sk->src_port);
 	__builtin_memset(&t, 0, sizeof(t));
 	t.ipv4.saddr = LOOP4;
 	t.ipv4.daddr = LOOP4;
+	t.ipv4.sport = from;
 	t.ipv4.dport = port;
 	if (tcp)
 		sk = sk_lookup_tcp(ctx, &t, sizeof(t.ipv4), CURRENT_NETNS, 0);
@@ -114,6 +124,7 @@ INLINE int bound(struct bpf_sock_addr *ctx, u16 port)
 	__builtin_memset(&t, 0, sizeof(t));
 	t.ipv6.saddr[3] = LOOP6_3;
 	t.ipv6.daddr[3] = LOOP6_3;
+	t.ipv6.sport = from;
 	t.ipv6.dport = port;
 	if (tcp)
 		sk = sk_lookup_tcp(ctx, &t, sizeof(t.ipv6), CURRENT_NETNS, 0);

@@ -93,8 +93,8 @@ func TestSharedLoopback(t *testing.T) {
 		}
 	}()
 	udpPort := strconv.Itoa(echo.LocalAddr().(*net.UDPAddr).Port)
-	free := freePorts(t, 7)
-	closed, loop4, loop6, any, udp, stale, done := free[0], free[1], free[2], free[3], free[4], free[5], free[6]
+	free := freePorts(t, 8)
+	closed, loop4, loop6, any, udp, stale, done, udpAny := free[0], free[1], free[2], free[3], free[4], free[5], free[6], free[7]
 
 	// The host's programs, which reach the guest's once these listen.
 	type reply struct{ what, got string }
@@ -124,19 +124,26 @@ func TestSharedLoopback(t *testing.T) {
 			ln.Close()
 			tcp("from ::1", "[::1]:"+loop4, "GUEST-LOOP4\n")
 		}
-		var last string
-		for ctx.Err() == nil && last != "to the guest" {
-			if c, err := net.Dial("udp4", "127.0.0.1:"+udp); err == nil {
-				c.Write([]byte("to the guest"))
-				c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-				buf := make([]byte, 100)
-				k, _ := c.Read(buf)
-				c.Close()
-				last = string(buf[:k])
+		datagram := func(what, port string) {
+			var last string
+			for until := time.Now().Add(30 * time.Second); ctx.Err() == nil && time.Now().Before(until) && last != "to the guest"; {
+				if c, err := net.Dial("udp4", "127.0.0.1:"+port); err == nil {
+					c.Write([]byte("to the guest"))
+					c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+					buf := make([]byte, 100)
+					k, _ := c.Read(buf)
+					c.Close()
+					last = string(buf[:k])
+				}
+				time.Sleep(100 * time.Millisecond)
 			}
-			time.Sleep(100 * time.Millisecond)
+			got = append(got, reply{what, last})
 		}
-		got = append(got, reply{"UDP", last})
+		datagram("UDP", udp)
+		// A service at all addresses answers from a socket that is not the
+		// loopback's own, as most do: its answer is the relay's all the
+		// same, and not the host's address's.
+		datagram("UDP at all addresses", udpAny)
 		// The port that both have is the host's own here.
 		if r, err := http.Get("http://127.0.0.1:" + bothPort + "/"); err == nil {
 			b, _ := io.ReadAll(r.Body)
@@ -191,6 +198,7 @@ echo "stale: $(($($B date +%s) - start < 3))"
 (while :; do $B nc -l -s ::1 -p ` + loop6 + ` -e /bin/echo GUEST-LOOP6; done) &
 (while :; do $B nc -l -p ` + any + ` -e /bin/echo GUEST-ANY; done) &
 (while :; do $B nc -u -l -s 127.0.0.1 -p ` + udp + ` -e /bin/cat; done) &
+(while :; do $B nc -u -l -p ` + udpAny + ` -e /bin/cat; done) &
 while ! $B nc -l -p ` + done + ` -e /bin/echo DONE; do :; done
 # The answer is on its way to the host while the guest still runs.
 $B sleep 1
@@ -213,7 +221,7 @@ exec $B poweroff -f
 		t.Fatalf("the guest connected to a port that nothing has\n%s", out)
 	}
 	want := map[string]string{"loopback of IPv4": "GUEST-LOOP4\n", "loopback of IPv6": "GUEST-LOOP6\n", "all addresses": "GUEST-ANY\n",
-		"from ::1": "GUEST-LOOP4\n", "UDP": "to the guest", "own": "HOST-OWN from 127.0.0.1\n"}
+		"from ::1": "GUEST-LOOP4\n", "UDP": "to the guest", "UDP at all addresses": "to the guest", "own": "HOST-OWN from 127.0.0.1\n"}
 	for _, r := range <-fromHost {
 		if r.got != want[r.what] {
 			t.Errorf("the host's program, %s: %q, want %q\n%s", r.what, r.got, want[r.what], out)

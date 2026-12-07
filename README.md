@@ -216,7 +216,6 @@ The device is standard virtio-vsock, which the kernel's own driver serves, so an
 | --- | --- |
 | `kwbox vsock open FD[,FD...]=PORT... -- PROGRAM [ARG...]` | Connects file descriptors to ports of the host, then runs the program: `kwbox vsock open 0,1=1024 2=1025 -- sh` is a shell whose input and output are one stream and whose errors are another. |
 | `kwbox vsock listen [-d] PORT -- PROGRAM [ARG...]` | Runs the program for each stream that the host opens to the port, with the stream as its input and output. |
-| `kwbox vsock forward [-d] PORT` | Relays each stream to a TCP port of the guest's loopback, which the stream names in its first line: the host writes `8080\n` and then talks to the guest's port 8080. |
 
 With `-d` the command returns once the port listens and serves in the background.
 
