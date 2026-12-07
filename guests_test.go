@@ -173,3 +173,66 @@ exec $B poweroff -f
 		t.Error("a port was published for a guest of a network that ended")
 	}
 }
+
+// A guest's place in a network is its own for as long as it has it: a
+// second guest that runs there, after the first has ended, has its address
+// and its names, as a service that starts again does.
+func TestNetworkGuestAgain(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	network, err := NewNetwork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer network.Close()
+	server, err := network.Join("server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := network.Join("client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	served := make(chan error, 1)
+	var serverOut bytes.Buffer
+	go func() {
+		served <- Run(serverCtx, Config{Kernel: Bundle, Network: server, Console: &serverOut, InitFiles: map[string][]byte{
+			"etc/inittab": []byte("::sysinit:/kw/lib/sysinit\n::sysinit:/bin/sh /test\n"),
+			"test": []byte(`B=/bin/busybox
+(while :; do $B nc -l -p 5432 -e /bin/echo SERVER-OK; done) &
+# The client's own service, which is there with each of its runs.
+while :; do
+	[ "$($B nc -w 1 client 8080 < /dev/null 2> /dev/null)" = CLIENT-OK ] && echo "the client served"
+	$B sleep 0.2
+done
+`)}})
+	}()
+	for run := 1; run <= 2; run++ {
+		var out bytes.Buffer
+		err := Run(ctx, Config{Kernel: Bundle, Network: client, Console: &out, InitFiles: map[string][]byte{
+			"etc/inittab": []byte("::sysinit:/kw/lib/sysinit\n::sysinit:/bin/sh /test\n"),
+			"test": []byte(`trap '/bin/busybox halt -f' EXIT
+B=/bin/busybox
+$B ip -o -4 addr show dev eth0
+i=0; until [ "$($B nc server 5432 < /dev/null 2> /dev/null)" = SERVER-OK ] || [ $i -ge 300 ]; do i=$((i+1)); $B sleep 0.1; done
+echo "server: $($B nc server 5432 < /dev/null)"
+# The server reaches this guest by its name, once.
+$B nc -l -p 8080 -e /bin/echo CLIENT-OK
+exec $B poweroff -f
+`)}})
+		got := strings.ReplaceAll(out.String(), "\r", "")
+		if err != nil || !strings.Contains(got, "inet "+client.IP()+"/") || !strings.Contains(got, "server: SERVER-OK\n") {
+			t.Fatalf("run %d of the client: %v\n%s", run, err, got)
+		}
+	}
+	stop()
+	<-served
+	if n := strings.Count(serverOut.String(), "the client served"); n != 2 {
+		t.Fatalf("the server reached the client %d times, not with each of its runs\n%s", n, serverOut.String())
+	}
+}
