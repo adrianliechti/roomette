@@ -8,7 +8,7 @@ Several files are adapted from [unkernel](https://github.com/pithings/unkernel),
 
 The host's own code is MIT, the AArch64 interpreter and the x86-64 segment descriptors included.
 
-- **Go modules** keep their own licenses: [gvisor-tap-vsock](https://github.com/containers/gvisor-tap-vsock) and [gVisor](https://github.com/google/gvisor) (Apache-2.0), the `golang.org/x` modules (BSD-3-Clause), [logrus](https://github.com/sirupsen/logrus) (MIT), [compress](https://github.com/klauspost/compress) for the Zstandard of compressed disk images (BSD-3-Clause) and the rest listed in [go.mod](../go.mod).
+- **Go modules** keep their own licenses: [gVisor](https://github.com/google/gvisor) (Apache-2.0), the `golang.org/x` modules (BSD-3-Clause), [compress](https://github.com/klauspost/compress) for the Zstandard of compressed disk images (BSD-3-Clause) and the rest listed in [go.mod](../go.mod).
 
 ## The kernel bundles (`roomette.wasm`, `roomette32.wasm`)
 
