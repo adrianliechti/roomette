@@ -83,11 +83,12 @@ func (t *translator) lookup(reg uint32, write bool) int {
 // after the other in the host's memory too, it goes on at back, and if
 // they are apart, to split if there is one, with rT0 at its first byte,
 // rT1 the difference to the host's address of the first page and
-// slotStraddle that of the second. first emits the branches to the
+// slotStraddle that of the second. split returns a branch to the reference
+// for an unsupported access, or -1. first emits the branches to the
 // reference that a first element that is not active takes. synth is the
 // plain load or store of the first element, or zero for an instruction
 // that the reference runs on any miss.
-func (t *translator) sveMiss(size int, write bool, first func() []int, synth uint32, across bool, split func()) func(back int) {
+func (t *translator) sveMiss(size int, write bool, first func() []int, synth uint32, across bool, split func() int) func(back int) {
 	pc, k, resume := t.pc, t.n, t.sv.mark
 	return func(back int) {
 		var step []int
@@ -107,7 +108,9 @@ func (t *translator) sveMiss(size int, write bool, first func() []int, synth uin
 				t.b(back)
 				if split != nil {
 					t.bind(apart)
-					split()
+					if b := split(); b >= 0 {
+						step = append(step, b)
+					}
 				} else {
 					step = append(step, apart)
 				}
@@ -186,12 +189,15 @@ func (t *translator) zLoadT(i uint32) bool {
 	// host's memory reads both if there are scratch registers for it to
 	// spare. LDFF1 and LDNF1 load nothing from the second page, as is the
 	// reference's choice.
-	var split func()
+	var split func() int
 	after := 0
 	across := i>>13&7 == 2 || i>>13&7 == 5 && i>>20&1 == 0
 	if size > 1 && across {
 		if v, ok := t.vtmps(3, 2); ok {
-			split = func() { t.splitLoad(zt, v, after) }
+			split = func() int {
+				t.splitLoad(zt, v, after)
+				return -1
+			}
 		}
 	}
 	t.sveCheck(a, int(size), false, t.sveMiss(int(size), false, t.firstActive(pg, esz), synth, across, split))
@@ -286,13 +292,19 @@ func (t *translator) zStoreT(i uint32) bool {
 		}
 	}
 	a := va(rT0)
-	t.sveCheck(a, int(size), true, t.sveMiss(int(size), true, t.firstActive(pg, esz), synth, true, nil))
+	var split func() int
+	after := 0
+	if all && size == 16 {
+		split = func() int { return t.splitStore16(data, after) }
+	}
+	t.sveCheck(a, int(size), true, t.sveMiss(int(size), true, t.firstActive(pg, esz), synth, true, split))
 	if a == rT0 && size > 1 {
 		a = va(rT0)
 	}
 	store := storeOp[log2(size)] | rT1<<16 | a<<5 | data
 	if all {
 		t.emit(store)
+		after = t.pos()
 		return true
 	}
 	// All active after all: the store at once.
@@ -323,6 +335,22 @@ func (t *translator) zStoreT(i uint32) bool {
 		t.b(back)
 	}})
 	return true
+}
+
+// splitStore16 writes a full vector across two separately backed pages
+// when eight bytes go to each page. Both writable translations are already
+// known. Other splits leave the original store to the interpreter.
+func (t *translator) splitStore16(data uint32, after int) int {
+	t.andImm32(rT2, rT0, 15)
+	t.logic32(0x52000000, rT2, rT2, 8) // eor w26, w26, #8
+	step := t.cbnz(rT2)
+	t.emit(storeOp[3] | rT1<<16 | rT0<<5 | data) // str dd, [x16, x17]
+	t.loadSlot(rT1, slotStraddle)
+	t.addImm(rT0, rT0, 8)
+	t.emit(0x8b000000 | rT0<<16 | rT1<<5 | rT1) // add x17, x17, x16
+	t.emit(stLane(3, 1, rT1, data))
+	t.b(after)
+	return step
 }
 
 // stLane is ST1 of element e of 8<<msz bits of V register v at [xn].

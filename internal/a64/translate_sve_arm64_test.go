@@ -119,6 +119,34 @@ func (p *sveTiers) left() (n uint64) {
 	return n
 }
 
+// Two writable guest pages on separate host pages are already in the TLB.
+func TestSVEStoreAcrossSeparatePages(t *testing.T) {
+	p := newSVETiers(t)
+	const boundary = oracleData + 2*4096
+	for _, m := range []*machine{p.tr, p.in} {
+		pte := m.ram[m.pteAt(boundary):]
+		le.PutUint64(pte, le.Uint64(pte)|pteW|pteD)
+	}
+	var c oracleCase
+	c.X[0], c.X[1], c.X[2] = boundary-8, boundary-8, boundary
+	for i := range c.V[0] {
+		c.V[0][i] = byte(i + 1)
+	}
+	code := []uint32{
+		0xf900003f, // str xzr, [x1]
+		0xf900005f, // str xzr, [x2]
+		0x2598e3e0, // ptrue p0.s
+		0xe540e000, // st1w {z0.s}, p0, [x0]
+		svc,
+	}
+	if d := p.run(&c, code); d != "" {
+		t.Fatal(d)
+	}
+	if left := p.left(); left != 0 {
+		t.Errorf("cross-page store left %d instructions to the interpreter", left)
+	}
+}
+
 func TestSVEFADDAWithNEP(t *testing.T) {
 	if hostHas.fp&IsaAFP == 0 {
 		t.Skip("requires an ARM64 host with FEAT_AFP")
