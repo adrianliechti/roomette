@@ -313,6 +313,10 @@ func Run(parent context.Context, c Config) error {
 	defer bal.detach()
 	go bal.watch(ctx)
 	m := &machine{mem: mem, disks: disks, boot: time.Now(), finished: make(chan error, 1)}
+	trace, err := newTracer(mem)
+	if err != nil {
+		return err
+	}
 	// A disk's worker and the first CPU look for each other's work for a
 	// while before they sleep, where the host has processors to spare.
 	m.spin = runtime.GOMAXPROCS(0) > cpus+1
@@ -609,13 +613,22 @@ func Run(parent context.Context, c Config) error {
 		}
 		if module == "roomette" {
 			switch name {
-			case "cpu_run":
+			case "cpu_run", "cpu_x64_run":
+				x86 := name == "cpu_x64_run"
+				run := tier.run
+				if x86 {
+					run = tier.runX64
+				}
+				if trace != nil {
+					return adapt(ft, func(s []uint64) {
+						cpu, regs := s[0], s[1]
+						trace.resume(regs)
+						s[0] = guest(v, cpu, x86, func() uint64 { return run(cpu, regs) })
+						trace.left(cpu, regs, x86, s[0])
+					})
+				}
 				return adapt(ft, func(s []uint64) {
-					s[0] = guest(v, s[0], false, func() uint64 { return tier.run(s[0], s[1]) })
-				})
-			case "cpu_x64_run":
-				return adapt(ft, func(s []uint64) {
-					s[0] = guest(v, s[0], true, func() uint64 { return tier.runX64(s[0], s[1]) })
+					s[0] = guest(v, s[0], x86, func() uint64 { return run(s[0], s[1]) })
 				})
 			case "cpu_x64_isa_supported":
 				return adapt(ft, func(s []uint64) { s[0] = x64.SupportedISA })
