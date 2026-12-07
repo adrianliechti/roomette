@@ -22,3 +22,4 @@ wasm-build-with-LLVM-23.patch
 wasm-arm64-tasks-have-SVE.patch
 wasm-x86-64-tasks-have-AVX-512-state.patch
 wasm-a-vDSO-for-every-task-that-reads-the-clock.patch
+wasm-map-a-program-s-data-without-execute-permission.patch
