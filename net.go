@@ -55,6 +55,7 @@ const (
 
 const (
 	netSubnet     = "192.168.127.0/24"
+	netSubnet6    = "fd4f:8024:e668::/64"
 	netMask       = "255.255.255.0"
 	netPrefix     = 24
 	netPrefix6    = 64
@@ -107,11 +108,59 @@ func (n *Network) ListenAt(ip string, port uint16) (net.Listener, error) {
 	return gonet.ListenTCP(n.stack, tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, protocol)
 }
 
+// ListenPacket opens a UDP service on the gateway, reachable only from this
+// VM's private network. What it writes to GuestIP reaches the guest's
+// programs.
+func (n *Network) ListenPacket(port uint16) (net.PacketConn, error) {
+	return n.ListenPacketAt(GatewayIP, port)
+}
+
+// ListenPacketAt opens a UDP service at an address outside the guest's
+// subnet, which the guest reaches through its gateway, or at GatewayIPv6.
+// Each address has ports of its own, as ListenAt's do.
+func (n *Network) ListenPacketAt(ip string, port uint16) (net.PacketConn, error) {
+	addr, protocol, err := address(ip)
+	if err != nil {
+		return nil, err
+	}
+	c, err := gonet.DialUDP(n.stack, &tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, nil, protocol)
+	if err != nil {
+		return nil, err
+	}
+	return packetConn{c}, nil
+}
+
 // Dial connects to a TCP port of the guest. Unlike Publish, it opens no port
 // on the host.
 func (n *Network) Dial(ctx context.Context, port uint16) (net.Conn, error) {
 	addr, _, _ := address(GuestIP)
 	return gonet.DialContextTCP(ctx, n.stack, tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, ipv4.ProtocolNumber)
+}
+
+// DialUDP connects to a UDP port of the guest, from a port of the gateway.
+// Unlike Publish, it opens no port on the host. A datagram that the guest
+// refuses, as one that comes before its program listens, makes the next
+// Read fail.
+func (n *Network) DialUDP(port uint16) (net.Conn, error) {
+	addr, _, _ := address(GuestIP)
+	return gonet.DialUDP(n.stack, nil, &tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, ipv4.ProtocolNumber)
+}
+
+// A packetConn is a UDP socket of the stack that takes the addresses of
+// package net as they come: an IPv4 address in its 16-byte form, as
+// net.ParseIP gives it, would be an IPv6 address to the stack, which no
+// datagram of an IPv4 socket goes to.
+type packetConn struct{ *gonet.UDPConn }
+
+func (c packetConn) WriteTo(b []byte, to net.Addr) (int, error) {
+	a, ok := to.(*net.UDPAddr)
+	if !ok {
+		return 0, &net.OpError{Op: "write", Net: "udp", Source: c.LocalAddr(), Addr: to, Err: net.InvalidAddrError("not a UDP address")}
+	}
+	if v4 := a.IP.To4(); v4 != nil && len(a.IP) != net.IPv4len {
+		a = &net.UDPAddr{IP: v4, Port: a.Port}
+	}
+	return c.UDPConn.WriteTo(b, a)
 }
 
 // Publish forwards a host TCP or UDP address to the guest until Close.
@@ -188,25 +237,32 @@ func NewNetwork(parent context.Context) (*Network, error) {
 
 	// A connection of the guest to an address is one of this process to
 	// that address, and to the host's loopback for the host's addresses.
+	// The stack hands its handlers what no socket of its own takes: on
+	// the gateway's addresses that is a port that nothing listens on,
+	// which is refused (reachable). Neither map changes, so the handlers
+	// read them without the forwarders' lock.
 	loopback := map[tcpip.Address][]string{host: {"127.0.0.1", "::1"}, host6: {"::1", "127.0.0.1"}}
 	nat := map[tcpip.Address]tcpip.Address{host: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), host6: tcpip.AddrFrom16([16]byte{15: 1})}
 	var natLock sync.Mutex
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, forwardTCP(s, loopback).HandlePacket)
 	datagrams := forwarder.UDP(s, nat, &natLock, false)
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
-		// One to an address that is not the guest's to reach is dropped.
-		if !reachable(id.LocalAddress) {
-			return true
+		to, ok := nat[id.LocalAddress]
+		if !ok {
+			// A datagram to a group (multicast or broadcast) is
+			// dropped: it is not for a connected socket of the host,
+			// and no error answers it. One to another address that is
+			// not the guest's to reach is refused, as by a host where
+			// nothing listens on the port (false: the stack answers
+			// that the port is unreachable).
+			if !reachable(id.LocalAddress) {
+				return group(id.LocalAddress) || pkt.NetworkPacketInfo.LocalAddressBroadcast
+			}
+			to = id.LocalAddress
 		}
 		// One to where the host has no way, as over IPv6 from a host
 		// without it, is refused: the forwarder would log each of them
 		// and leave the guest to wait.
-		to := id.LocalAddress
-		natLock.Lock()
-		if host, ok := nat[to]; ok {
-			to = host
-		}
-		natLock.Unlock()
 		probe, err := net.Dial("udp", net.JoinHostPort(to.String(), strconv.Itoa(int(id.LocalPort))))
 		if err != nil {
 			return false
@@ -214,30 +270,43 @@ func NewNetwork(parent context.Context) (*Network, error) {
 		probe.Close()
 		return datagrams.HandlePacket(id, pkt)
 	})
-	s.SetTransportProtocolHandler(icmp.ProtocolNumber4, forwarder.ICMP(s, nat, &natLock).HandlePacket)
+	// Pings over IPv4 to an address that is not the guest's to reach go
+	// nowhere; the gateway answers those to its own address itself.
+	pings := forwarder.ICMP(s, nat, &natLock)
+	s.SetTransportProtocolHandler(icmp.ProtocolNumber4, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
+		if _, ok := nat[id.LocalAddress]; !ok && !reachable(id.LocalAddress) {
+			return true
+		}
+		return pings.HandlePacket(id, pkt)
+	})
 	n.ports = forwarder.NewPortsForwarder(s)
 
-	// DNS: the names of the gateway and the host, and for all others what
-	// the host resolves them to.
+	// DNS, at the gateway's addresses: the names of the gateway and the
+	// host, and for all others what the host resolves them to. The
+	// guest's resolv.conf names the IPv4 address; a guest that sets its
+	// own may name either.
 	internal := []types.Record{{Name: "gateway", IP: net.ParseIP(GatewayIP)}, {Name: "host", IP: net.ParseIP(HostIP)}}
 	zones := []types.Zone{{Name: "containers.internal.", Records: internal}, {Name: "docker.internal.", Records: internal}}
-	at := tcpip.FullAddress{NIC: netNIC, Addr: gateway, Port: 53}
-	names, e := gonet.DialUDP(s, &at, nil, ipv4.ProtocolNumber)
-	if e != nil {
-		return fail(e)
+	for _, ip := range []string{GatewayIP, GatewayIPv6} {
+		addr, protocol, _ := address(ip)
+		at := tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: 53}
+		names, e := gonet.DialUDP(s, &at, nil, protocol)
+		if e != nil {
+			return fail(e)
+		}
+		n.closers = append(n.closers, names)
+		streams, e := gonet.ListenTCP(s, at, protocol)
+		if e != nil {
+			return fail(e)
+		}
+		n.closers = append(n.closers, streams)
+		resolver, e := dns.New(names, streams, zones)
+		if e != nil {
+			return fail(e)
+		}
+		go resolver.Serve()
+		go resolver.ServeTCP()
 	}
-	n.closers = append(n.closers, names)
-	streams, e := gonet.ListenTCP(s, at, ipv4.ProtocolNumber)
-	if e != nil {
-		return fail(e)
-	}
-	n.closers = append(n.closers, streams)
-	resolver, e := dns.New(names, streams, zones)
-	if e != nil {
-		return fail(e)
-	}
-	go resolver.Serve()
-	go resolver.ServeTCP()
 
 	// DHCP: the guest's address, its gateway and its name server.
 	config := &types.Configuration{Subnet: netSubnet, GatewayIP: GatewayIP, GatewayMacAddress: netGatewayMAC, MTU: netMTU,
@@ -261,27 +330,43 @@ func NewNetwork(parent context.Context) (*Network, error) {
 	return n, nil
 }
 
-// cloudServices are the addresses, apart from link-local ones, at which a
-// cloud serves its instances over IPv6, their metadata and its credentials
-// among it: Amazon's (fd00:ec2::254 and its neighbours) and Google's
-// (fd20:ce::254).
-var cloudServices = []netip.Prefix{netip.MustParsePrefix("fd00:ec2::/32"), netip.MustParsePrefix("fd20:ce::/64")}
+// unreachable are the unicast addresses that are not the guest's to reach
+// through this process: those of the guest's own network, IPv4's and
+// IPv6's, which are the gateway's, the guest's, the host's or nobody's and
+// never those of the same numbers on the host's network, and the
+// addresses, apart from link-local ones, at which a cloud serves its
+// instances over IPv6, their metadata and its credentials among it:
+// Amazon's (fd00:ec2::254 and its neighbours) and Google's (fd20:ce::254).
+var unreachable = []netip.Prefix{netip.MustParsePrefix(netSubnet), netip.MustParsePrefix(netSubnet6),
+	netip.MustParsePrefix("fd00:ec2::/32"), netip.MustParsePrefix("fd20:ce::/64")}
 
 // reachable is whether an address is the guest's to reach through this
-// process. Link-local addresses are not, IPv4's or IPv6's, nor are a
-// cloud's services for the host: 169.254.169.254 is the metadata service of
-// most.
+// process, as one of the host's network: a unicast address outside the
+// guest's network. The gateway's addresses are not, so that a port of the
+// gateway that nothing listens on is refused, as by a host, and the host's
+// go to its loopback before this is asked. Nor are link-local addresses,
+// IPv4's or IPv6's, which include 169.254.169.254, the metadata service of
+// most clouds, nor loopback, multicast and broadcast addresses.
 func reachable(a tcpip.Address) bool {
 	ip, ok := netip.AddrFromSlice(a.AsSlice())
-	if ip = ip.Unmap(); !ok || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+	if ip = ip.Unmap(); !ok || !ip.IsGlobalUnicast() {
 		return false
 	}
-	for _, p := range cloudServices {
+	for _, p := range unreachable {
 		if p.Contains(ip) {
 			return false
 		}
 	}
 	return true
+}
+
+// group is whether an address is a group's rather than one host's: a
+// multicast address, or IPv4's broadcast address. The broadcast address of
+// the guest's subnet is one too, which the stack marks on the packet.
+func group(a tcpip.Address) bool {
+	ip, ok := netip.AddrFromSlice(a.AsSlice())
+	ip = ip.Unmap()
+	return ok && (ip.IsMulticast() || ip == netip.AddrFrom4([4]byte{255, 255, 255, 255}))
 }
 
 // forwardTCP makes a connection of the guest to an address one of this
