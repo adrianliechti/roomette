@@ -44,6 +44,15 @@ type translator struct {
 	sv    sveBlock
 }
 
+// cut takes back the code from mark on, of an instruction that has no
+// translation after all, with what it left for later and its ways out.
+func (t *translator) cut(mark, lates int) {
+	t.w, t.late = t.w[:mark], t.late[:lates]
+	for n := len(t.sv.restores); n > 0 && t.sv.restores[n-1] >= mark; n-- {
+		t.sv.restores = t.sv.restores[:n-1]
+	}
+}
+
 // exit emits the way out to the dispatcher through exit d, and returns the
 // exit's number.
 func (t *translator) exit(d exitDesc) int {
@@ -451,7 +460,7 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 			}
 		}
 		if !ok {
-			t.w, t.late = t.w[:mark], t.late[:lates]
+			t.cut(mark, lates)
 		}
 		return ok, false
 	}
@@ -462,7 +471,7 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 	mark, lates := t.pos(), len(t.late)
 	t.fpGuard(inst)
 	if !t.rename(inst, uses) {
-		t.w, t.late = t.w[:mark], t.late[:lates]
+		t.cut(mark, lates)
 		return false, false
 	}
 	return true, false

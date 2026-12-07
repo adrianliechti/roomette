@@ -112,7 +112,8 @@ func (t *translator) v86(inst uint32) (ok, end, done bool) {
 		return false, false, false
 	}
 	if !ok {
-		t.w, t.late, end = t.w[:mark], t.late[:lates], false
+		t.cut(mark, lates)
+		end = false
 	}
 	return ok, end, true
 }

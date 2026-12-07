@@ -180,3 +180,29 @@ func TestSVEWithTranslator(t *testing.T) {
 		t.Errorf("translated:\n%x\ninterpreted:\n%x", got, want)
 	}
 }
+
+// FTSSEL negates as FNEG does: not a NaN while FPCR.AH is set.
+func TestFTSSELWithAH(t *testing.T) {
+	m := newMachine(t)
+	m.e.SetPGD(testPGD)
+	ref, regs := NewInterpreter(m.ram, nil), m.ram[testRegs:]
+	m.code(codeVA, 0x04a2b020) // ftssel z0.s, z1.s, z2.s
+	for k := range 4 {
+		le.PutUint32(regs[RegV+16+4*k:], 0x7fc00001)
+		le.PutUint32(regs[RegV+32+4*k:], 2)
+	}
+	le.PutUint32(regs[RegFPCR:], 1<<1)
+	le.PutUint64(regs[RegPC:], codeVA)
+	le.PutUint64(m.ram[testCPU+CPUBudget:], 1)
+	ref.Run(testCPU, testRegs, 1)
+	if got := le.Uint32(regs[RegV:]); got != 0x7fc00001 {
+		t.Errorf("ftssel of a NaN with AH: %#x", got)
+	}
+	le.PutUint32(regs[RegFPCR:], 0)
+	le.PutUint64(regs[RegPC:], codeVA)
+	le.PutUint64(m.ram[testCPU+CPUBudget:], 1)
+	ref.Run(testCPU, testRegs, 1)
+	if got := le.Uint32(regs[RegV:]); got != 0xffc00001 {
+		t.Errorf("ftssel of a NaN: %#x", got)
+	}
+}

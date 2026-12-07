@@ -115,13 +115,18 @@ func (t *wtr) zLoad(inst uint32) bool {
 	default:
 		return false
 	}
-	t.zloadContig(tr, g, mb, eb, signed)
+	// LDFF1 and LDNF1, which load no element of a page after the first
+	// one's that the first's did not take.
+	first := op == 3 || op == 5 && inst>>20&1 != 0
+	t.zloadContig(tr, g, mb, eb, signed, first)
 	return true
 }
 
 // zloadContig loads Zt of elements of eb bits, mb of each in memory at va,
-// in the active elements of Pg, with zeros in the others.
-func (t *wtr) zloadContig(tr, g, mb, eb uint32, signed bool) {
+// in the active elements of Pg, with zeros in the others. A load of first
+// that crosses into the next page is the interpreter's, which loads the
+// elements of the first page and has FFR say so.
+func (t *wtr) zloadContig(tr, g, mb, eb uint32, signed, first bool) {
 	c := &t.C
 	if t.pNone(g, eb) {
 		t.zeros()
@@ -141,8 +146,12 @@ func (t *wtr) zloadContig(tr, g, mb, eb uint32, signed bool) {
 	// to be loaded from there.
 	t.zcrosses(span)
 	c.If(w.I32)
-	t.pages(span, w.Peek, 0, func() { t.zslot(tr) })
-	t.zslot(tr)
+	if first {
+		t.exitAt(t.i, wbHost)
+	} else {
+		t.pages(span, w.Peek, 0, func() { t.zslot(tr) })
+		t.zslot(tr)
+	}
 	c.Else()
 	t.zlookup(span, w.Peek)
 	c.End()

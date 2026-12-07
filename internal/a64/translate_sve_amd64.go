@@ -788,6 +788,7 @@ func (t *translator) zUnaryT(i uint32) bool {
 		if esz < 2 {
 			return false
 		}
+		t.fpDefault() // AH keeps the sign of a NaN
 		t.movaps(3, 2)
 		if opc == 0x1c {
 			t.pxm(0xdb, 3, cx(cAbs, esz == 3))

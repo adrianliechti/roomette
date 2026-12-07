@@ -96,7 +96,8 @@ func sveSetup(r *rand.Rand) func(m *machine) {
 	nzcv := uint32(r.IntN(16)) << 28
 	fpcr := uint32(0)
 	if r.IntN(8) == 0 {
-		fpcr = []uint32{1 << 24, 1 << 25, 1 << 22, 2 << 22, 3 << 22, 1 << 19}[r.IntN(6)]
+		// Rounding, flushing and the default NaN, and AH, FIZ and NEP.
+		fpcr = []uint32{1 << 24, 1 << 25, 1 << 22, 2 << 22, 3 << 22, 1 << 19, 1 << 1, 1 << 0, 1 << 2}[r.IntN(9)]
 	}
 	return func(m *machine) {
 		regs := m.ram[testRegs:]
@@ -421,5 +422,25 @@ func TestSVETranslated(t *testing.T) {
 	})
 	if n := p.left(); n != 0 || p.tr.e.Stats.Why != [4]uint64{} {
 		t.Errorf("%d instructions left translated code: %x, %v", n, p.tr.e.Stats.Steps, p.tr.e.Stats.Why)
+	}
+}
+
+// FABS and FNEG leave a NaN as it is while FPCR.AH is set: translated
+// code, which changes the sign alone, leaves them to the reference then.
+func TestSVEFabsFnegWithAH(t *testing.T) {
+	p := newTiers(t)
+	for _, w := range []uint32{0x049ca041, 0x049da041, 0x04dca041, 0x04dda041} { // fabs, fneg z1, p0/m, z2: .s and .d
+		p.load(w, svc)
+		runSVE(p, fmt.Sprintf("%08x", w), func(m *machine) {
+			regs := m.ram[testRegs:]
+			le.PutUint16(regs[RegP:], 0xffff)
+			le.PutUint64(regs[RegV+2*16:], 0xfff8000000000001)
+			le.PutUint64(regs[RegV+2*16+8:], 0x7ff8000000000001)
+			if w>>22&3 == 2 {
+				le.PutUint32(regs[RegV+2*16:], 0xffc00001)
+				le.PutUint32(regs[RegV+2*16+4:], 0x7fc00001)
+			}
+			le.PutUint32(regs[RegFPCR:], 1<<1) // AH
+		})
 	}
 }

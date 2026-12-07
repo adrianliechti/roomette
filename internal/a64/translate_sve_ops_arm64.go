@@ -1296,9 +1296,8 @@ func (t *translator) zFPAddOrderedT(i uint32) bool {
 			t.bind(skip)
 		}
 	}
-	if !all {
-		// FADD of scalars clears the rest of Zd, if there was one.
-		t.scalarOnly(d, esz)
-	}
+	// FADD of scalars clears the rest of Zd, if there was one, and if the
+	// host does not run it with FPCR.NEP, which keeps the rest.
+	t.scalarOnly(d, esz)
 	return true
 }

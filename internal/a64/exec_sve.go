@@ -642,7 +642,7 @@ func (s *Interpreter) zTrigSelect(i uint32) bool {
 		return false
 	}
 	eb := esize(i)
-	f := format(int(eb / 8))
+	f, env := format(int(eb/8)), s.fpEnv()
 	n, m := s.r.v[Rn(i)], s.r.v[Rm(i)]
 	var r vec
 	for e := range lanes(eb) {
@@ -651,7 +651,7 @@ func (s *Interpreter) zTrigSelect(i uint32) bool {
 			x = uint64(f.bias) << f.frac
 		}
 		if sel&2 != 0 {
-			x ^= f.sign
+			x = env.neg(f, x) // FPNeg: AH keeps the sign of a NaN
 		}
 		r.put(e, eb, x)
 	}

@@ -284,3 +284,25 @@ func TestSVESequences(t *testing.T) {
 		}
 	}
 }
+
+// A block that goes round to its own start may take a way out that was
+// made before later code took more scratch registers: here the first
+// round's load takes one for its mask, and the second, with a predicate
+// that is all true, leaves by the way out of the block's first version.
+// The guest's registers that the block does not name are its own after.
+func TestSVEScratchRegistersAfterLoop(t *testing.T) {
+	p := newSVETiers(t)
+	var c oracleCase
+	c.SP, c.X[2] = oracleData+0x800, oracleData+0x800
+	c.P[6] = 0x0001
+	for v := range c.V {
+		for k := range c.V[v] {
+			c.V[v][k] = byte(0x10*v + k + 1)
+		}
+	}
+	// loop: ld1rw {z0.s}, p6/z, [x2]; ptrue p6.b; add x9, x9, #1; cmp x9, #2; b.lo loop; svc
+	code := []uint32{0x8540d840, 0x2518e3e6, 0x91000529, 0xf100093f, 0x54ffff83, svc}
+	if d := p.run(&c, code); d != "" {
+		t.Errorf("translated code and the interpreter differ:%s", d)
+	}
+}

@@ -31,7 +31,7 @@ func sveWord(r *rand.Rand) uint32 {
 		if f.run == nil && r.Intn(8) != 0 {
 			continue
 		}
-		word := uint32(g>>1)<<29 | 1<<25 | uint32(g&1)<<24 | r.Uint32()&0xffffff
+		word := uint32(g>>1)<<29 | 1<<26 | uint32(g&1)<<24 | r.Uint32()&0xffffff
 		word = word&^f.mask | f.value
 		if g >= 8 {
 			word = word&^(31<<5) | []uint32{1, 1, 2, 3, 5, 31}[r.Intn(6)]<<5
@@ -282,5 +282,30 @@ func TestWasmSVELoops(t *testing.T) {
 				return
 			}
 		}
+	}
+}
+
+// The random instructions of SVE have loads and stores among them.
+func TestSVEWordHasLoadsAndStores(t *testing.T) {
+	r, mem := rand.New(rand.NewSource(7)), 0
+	for range 200000 {
+		if sveWord(r)>>31 != 0 {
+			mem++
+		}
+	}
+	if mem == 0 {
+		t.Fatal("sveWord makes no loads or stores")
+	}
+}
+
+// A first-fault or non-fault load that crosses into a page that is there
+// loads what the interpreter loads: the elements of the first page, with
+// FFR for the rest. x2 is 8 bytes before the end of a page.
+func TestWasmFirstFaultAcrossPages(t *testing.T) {
+	for _, words := range [][]uint32{{0xa41f6040}, {0xa410a040}} { // ldff1b z0.b, p0/z, [x2, xzr]; ldnf1b z0.b, p0/z, [x2]
+		image := randomImage(rand.New(rand.NewSource(1)), words)
+		le.PutUint16(image[wtRegs+a64.RegP:], 0xffff)
+		le.PutUint16(image[wtRegs+a64.RegFFR:], 0xffff)
+		compare(t, fmt.Sprintf("%08x", words), image, wtBudget)
 	}
 }

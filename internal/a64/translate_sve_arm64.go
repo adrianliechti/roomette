@@ -56,9 +56,12 @@ type sveBlock struct {
 	taken int      // of free, by the instruction being translated
 	short bool     // the instruction needs more scratch registers than there are
 	body  int      // where the code after the saves starts: a loop to the block's start goes there
-	know  [17]pknow
-	lits  []literal
-	mark  int // where the instruction being translated starts
+	// restores is where the block's ways out put back the scratch
+	// registers: room for all of them, filled once the block is made.
+	restores []int
+	know     [17]pknow
+	lits     []literal
+	mark     int // where the instruction being translated starts
 	// spec is set while the block is made for what its guard expects:
 	// that each predicate of assume, which it reads before it writes it
 	// (written), has all its elements of the size true.
@@ -208,8 +211,19 @@ func (t *translator) svePrologue() int {
 	if t.sv.used == 0 {
 		return at
 	}
+	// The loads of every way out, and the saves.
+	base := 0xf8400000 | uint32(slotOff(slotRegs)&0x1ff)<<12 | rSt<<5 | rT2 // ldur x26, [x27, #slotRegs]
+	for _, k := range t.sv.restores {
+		t.w[k] = base
+		for v := uint32(0); v < 32; v++ {
+			if t.sv.used>>v&1 != 0 {
+				k++
+				t.w[k] = 0x3dc00000 | (RegV+16*v)/16<<10 | rT2<<5 | v // ldr qv, [x26, #RegV+16*v]
+			}
+		}
+	}
 	at -= 1 + bits.OnesCount32(t.sv.used)
-	t.w[at] = 0xf8400000 | uint32(slotOff(slotRegs)&0x1ff)<<12 | rSt<<5 | rT2 // ldur x26, [x27, #slotRegs]
+	t.w[at] = base
 	k := at + 1
 	for v := uint32(0); v < 32; v++ {
 		if t.sv.used>>v&1 != 0 {
@@ -221,16 +235,17 @@ func (t *translator) svePrologue() int {
 }
 
 // sveRestore puts back what the guest has in the scratch registers, before
-// a way out of the block.
+// a way out of the block: all that any of the block's code takes, which is
+// known when all of it is made (svePrologue). A way out that is made
+// before later code takes more registers is taken after that code ran too,
+// in another round of a block that branches back to its start.
 func (t *translator) sveRestore() {
-	if t.sv.used == 0 {
+	if !t.sv.on {
 		return
 	}
-	t.loadSlot(rT2, slotRegs)
-	for v := uint32(0); v < 32; v++ {
-		if t.sv.used>>v&1 != 0 {
-			t.emit(0x3dc00000 | (RegV+16*v)/16<<10 | rT2<<5 | v) // ldr qv, [x26, #RegV+16*v]
-		}
+	t.sv.restores = append(t.sv.restores, t.pos())
+	for range 1 + sveScratch {
+		t.emit(0xd503201f) // nop
 	}
 }
 
@@ -835,7 +850,8 @@ func (t *translator) sve(i uint32) bool {
 		}
 	}
 	if !ok || t.sv.short {
-		t.w, t.late, t.sv.lits, t.sv.used, t.sv.know = t.w[:mark], t.late[:lates], t.sv.lits[:lits], used, know
+		t.cut(mark, lates)
+		t.sv.lits, t.sv.used, t.sv.know = t.sv.lits[:lits], used, know
 		t.sv.written, t.sv.assume = written, t.sv.assume[:assumed]
 		t.sv.cache, t.sv.next = cache, next
 		t.sv.pst, t.sv.dead, t.sv.tabs = pst, dead, t.sv.tabs[:tabs]
