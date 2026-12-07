@@ -166,12 +166,21 @@ func TestNetworkLink(t *testing.T) {
 }
 
 // The guest reaches public and private addresses through the host, but
-// not link-local ones nor a cloud's services for the host, in any spelling.
+// not link-local ones nor a cloud's services for the host, in any spelling,
+// nor loopback, multicast or broadcast addresses. Nor does it reach those
+// of its own network that way: the gateway's, whose ports that nothing
+// listens on are refused, the host's, which go to the host's loopback
+// before this is asked, and those of nobody, which are not passed to the
+// same numbers on the host's network.
 func TestReachable(t *testing.T) {
 	for ip, want := range map[string]bool{
-		"93.184.216.34": true, "10.0.0.5": true, "2606:2800:220:1::1": true, "fd12:3456::1": true, HostIP: true, HostIPv6: true,
+		"93.184.216.34": true, "10.0.0.5": true, "192.168.1.1": true, "2606:2800:220:1::1": true, "fd12:3456::1": true,
 		"169.254.169.254": false, "fe80::1": false, "ff02::1": false, "224.0.0.251": false,
 		"fd00:ec2::254": false, "fd00:ec2::253": false, "fd20:ce::254": false,
+		GatewayIP: false, GatewayIPv6: false, HostIP: false, HostIPv6: false, GuestIP: false, GuestIPv6: false,
+		"192.168.127.77": false, "192.168.127.255": false, "fd4f:8024:e668::77": false,
+		"127.0.0.1": false, "::1": false, "0.0.0.0": false, "::": false,
+		"255.255.255.255": false, "239.255.255.250": false, "ff05::2": false,
 	} {
 		a, _, err := address(ip)
 		if err != nil {
@@ -182,7 +191,20 @@ func TestReachable(t *testing.T) {
 		}
 	}
 	// An IPv4 address in an IPv6 packet.
-	if reachable(tcpip.AddrFrom16(netip.MustParseAddr("::ffff:169.254.169.254").As16())) {
-		t.Error("reachable(::ffff:169.254.169.254)")
+	for _, ip := range []string{"::ffff:169.254.169.254", "::ffff:" + GatewayIP} {
+		if reachable(tcpip.AddrFrom16(netip.MustParseAddr(ip).As16())) {
+			t.Errorf("reachable(%s)", ip)
+		}
+	}
+	// Of those, a datagram to a group's is dropped, and one to another's
+	// refused.
+	for ip, want := range map[string]bool{
+		"224.0.0.251": true, "239.255.255.250": true, "255.255.255.255": true, "ff02::fb": true, "ff05::2": true,
+		GatewayIP: false, GatewayIPv6: false, "169.254.169.254": false, "93.184.216.34": false,
+	} {
+		a, _, _ := address(ip)
+		if got := group(a); got != want {
+			t.Errorf("group(%s) = %v, want %v", ip, got, want)
+		}
 	}
 }

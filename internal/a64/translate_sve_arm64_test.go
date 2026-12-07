@@ -3,6 +3,7 @@ package a64
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"os"
 	"strconv"
@@ -143,6 +144,78 @@ func TestSVEStoreAcrossSeparatePages(t *testing.T) {
 	}
 	if left := p.left(); left != 0 {
 		t.Errorf("cross-page store left %d instructions to the interpreter", left)
+	}
+}
+
+func TestSVEFADDAWithNEP(t *testing.T) {
+	if hostHas.fp&IsaAFP == 0 {
+		t.Skip("requires an ARM64 host with FEAT_AFP")
+	}
+	p := newSVETiers(t)
+	for _, tc := range []struct {
+		name      string
+		predicate uint16
+		sum       float32
+	}{
+		{"all lanes", 0x1111, 31},
+		{"one lane", 0x0100, 9},
+		{"no lanes", 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c oracleCase
+			c.FPCR = FpcrNEP
+			c.P[0] = tc.predicate
+			for i := range 4 {
+				lane := float32(uint32(1) << i)
+				le.PutUint32(c.V[0][4*i:], math.Float32bits(lane))
+				le.PutUint32(c.V[1][4*i:], math.Float32bits(2*lane))
+			}
+			before := p.left()
+			if d := p.run(&c, []uint32{0x65982020, svc}); d != "" { // fadda s0, p0, s0, z1.s
+				t.Fatal(d)
+			}
+			if p.left() != before {
+				t.Fatal("FADDA reached the interpreter")
+			}
+			var want [16]byte
+			le.PutUint32(want[:], math.Float32bits(tc.sum))
+			if got := p.tr.ram[testRegs+RegV:][:16]; !bytes.Equal(got, want[:]) {
+				t.Errorf("result %x, want %x", got, want)
+			}
+		})
+	}
+}
+
+func TestSVEFTSSELWithAH(t *testing.T) {
+	if hostHas.fp&IsaAFP == 0 {
+		t.Skip("requires an ARM64 host with FEAT_AFP")
+	}
+	p := newSVETiers(t)
+	var c oracleCase
+	c.FPCR = FpcrAH
+	selectors := [4]uint32{2, 2, 2, 3}
+	for i, bits := range []uint32{0x7fc00001, 0xff800001, 0x3f000000, 0x7fc00002} {
+		le.PutUint32(c.V[1][4*i:], bits)
+		le.PutUint32(c.V[2][4*i:], selectors[i])
+	}
+	// FTSSEL uses the interpreter. Execute it between translated instructions
+	// to check the native tier preserves AH across the handoff.
+	code := []uint32{
+		0x91000400, // add x0, x0, #1
+		0x04a2b020, // ftssel z0.s, z1.s, z2.s
+		0x91000400, // add x0, x0, #1
+		svc,
+	}
+	if d := p.run(&c, code); d != "" {
+		t.Fatal(d)
+	}
+	if p.tr.e.Stats.Enters < 2 {
+		t.Fatal("the native tier did not resume after FTSSEL")
+	}
+	for i, want := range []uint32{0x7fc00001, 0xff800001, 0xbf000000, 0xbf800000} {
+		if got := le.Uint32(p.tr.ram[testRegs+RegV+4*i:]); got != want {
+			t.Errorf("lane %d: %#08x, want %#08x", i, got, want)
+		}
 	}
 }
 

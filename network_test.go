@@ -7,12 +7,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
-
-	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
 
 // Use a listener on the virtual gateway, so this exercises DHCP, the
@@ -136,10 +134,17 @@ esac
 	}
 }
 
-// Datagrams from the gateway reach the guest's programs over IPv4 and
-// IPv6, small ones and ones in fragments: over IPv6 the guest's kernel
-// takes none without a checksum. A datagram to where the host has no way
-// is refused at once. And the guest's connections to one port of the host,
+// Datagrams between the guest's programs and this process, the host's
+// loopback and the host's network, over IPv4 and IPv6. The guest reaches
+// UDP services of the gateway and at an address of their own, small
+// datagrams and ones in fragments: over IPv6 the guest's kernel takes none
+// without a checksum. It reaches a UDP service on the host's loopback, and
+// one over IPv6 where the host has it; where it does not, the datagram is
+// refused at once, as one to a port of the gateway that nothing listens on
+// is, TCP's connections too, rather than passed to the host's network. The
+// gateway answers DNS over IPv6. This process reaches the guest's UDP
+// services from the gateway, over IPv4 and IPv6, and the host through a
+// published port. And the guest's connections to one port of the host,
 // which the host's side closes first, do not wait for one another's ports.
 func TestGuestDatagramsAndPorts(t *testing.T) {
 	if testing.Short() {
@@ -152,23 +157,44 @@ func TestGuestDatagramsAndPorts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer n.Close()
-	for _, ip := range []string{GatewayIP, GatewayIPv6} {
-		addr, protocol, _ := address(ip)
-		conn, err := gonet.DialUDP(n.stack, &tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: 9999}, nil, protocol)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
+	echo := func(c net.PacketConn) {
+		t.Cleanup(func() { c.Close() })
 		go func() {
 			buf := make([]byte, 8192)
 			for {
-				k, from, err := conn.ReadFrom(buf)
+				k, from, err := c.ReadFrom(buf)
 				if err != nil {
 					return
 				}
-				conn.WriteTo(append([]byte("echo "), buf[:k]...), from)
+				c.WriteTo(append([]byte("echo "), buf[:k]...), from)
 			}
 		}()
+	}
+	for _, ip := range []string{GatewayIP, GatewayIPv6, "192.0.2.1"} {
+		c, err := n.ListenPacketAt(ip, 9999)
+		if err != nil {
+			t.Fatal(err)
+		}
+		echo(c)
+	}
+	// The host's loopback, and its IPv6 loopback where it has one.
+	loop4, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	echo(loop4)
+	port4 := strconv.Itoa(loop4.LocalAddr().(*net.UDPAddr).Port)
+	// A port that nothing listens on.
+	closed, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unused := strconv.Itoa(closed.LocalAddr().(*net.UDPAddr).Port)
+	closed.Close()
+	port6, ipv6 := unused, false
+	if loop6, err := net.ListenPacket("udp6", "[::1]:0"); err == nil {
+		echo(loop6)
+		port6, ipv6 = strconv.Itoa(loop6.LocalAddr().(*net.UDPAddr).Port), true
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -185,25 +211,137 @@ func TestGuestDatagramsAndPorts(t *testing.T) {
 		}
 	}()
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	// A port of the host that is published to the guest's port 7002.
+	free, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := free.LocalAddr().String()
+	free.Close()
+	if err := n.Publish("udp", published, 7002); err != nil {
+		t.Fatal(err)
+	}
+
+	// This process's datagrams to the guest's echo servers, which listen
+	// once the guest has started: until then a datagram is refused, or
+	// lost while the guest has no network, and the next one goes from the
+	// same port, to which the guest's server answers once it has one.
+	fromHost := make(chan []string, 1)
+	go func() {
+		var got []string
+		ask := func(name string, send func() error, receive func([]byte) (int, net.Addr, error), deadline func(time.Time) error) {
+			buf := make([]byte, 100)
+			for ctx.Err() == nil {
+				if send() != nil {
+					time.Sleep(100 * time.Millisecond)
+					continue
+				}
+				deadline(time.Now().Add(200 * time.Millisecond))
+				if k, from, err := receive(buf); err == nil {
+					got = append(got, fmt.Sprintf("%s: %q from %v", name, buf[:k], from))
+					return
+				}
+			}
+			got = append(got, name+": "+ctx.Err().Error())
+		}
+		dial, err := n.DialUDP(7001)
+		if err != nil {
+			fromHost <- []string{err.Error()}
+			return
+		}
+		defer dial.Close()
+		ask("dial", func() error { _, err := dial.Write([]byte("dial")); return err },
+			func(b []byte) (int, net.Addr, error) { k, err := dial.Read(b); return k, dial.RemoteAddr(), err }, dial.SetReadDeadline)
+		client, err := net.Dial("udp4", published)
+		if err != nil {
+			fromHost <- []string{err.Error()}
+			return
+		}
+		defer client.Close()
+		ask("published", func() error { _, err := client.Write([]byte("published")); return err },
+			func(b []byte) (int, net.Addr, error) { k, err := client.Read(b); return k, client.RemoteAddr(), err }, client.SetReadDeadline)
+		// From the gateway's own services, to an IPv4 address as
+		// net.ParseIP gives it, and to the guest's IPv6 address.
+		for _, to := range []struct{ from, to string }{{GatewayIP, GuestIP + ":7003"}, {GatewayIPv6, "[" + GuestIPv6 + "]:7004"}} {
+			c, err := n.ListenPacketAt(to.from, 5555)
+			if err != nil {
+				fromHost <- []string{err.Error()}
+				return
+			}
+			defer c.Close()
+			host, p, _ := net.SplitHostPort(to.to)
+			k, _ := strconv.Atoi(p)
+			addr := &net.UDPAddr{IP: net.ParseIP(host), Port: k}
+			ask("gateway "+to.from, func() error { _, err := c.WriteTo([]byte("gateway"), addr); return err }, c.ReadFrom, c.SetReadDeadline)
+		}
+		// The guest ends once the host is done.
+		for ctx.Err() == nil {
+			if conn, err := n.Dial(ctx, 7000); err == nil {
+				conn.Close()
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		fromHost <- got
+	}()
+
+	host6 := `echo "host v6: $(echo loop6 | $B nc -u -w 2 ` + HostIPv6 + ` ` + port6 + `)"`
+	refused := GatewayIP + " " + GatewayIPv6
+	if !ipv6 {
+		host6, refused = "", refused+" "+HostIPv6
+	}
 	script := `trap '/bin/busybox halt -f' EXIT
 B=/bin/busybox
+# Echo servers for this process's datagrams.
+$B nc -u -l -p 7001 -e /bin/cat &
+$B nc -u -l -p 7002 -e /bin/cat &
+$B nc -u -l -p 7003 -e /bin/cat &
+$B nc -u -l -s ` + GuestIPv6 + ` -p 7004 -e /bin/cat &
 echo "v4: $(echo ping4 | $B nc -u -w 2 ` + GatewayIP + ` 9999)"
 echo "v6: $(echo ping6 | $B nc -u -w 2 ` + GatewayIPv6 + ` 9999)"
+echo "at: $(echo pingat | $B nc -u -w 2 192.0.2.1 9999)"
 i=0; while [ $i -lt 300 ]; do echo 123456789; i=$((i+1)); done > /tmp/big
 echo "v4 big: $($B nc -u -w 2 ` + GatewayIP + ` 9999 < /tmp/big | $B wc -c)"
 echo "v6 big: $($B nc -u -w 2 ` + GatewayIPv6 + ` 9999 < /tmp/big | $B wc -c)"
+echo "host v4: $(echo loop4 | $B nc -u -w 2 ` + HostIP + ` ` + port4 + `)"
+` + host6 + `
+# Ports that nothing listens on are refused at once: a datagram's
+# nc ends at the refusal rather than after its 5 seconds.
+start=$($B date +%s)
+for to in ` + refused + `; do
+	echo x | $B nc -u -w 5 $to ` + unused + `
+	$B nc -w 5 $to ` + unused + ` < /dev/null && echo "connected to $to"
+done
+echo "refused: $(($($B date +%s) - start < 3))"
+$B nslookup host.containers.internal ` + GatewayIPv6 + ` | $B grep -q "Address: ` + HostIP + `" && echo DNS6-OK
 start=$($B date +%s)
 i=0; while [ $i -lt 2000 ]; do $B nc ` + HostIP + ` ` + port + ` < /dev/null > /dev/null; i=$((i+1)); done
 echo "connections: $(($($B date +%s) - start < 40))"
+$B nc -l -p 7000 < /dev/null
 exec $B poweroff -f
 `
 	var output bytes.Buffer
 	err = Run(ctx, Config{Kernel: Bundle, Network: n, Console: &output, InitFiles: map[string][]byte{
 		"etc/inittab": []byte("::sysinit:/kw/lib/sysinit\n::sysinit:/bin/sh /test\n"), "test": []byte(script)}})
 	out := strings.ReplaceAll(output.String(), "\r", "")
-	for _, want := range []string{"v4: echo ping4\n", "v6: echo ping6\n", "v4 big: 3005\n", "v6 big: 3005\n", "connections: 1\n"} {
-		if err != nil || !strings.Contains(out, want) {
-			t.Errorf("no %q: %v\n%s", want, err, out)
+	want := []string{"v4: echo ping4\n", "v6: echo ping6\n", "at: echo pingat\n", "v4 big: 3005\n", "v6 big: 3005\n",
+		"host v4: echo loop4\n", "refused: 1\n", "DNS6-OK\n", "connections: 1\n"}
+	if ipv6 {
+		want = append(want, "host v6: echo loop6\n")
+	}
+	for _, w := range want {
+		if err != nil || !strings.Contains(out, w) {
+			t.Errorf("no %q: %v\n%s", w, err, out)
+		}
+	}
+	if strings.Contains(out, "connected to") {
+		t.Errorf("a connection to a port that nothing listens on\n%s", out)
+	}
+	got := strings.Join(<-fromHost, "\n")
+	for _, w := range []string{`dial: "dial" from ` + GuestIP + `:7001`, `published: "published" from ` + published,
+		`gateway ` + GatewayIP + `: "gateway" from ` + GuestIP + `:7003`, `gateway ` + GatewayIPv6 + `: "gateway" from [` + GuestIPv6 + `]:7004`} {
+		if !strings.Contains(got, w) {
+			t.Errorf("no %s in what the host received:\n%s", w, got)
 		}
 	}
 }
