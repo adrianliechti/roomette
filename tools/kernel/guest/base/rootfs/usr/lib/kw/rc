@@ -79,11 +79,55 @@ case " $line " in *' kw.loopback=1 '*) /usr/bin/kwbox loopback ;; esac
 # none. A store that holds them is made again from an image that was
 # updated (/init's note), whose own certificates it would hide otherwise;
 # a bundle is then the image's, with the host's.
+#
+# Only those that the image's own bundle lacks go in, each once: a host
+# trusts mostly the public roots that the distribution does, and the same
+# roots again would make every program that reads the bundle read twice as
+# many, and the program that makes the store take twice as long. The
+# image's bundle, below /run/kw-lower/kw/distro, has none of the host's.
+# busybox's awk takes a while to compare them, so with a data disk the
+# result is kept in the distro's directory there, for these certificates
+# and this image's bundle.
 src=/run/kw-lower/kw/certificates
 begin='# kw: the certificates of the host'
 end='# kw: the end of the certificates of the host'
 distro=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-want=$(cat $src/*.crt 2>/dev/null | md5sum)
+bundle=
+for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; do
+	if [ -f "$b" ]; then
+		bundle=$(readlink -f $b)
+		break
+	fi
+done
+certs=
+for f in $src/*.crt; do [ ! -f "$f" ] || certs="$certs $f"; done
+image=/run/kw-lower/kw/distro$bundle
+if [ -n "$certs" ] && [ -n "$bundle" ] && [ -f "$image" ]; then
+	memo= upper= state=
+	[ ! -f /run/kw-base ] || while IFS== read -r k v; do
+		case $k in upper) upper=$v ;; state) state=$v ;; esac
+	done < /run/kw-base
+	[ "$upper" != data ] || [ -z "$state" ] || memo=$state/certificates
+	key="$(cat $certs | md5sum) $(md5sum < "$image")"
+	was= kept=
+	[ -z "$memo" ] || [ ! -f "$memo" ] || { IFS= read -r was && IFS= read -r kept; } < "$memo"
+	if [ "$was" = "$key" ]; then
+		certs=$kept
+	else
+		certs=$(awk -v image="$image" '
+			/^-----BEGIN CERTIFICATE-----/ { der = ""; in_cert = 1; next }
+			/^-----END CERTIFICATE-----/ {
+				in_cert = 0
+				if (FILENAME == image) seen[der] = 1
+				else if (!(der in seen)) { seen[der] = 1; printf " %s", FILENAME }
+				next
+			}
+			in_cert { gsub(/[ \t\r]/, ""); der = der $0 }
+		' "$image" $certs)
+		[ -z "$memo" ] || { printf '%s\n%s\n' "$key" "$certs" > "$memo.kw" && mv "$memo.kw" "$memo"; } 2> /dev/null
+	fi
+fi
+want=$(cat $certs < /dev/null | md5sum)
 none=$(md5sum < /dev/null)
 updated=
 ! grep -q ' image updated: ' /run/kw-overlay.note 2>/dev/null || updated=1
@@ -101,7 +145,7 @@ if [ -n "$dir" ] && (PATH=$distro && command -v $update) > /dev/null; then
 	if [ "$(cat $dir/roomette-*.crt 2>/dev/null | md5sum)" != "$want" ] || { [ -n "$updated" ] && [ "$want" != "$none" ]; }; then
 		rm -f $dir/roomette-*.crt
 		[ "$want" = "$none" ] || mkdir -p $dir
-		for f in $src/*.crt; do [ ! -f "$f" ] || cp "$f" "$dir/roomette-${f##*/}"; done
+		for f in $certs; do cp "$f" "$dir/roomette-${f##*/}"; done
 		(PATH=$distro && $update) > /dev/null 2>&1 || echo "kw-rc: $update failed" >&2
 	fi
 else
@@ -109,15 +153,8 @@ else
 	if [ -n "$dir" ] && [ "$(cat $dir/roomette-*.crt 2>/dev/null | md5sum)" != "$want" ]; then
 		rm -f $dir/roomette-*.crt
 		[ "$want" = "$none" ] || mkdir -p $dir
-		for f in $src/*.crt; do [ ! -f "$f" ] || cp "$f" "$dir/roomette-${f##*/}"; done
+		for f in $certs; do cp "$f" "$dir/roomette-${f##*/}"; done
 	fi
-	bundle=
-	for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; do
-		if [ -f "$b" ]; then
-			bundle=$(readlink -f $b)
-			break
-		fi
-	done
 	if [ -n "$bundle" ]; then
 		# whole is the bundle of $base without the host's certificates,
 		# which ends with a newline whether or not it did, and then the
@@ -126,14 +163,14 @@ else
 			sed "/^$begin\$/,/^$end\$/d" "$base" | awk 1
 			[ "$want" = "$none" ] || {
 				echo "$begin"
-				cat $src/*.crt
+				cat $certs
 				echo "$end"
 			}
 		}
 		have=$(sed -n "/^$begin\$/,/^$end\$/p" "$bundle" | sed -e 1d -e '$d' | md5sum)
 		if [ "$have" != "$want" ] || { [ -n "$updated" ] && [ "$want" != "$none" ]; }; then
 			base=$bundle
-			[ -z "$updated" ] || [ ! -f "/run/kw-lower/kw/distro$bundle" ] || base=/run/kw-lower/kw/distro$bundle
+			[ -z "$updated" ] || [ ! -f "$image" ] || base=$image
 			# The bundle is replaced by what was to be written, or not
 			# at all: its file system may be full.
 			if whole > "$bundle.kw" 2> /dev/null && [ "$(md5sum < "$bundle.kw")" = "$(whole | md5sum)" ]; then
