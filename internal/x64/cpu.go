@@ -649,6 +649,10 @@ func Decode(b []byte) (x.Inst, error) {
 			case 0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x67:
 				continue
 			}
+			// A REX prefix before another counts for nothing either.
+			if b[p+1]&0xf0 == 0x40 {
+				continue
+			}
 			if vexAfterPrefix(b[p:]) {
 				inst, err, matched = x.Inst{}, x.ErrUnrecognized, true
 			}

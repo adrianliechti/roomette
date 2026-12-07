@@ -185,3 +185,26 @@ func TestEVEXDisp8(t *testing.T) {
 		}
 	}
 }
+
+// A REX prefix counts only where the opcode follows it: two of them
+// before a segment prefix leave a VEX or EVEX instruction what it is, as
+// one does.
+func TestRepeatedREXBeforeVEXAndEVEX(t *testing.T) {
+	for _, tc := range []struct {
+		hex string
+		op  x.Op
+	}{
+		{"40402662f17c4828c1", x.VMOVAPS}, // REX REX ES vmovaps zmm0, zmm1
+		{"484826c5f828c1", x.VMOVAPS},     // REX REX ES vmovaps xmm0, xmm1
+		{"404836c4a17990744a02", x.KMOVB}, // REX REX SS kmovb k6, [rdx+r9*2+2]
+		{"402662f17c4828c1", x.VMOVAPS},   // REX ES vmovaps zmm0, zmm1
+	} {
+		b, err := hex.DecodeString(tc.hex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i, err := Decode(b); err != nil || i.Op != tc.op || i.Len != len(b) {
+			t.Errorf("%s: %v %v, length %d", tc.hex, i.Op, err, i.Len)
+		}
+	}
+}
