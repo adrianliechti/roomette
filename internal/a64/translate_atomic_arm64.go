@@ -190,7 +190,9 @@ func (t *translator) atomic(inst uint32) bool {
 			t.emit(0xd2800000 | rT0) // mov x16, #0
 		case exclusiveLSE:
 			t.loadSlot(rT0, slotExclWas)
-			t.emit(0x08a07c00 | size<<30 | release<<22 | release<<15 | rT0<<16 | rT1<<5 | v) // cas, casal
+			// The value may have changed and come back since LDAXR. Acquire
+			// from the release that the successful CAS actually observes.
+			t.emit(0x08e07c00 | size<<30 | release<<15 | rT0<<16 | rT1<<5 | v) // casa, casal
 			t.loadSlot(rT2, slotExclWas)
 			t.emit(0xca000000 | rT0<<16 | rT2<<5 | rT2) // eor x26, x26, x16
 			changed = t.cbnz(rT2)
@@ -209,8 +211,8 @@ func (t *translator) atomic(inst uint32) bool {
 			t.storeSlot(status, slotSpare2)
 			t.loadSlot(rT0, slotExclWas)
 			again := t.pos()
-			t.emit(0x085f7c00 | size<<30 | release<<15 | rT1<<5 | was) // ldxr, ldaxr
-			t.emit(0xca000000 | rT0<<16 | was<<5 | status)             // eor status, was, x16
+			t.emit(0x085ffc00 | size<<30 | rT1<<5 | was)   // ldaxr
+			t.emit(0xca000000 | rT0<<16 | was<<5 | status) // eor status, was, x16
 			differs := t.cbnz(status)
 			t.emit(0x08007c00 | size<<30 | release<<15 | status<<16 | rT1<<5 | v) // stxr, stlxr
 			t.emit(0x35000000 | uint32(again-t.pos())&0x7ffff<<5 | status)        // cbnz status, again
