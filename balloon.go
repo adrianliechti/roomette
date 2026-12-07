@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -226,10 +227,8 @@ func (b *balloon) Kick(i int) {
 	for q.Pop(&b.chain) {
 		switch i {
 		case balloonInflate:
-			b.runs(func(first, n uint32) {
-				host.Discard(b.mem[uint64(first)*balloonPage : uint64(first+n)*balloonPage])
-				b.mark(first, n, true)
-			})
+			width := uint32(os.Getpagesize() / balloonPage)
+			b.runs(func(first, n uint32) { b.inflate(first, n, width, host.Discard) })
 		case balloonDeflate:
 			b.runs(func(first, n uint32) { b.mark(first, n, false) })
 		case balloonReports:
@@ -240,6 +239,34 @@ func (b *balloon) Kick(i int) {
 		q.Push(b.chain.Head, 0)
 		q.Interrupt()
 	}
+}
+
+func (b *balloon) inflate(first, n, width uint32, discard func([]byte)) {
+	b.mark(first, n, true)
+	// A host page may contain several balloon pages, which can arrive in
+	// separate requests. Include a partial end once all of it is held.
+	start, end := first/width*width, (first+n+width-1)/width*width
+	if start < first && !b.holdsPage(start, width) {
+		start += width
+	}
+	if end > first+n && !b.holdsPage(end-width, width) {
+		end -= width
+	}
+	if start < end {
+		discard(b.mem[uint64(start)*balloonPage : uint64(end)*balloonPage])
+	}
+}
+
+func (b *balloon) holdsPage(first, width uint32) bool {
+	if uint64(first+width)*balloonPage > uint64(len(b.mem)) {
+		return false
+	}
+	for p := first; p < first+width; p++ {
+		if b.held[p/64]&(uint64(1)<<(p%64)) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // runs calls f for the pages that the chain names, as runs of pages that

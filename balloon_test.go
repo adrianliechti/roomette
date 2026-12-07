@@ -13,6 +13,34 @@ import (
 	"github.com/adrianliechti/roomette/internal/virtio/virtiotest"
 )
 
+func TestBalloonDiscardsWholeHostPages(t *testing.T) {
+	const width = 4
+	const hostBytes = width * balloonPage
+	const pages = 256
+	b := balloon{mem: make([]byte, pages*balloonPage), held: make([]uint64, pages/64)}
+	discards := 0
+	discard := func(mem []byte) {
+		t.Helper()
+		if len(mem) < hostBytes {
+			return // the host cannot discard a partial page
+		}
+		if len(mem) != hostBytes || &mem[0] != &b.mem[hostBytes] {
+			t.Fatal("discard must cover the complete second host page")
+		}
+		discards++
+	}
+	// One side of the host page comes on a different request. The rest of
+	// the guest must retain its contents until the last PFN is inflated.
+	b.inflate(width+1, width-1, width, discard)
+	if discards != 0 {
+		t.Fatal("discarded a host page before all of its balloon pages were held")
+	}
+	b.inflate(width, 1, width, discard)
+	if discards != 1 {
+		t.Fatalf("completed host page discarded %d times, want once", discards)
+	}
+}
+
 // pfns is the le32 page numbers that a driver sends for pages first to
 // first+n.
 func pfns(first, n uint32) []byte {
