@@ -61,15 +61,6 @@ affinity_test:AffinityTest.LargeCpuMask
 # kmalloc does: a file table for 4M descriptors (32 MiB) cannot be had.
 dup_test:RlimitTest.DupLimitedByNROpenSysctl  # ENOMEM
 
-# A program's bss and brk are mapped executable as well: arch/wasm keeps
-# Linux's default VMA_DATA_DEFAULT_FLAGS (VMA_DATA_FLAGS_EXEC), where arm64
-# and x86 have VMA_DATA_FLAGS_TSK_EXEC, so /proc/PID/maps reads rwxp where
-# the test expects rw-p.
-exec_binary_test:ElfTest.DataSegment
-exec_binary_test:ElfTest.AnonOnlySegment
-exec_binary_test:ElfTest.PIE
-exec_binary_test:ElfTest.PIENonZeroStart
-
 # The a64 translator has no top-byte ignore: PR_SET_TAGGED_ADDR_CTRL fails
 # with EINVAL, and fault_test's program dies of SIGSEGV with a tagged
 # address.
