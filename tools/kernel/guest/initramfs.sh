@@ -31,8 +31,8 @@ if names != sorted(names):
 print("\n".join(names))
 PY
 # The applets that the scripts use.
-for a in sh basename cat chmod chown chroot cut date dd du grep hostname init ip kill ln mkdir mount \
-	mountpoint mv pivot_root printf rm sed sleep stat sync sysctl tr umount; do
+for a in sh awk basename cat chmod chown chroot cp cut date dd du grep hostname init ip kill ln md5sum \
+	mkdir mount mountpoint mv pivot_root printf readlink rm sed sleep stat sync sysctl tr umount; do
 	grep -qx "$a" "$out/applets" || { echo "initramfs: busybox has no $a applet" >&2; exit 1; }
 done
 while read -r a; do ln -s busybox "$root/bin/$a"; done < "$out/applets"

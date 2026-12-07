@@ -114,7 +114,9 @@ func TestCertificateFiles(t *testing.T) {
 // The boot layer's rc puts Config.Certificates in a distribution's trust
 // store: at the end of its bundle where it has no program to update the
 // store, else where the program finds them, and runs it. It does either
-// when they changed or the image did, and undoes it without them.
+// when they changed or the image did, and undoes it without them. What
+// else a bundle has stays, whatever its last line and wherever the user
+// put it, and so does a bundle that cannot be written again.
 func TestCertificatesInGuest(t *testing.T) {
 	if testing.Short() {
 		t.Skip("guest boot")
@@ -149,6 +151,38 @@ mv /kw/certificates /kw/away
 $rc
 echo "B3 $(cat $bundle)"
 mv /kw/away /kw/certificates
+# A bundle whose last line has no end, a certificate that the user puts
+# after the host's, and the host's taken out from between.
+printf LAST-LINE > $bundle
+$rc
+echo "N1 $(grep -c '^LAST-LINE$' $bundle) $(grep -c '^# kw: the certificates of the host$' $bundle) $(grep -c 'BEGIN CERTIFICATE' $bundle)"
+echo USER-CA >> $bundle
+cp $bundle /tmp/n1
+$rc
+cmp -s $bundle /tmp/n1 && echo N2 same
+mv /kw/certificates /kw/away
+$rc
+echo "N3 $(tr '\n' ' ' < $bundle)"
+mv /kw/away /kw/certificates
+# A file system too full to write the bundle again leaves it as it is.
+mount -t tmpfs -o size=128k tmpfs /etc/ssl/certs
+i=0
+while [ $i -lt 800 ]; do
+	echo "distro root $i 0123456789012345678901234567890123456789"
+	i=$((i + 1))
+done > $bundle
+$rc
+i=0
+while [ $i -lt 60 ]; do
+	printf '%1024s' x
+	i=$((i + 1))
+done > /etc/ssl/certs/fill 2> /dev/null
+mv /kw/certificates /kw/away
+$rc 2> /dev/null
+echo "F1 $(grep -c '^distro root' $bundle) $(grep -c 'BEGIN CERTIFICATE' $bundle) $(ls /etc/ssl/certs | tr '\n' ' ')"
+umount /etc/ssl/certs
+mv /kw/away /kw/certificates
+echo NEWER-ROOTS > $bundle
 echo 13 > /etc/debian_version
 mkdir -p /usr/sbin
 printf '#!/bin/sh\necho ran >> /tmp/updates\n' > /usr/sbin/update-ca-certificates
@@ -172,6 +206,7 @@ exec /bin/busybox poweroff -f
 	out := strings.ReplaceAll(console.String(), "\r", "")
 	for _, want := range []string{
 		"B1 2 DISTRO-ROOTS\n", "B2 same\n", "B4 2 NEWER-ROOTS\n", "B3 NEWER-ROOTS\n",
+		"N1 1 1 2\n", "N2 same\n", "N3 LAST-LINE USER-CA \n", "F1 800 2 ca-certificates.crt fill \n",
 		"T1 roomette-0000.crt roomette-0001.crt 1\n", "T2 1\n", "T4 2\n", "T3 0 3 NEWER-ROOTS\n",
 	} {
 		if !strings.Contains(out, want) {

@@ -69,12 +69,15 @@ echo '0 2147483647' > /proc/sys/net/ipv4/ping_group_range
 # where it keeps those that an administrator adds, as roomette-*.crt, and
 # its update-ca-certificates (Debian, Ubuntu, Alpine, openSUSE) or
 # update-ca-trust (Fedora, RHEL, Arch) runs. Without that program they go at
-# the end of its bundle, after a line of their own. Either happens when the
-# certificates changed, and is undone when the host gives none. A store
-# that holds them is made again from an image that was updated (/init's
-# note), whose own certificates it would hide otherwise.
+# the end of its bundle, between two lines of their own: what else the
+# bundle has, before or after, is the distribution's and its user's. Either
+# happens when the certificates changed, and is undone when the host gives
+# none. A store that holds them is made again from an image that was
+# updated (/init's note), whose own certificates it would hide otherwise;
+# a bundle is then the image's, with the host's.
 src=/run/kw-lower/kw/certificates
-mark='# kw: the certificates of the host'
+begin='# kw: the certificates of the host'
+end='# kw: the end of the certificates of the host'
 distro=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 want=$(cat $src/*.crt 2>/dev/null | md5sum)
 none=$(md5sum < /dev/null)
@@ -112,13 +115,29 @@ else
 		fi
 	done
 	if [ -n "$bundle" ]; then
-		if [ "$(sed -n "/^$mark\$/,\$p" "$bundle" | sed 1d | md5sum)" != "$want" ] || { [ -n "$updated" ] && [ "$want" != "$none" ]; }; then
+		# whole is the bundle of $base without the host's certificates,
+		# which ends with a newline whether or not it did, and then the
+		# host's.
+		whole() {
+			sed "/^$begin\$/,/^$end\$/d" "$base" | awk 1
+			[ "$want" = "$none" ] || {
+				echo "$begin"
+				cat $src/*.crt
+				echo "$end"
+			}
+		}
+		have=$(sed -n "/^$begin\$/,/^$end\$/p" "$bundle" | sed -e 1d -e '$d' | md5sum)
+		if [ "$have" != "$want" ] || { [ -n "$updated" ] && [ "$want" != "$none" ]; }; then
 			base=$bundle
 			[ -z "$updated" ] || [ ! -f "/run/kw-lower/kw/distro$bundle" ] || base=/run/kw-lower/kw/distro$bundle
-			{
-				sed "/^$mark\$/,\$d" "$base"
-				[ "$want" = "$none" ] || { echo "$mark" && cat $src/*.crt; }
-			} > "$bundle.kw" && mv "$bundle.kw" "$bundle"
+			# The bundle is replaced by what was to be written, or not
+			# at all: its file system may be full.
+			if whole > "$bundle.kw" 2> /dev/null && [ "$(md5sum < "$bundle.kw")" = "$(whole | md5sum)" ]; then
+				mv "$bundle.kw" "$bundle"
+			else
+				rm -f "$bundle.kw"
+				echo "kw-rc: cannot write $bundle for the certificates of the host" >&2
+			fi
 		fi
 	elif [ -z "$dir" ] && [ "$want" != "$none" ]; then
 		echo "kw-rc: the distribution has no store of certificates for those of the host" >&2
