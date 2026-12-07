@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -918,9 +919,13 @@ func (e *Engine) make(pc uint64, pg *page) *block {
 	if e.Timed {
 		began = time.Now()
 	}
+	before := e.pos
 	b := e.translate(pc, pg)
 	if e.Timed {
 		e.Stats.Translating += time.Since(began)
+	}
+	if host.PerfMap && b.entry != 0 && e.pos > before {
+		host.NameCode(e.codeBase+uintptr(before), e.pos-before, fmt.Sprintf("arm64:%#x", pc))
 	}
 	if e.covers != nil {
 		from := int(pc & 0xfff)

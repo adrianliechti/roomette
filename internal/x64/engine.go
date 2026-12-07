@@ -972,9 +972,13 @@ func (e *engine) make(pc uint64, pg *page) *block {
 	if e.timed {
 		began = time.Now()
 	}
+	before := e.pos
 	b := e.translate(pc, pg)
 	if e.timed {
 		e.stats.Translating += time.Since(began)
+	}
+	if host.PerfMap && b.entry != 0 && e.pos > before {
+		host.NameCode(uintptr(unsafe.Pointer(&e.code[before])), e.pos-before, fmt.Sprintf("x86-64:%#x", pc))
 	}
 	if e.c.covers != nil {
 		e.c.covers(pg.mem, int(b.off), min(int(b.off)+int(b.span), 1<<12))

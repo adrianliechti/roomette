@@ -350,6 +350,7 @@ Both CPUs are checked against real hardware:
 | `ROOMETTE_X64_LEVEL=v3`, `v4` | Offer x86-64 guests x86-64-v3, or x86-64-v4 as well, whatever the host has. Unset, they get x86-64-v4 where the host's processor has AVX-512 and x86-64-v3 elsewhere. `Run` fails for another value. |
 | `ROOMETTE_NATIVE_CODE=<MiB>` | Code cache size. The defaults are 96 MiB for AArch64 guests, and for x86-64 guests 120 MiB on ARM64 hosts and 256 MiB on x86-64 hosts. The x86-64 cache is mapped when the first x86-64 program runs. |
 | `ROOMETTE_NATIVE_STATS=1` | Print what was translated and handed back, by instruction kind (`2`: by instruction), and time the run: translated code, translation, the kernel and each host call, with per-disk I/O. On macOS trust these over a CPU profile, which overcounts code that enters the kernel often. |
+| `ROOMETTE_PERF_MAP=1` | Name the code that the process makes in `/tmp/perf-<pid>.map`, for `perf report` and other profilers that read such maps (samply, for one): the kernel's functions as `kernel:<name>`, and each block of translated code as `arm64:<address>` or `x86-64:<address>`, by the guest's address of its first instruction. It slows translation down: a block is a line of the file. |
 | `ROOMETTE_A64_TESTS=<dir>` | Directory of the upstream static AArch64 instruction-test programs, for `TestNativeInstructions`. |
 
 The kernel command line takes `kw.isa=` and `kw.x86isa=` to offer guests fewer features than the bundle has.

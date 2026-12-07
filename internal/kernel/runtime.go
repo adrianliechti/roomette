@@ -183,6 +183,9 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 		inst.starts = append(inst.starts, base+uintptr(s*unit))
 	}
 	inst.resume, inst.task = base+uintptr(st.resume*unit), base+uintptr(st.task*unit)
+	if host.PerfMap {
+		inst.nameCode(base, base+uintptr(len(code)))
+	}
 	if len(c.starts) > m.ImportedFuncs {
 		// The functions' code, after the stubs, to its end: a fault of a
 		// stub is not one to go on from.
@@ -229,6 +232,29 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 		return nil, err
 	}
 	return inst, nil
+}
+
+// nameCode names the code from base to end in the host's perf map: the
+// stubs and each function.
+func (inst *Instance) nameCode(base, end uintptr) {
+	m := inst.Module
+	own := inst.starts[m.ImportedFuncs:]
+	host.NameCodes(func(add func(uintptr, int, string)) {
+		if len(own) > 0 {
+			add(base, int(own[0]-base), "kernel:stubs")
+		}
+		for i, start := range own {
+			next := end
+			if i+1 < len(own) {
+				next = own[i+1]
+			}
+			name := m.FuncName(m.ImportedFuncs + i)
+			if name == "" {
+				name = fmt.Sprintf("function%d", m.ImportedFuncs+i)
+			}
+			add(start, int(next-start), "kernel:"+name)
+		}
+	})
 }
 
 // resolve asks for the host's function for each of the module's imports.
