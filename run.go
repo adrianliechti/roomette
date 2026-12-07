@@ -311,7 +311,7 @@ func Run(parent context.Context, c Config) error {
 		return fmt.Errorf("guest memory: %w", err)
 	}
 	mem := ram(reserved[:size])
-	if !bal.attach(mem) {
+	if !bal.attach(mem, host.Reclaim) {
 		return errors.New("roomette: the Balloon is another guest's")
 	}
 	defer bal.detach()
