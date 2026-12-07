@@ -63,6 +63,10 @@ for arg in $line; do
 	esac
 done
 echo '0 2147483647' > /proc/sys/net/ipv4/ping_group_range
+# The loopback, shared with the host's when the host asks for it
+# (Config.Loopback): what goes to a port of 127.0.0.1 or ::1 that nothing
+# here takes is the host's, and the host has the ports that are taken here.
+case " $line " in *' kw.loopback=1 '*) /usr/bin/kwbox loopback ;; esac
 [ ! -e /dev/fuse ] || chmod 666 /dev/fuse
 # The host's certificate authorities (Config.Certificates), a file each in
 # /run/kw-lower/kw/certificates, for the distribution to trust. They go

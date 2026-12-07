@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,16 +28,17 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
-// The guest's network has addresses for three: the gateway, which is this
-// process, the guest, and the host. It has IPv4 and IPv6, on a unique local
-// network (RFC 4193) of its own.
+// A network has addresses for the gateway, which is this process, for the
+// host, and for its guests. It has IPv4 and IPv6, on a unique local network
+// (RFC 4193) of its own. The first guest of a network has GuestIP and
+// GuestIPv6, and each guest that joins it (Network.Join) the next
+// addresses that are free.
 const (
 	GatewayIP = "192.168.127.1"
 	GuestIP   = "192.168.127.2"
-	// HostIP is the host itself as the guest sees it: a TCP connection to
+	// HostIP is the host itself as a guest sees it: a TCP connection to
 	// it reaches what listens on the host's loopback, 127.0.0.1 or ::1,
-	// and UDP what does on 127.0.0.1. The guest's DNS server knows it as
-	// host.containers.internal and host.docker.internal.
+	// and UDP what does on 127.0.0.1.
 	HostIP = "192.168.127.254"
 
 	GatewayIPv6 = "fd4f:8024:e668::1"
@@ -56,33 +58,182 @@ const (
 	netGuestMAC   = "5a:94:ef:e4:0c:ee"
 	netMTU        = 1500
 	netNIC        = 1
+	// netGuests is how many guests a network has at most: one for each
+	// address from GuestIP to the last before HostIP.
+	netGuests = 252
 )
 
 // A Network is a guest's way out: a gateway in this process that answers the
 // guest's DHCP and DNS and makes the guest's connections its own, from the
-// host. It is a TCP/IP stack (gVisor's) whose one link is the guest's
+// host. It is a TCP/IP stack (gVisor's) on one link with the guest's
 // Ethernet device, so a packet goes from the guest's memory into the stack
-// and from the stack into the guest's memory, with nothing between. A
+// and from the stack into the guest's memory, with nothing between.
+//
+// A network may have more guests than its first (Join). They reach each
+// other at their addresses and by their names, as the hosts of one Ethernet
+// do, and none of that is the host's to see: the host reaches a guest
+// through the ports that are published for it. Every guest has a Network
+// of its own, which is the network as that guest has it: its Ethernet
+// device, its addresses, and what Publish, Dial and DialUDP reach. A
 // Network is for one guest at a time.
 type Network struct {
-	stack *stack.Stack
-	link  *link
-	// ctx ends with the network, and with it the connections and flows
-	// that it made for the guest.
+	lan *lan
+	// link is the guest's Ethernet device.
+	link *link
+	// index is the guest's number in the network, 0 for the first, which
+	// its addresses follow.
+	index     int
+	ip, ip6   netip.Addr
+	at        tcpip.Address // ip, for the stack
+	hostnames []string      // the names that the network's DNS knows the guest by
+	// ctx ends with the guest's part in the network, and with it the
+	// connections and flows from the host's ports that were published
+	// for it.
 	ctx    context.Context
 	cancel context.CancelFunc
 	mu     sync.Mutex
-	// closers are the network's services and the host's sockets that
-	// Publish opened.
+	// closers are the host's sockets that Publish opened, and for the
+	// first guest the network's services.
 	// +checklocks:mu
 	closers []io.Closer
 	// +checklocks:mu
 	closed bool
 	close  sync.Once
 	stop   func() bool
+	// loop is the guest's loopback as it is shared with the host's
+	// (Config.Loopback), while a guest runs with it.
+	loop atomic.Pointer[loopback]
 }
 
-// address is an IPv4 or IPv6 address for the stack, and which of the two.
+// A lan is what the guests of a network share: the gateway's stack and
+// services, and the link that they are all on.
+type lan struct {
+	stack   *stack.Stack
+	gateway *gateway
+	names   *dnsServer
+	// ctx ends with the network, and with it the connections and flows
+	// that the gateway made for its guests.
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu sync.Mutex
+	// guests are the network's guests by their number.
+	// +checklocks:mu
+	guests [netGuests]*Network
+	// +checklocks:mu
+	closed bool
+	// members is the guests as the link and the gateway look them up,
+	// replaced whenever one joins or leaves.
+	members atomic.Pointer[members]
+}
+
+// members are the guests of a network at one time.
+type members struct {
+	all   []*Network
+	byMAC map[[6]byte]*Network
+	byIP  map[tcpip.Address]*Network // by each of their two addresses
+}
+
+// guest is the guest with an address, or nil.
+func (l *lan) guest(a tcpip.Address) *Network { return l.members.Load().byIP[a] }
+
+// lease is the address of the guest with an Ethernet address, for DHCP.
+func (l *lan) lease(mac [6]byte) (netip.Addr, bool) {
+	if n := l.members.Load().byMAC[mac]; n != nil {
+		return n.ip, true
+	}
+	return netip.Addr{}, false
+}
+
+// mirrored is whether a port of the host's loopback is one that this
+// process opened for the guest that asks for it (Config.Loopback).
+func (l *lan) mirrored(guest tcpip.Address, udp bool, port uint16) bool {
+	n := l.guest(guest)
+	return n != nil && n.loop.Load().mirrored(udp, port)
+}
+
+// add makes guest number i of the network, with the addresses and the
+// Ethernet address of that number.
+//
+// +checklocks:l.mu
+func (l *lan) add(i int, hostnames []string) *Network {
+	ip, ip6 := netip.MustParseAddr(GuestIP).As4(), netip.MustParseAddr(GuestIPv6).As16()
+	ip[3] += byte(i)
+	ip6[15] += byte(i)
+	n := &Network{lan: l, index: i, ip: netip.AddrFrom4(ip), ip6: netip.AddrFrom16(ip6), at: tcpip.AddrFrom4(ip), hostnames: hostnames}
+	n.link = &link{lan: l}
+	mac, _ := net.ParseMAC(netGuestMAC)
+	copy(n.link.mac[:], mac)
+	if i > 0 {
+		// The first guest's is the one that a network of one guest
+		// always had; the others' are a range of their own.
+		n.link.mac[4], n.link.mac[5] = 0x0d, byte(i)
+	}
+	n.ctx, n.cancel = context.WithCancel(l.ctx)
+	l.guests[i] = n
+	l.refresh()
+	return n
+}
+
+// refresh makes members of the guests that the network has now.
+//
+// +checklocks:l.mu
+func (l *lan) refresh() {
+	m := &members{byMAC: map[[6]byte]*Network{}, byIP: map[tcpip.Address]*Network{}}
+	for _, n := range l.guests {
+		if n == nil {
+			continue
+		}
+		m.all = append(m.all, n)
+		m.byMAC[n.link.mac] = n
+		m.byIP[n.at] = n
+		m.byIP[tcpip.AddrFrom16(n.ip6.As16())] = n
+	}
+	l.members.Store(m)
+}
+
+// IP is the guest's IPv4 address: GuestIP for the first guest of a network.
+func (n *Network) IP() string { return n.ip.String() }
+
+// IPv6 is the guest's IPv6 address: GuestIPv6 for the first guest.
+func (n *Network) IPv6() string { return n.ip6.String() }
+
+// Join adds a guest to the network and returns the network as that guest
+// has it, for the Config of its Run. The guest has the next addresses that
+// are free (IP, IPv6), and the network's DNS answers every guest's
+// questions for its names with them: a name that several guests have has
+// the addresses of all of them. A name is a host's, such as "db" or
+// "db.internal".
+//
+// Close takes the guest off the network; the Close of the network that
+// NewNetwork returned ends it for all.
+func (n *Network) Join(names ...string) (*Network, error) {
+	hostnames := make([]string, 0, len(names))
+	for _, name := range names {
+		full, ok := fqdn(strings.ToLower(name))
+		if !ok || name == "" || strings.ContainsAny(name, " \t\r\n") {
+			return nil, fmt.Errorf("join network: %q is not a host name", name)
+		}
+		hostnames = append(hostnames, full.String())
+	}
+	l := n.lan
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil, fmt.Errorf("join network: %w", net.ErrClosed)
+	}
+	for i := range l.guests {
+		if l.guests[i] == nil {
+			g := l.add(i, hostnames)
+			for _, name := range hostnames {
+				l.names.add(name, g.ip, g.ip6)
+			}
+			return g, nil
+		}
+	}
+	return nil, fmt.Errorf("join network: no address is free for another guest (%d)", netGuests)
+}
+
 func address(ip string) (tcpip.Address, tcpip.NetworkProtocolNumber, error) {
 	parsed := net.ParseIP(ip)
 	if v4 := parsed.To4(); v4 != nil {
@@ -107,7 +258,7 @@ func (n *Network) ListenAt(ip string, port uint16) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	return gonet.ListenTCP(n.stack, tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, protocol)
+	return gonet.ListenTCP(n.lan.stack, tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, protocol)
 }
 
 // ListenPacket opens a UDP service on the gateway, reachable only from this
@@ -125,7 +276,7 @@ func (n *Network) ListenPacketAt(ip string, port uint16) (net.PacketConn, error)
 	if err != nil {
 		return nil, err
 	}
-	c, err := gonet.DialUDP(n.stack, &tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, nil, protocol)
+	c, err := gonet.DialUDP(n.lan.stack, &tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, nil, protocol)
 	if err != nil {
 		return nil, err
 	}
@@ -135,8 +286,7 @@ func (n *Network) ListenPacketAt(ip string, port uint16) (net.PacketConn, error)
 // Dial connects to a TCP port of the guest. Unlike Publish, it opens no port
 // on the host.
 func (n *Network) Dial(ctx context.Context, port uint16) (net.Conn, error) {
-	addr, _, _ := address(GuestIP)
-	return gonet.DialContextTCP(ctx, n.stack, tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, ipv4.ProtocolNumber)
+	return gonet.DialContextTCP(ctx, n.lan.stack, tcpip.FullAddress{NIC: netNIC, Addr: n.at, Port: port}, ipv4.ProtocolNumber)
 }
 
 // DialUDP connects to a UDP port of the guest, from a port of the gateway.
@@ -144,8 +294,7 @@ func (n *Network) Dial(ctx context.Context, port uint16) (net.Conn, error) {
 // refuses, as one that comes before its program listens, makes the next
 // Read fail.
 func (n *Network) DialUDP(port uint16) (net.Conn, error) {
-	addr, _, _ := address(GuestIP)
-	return gonet.DialUDP(n.stack, nil, &tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, ipv4.ProtocolNumber)
+	return gonet.DialUDP(n.lan.stack, nil, &tcpip.FullAddress{NIC: netNIC, Addr: n.at, Port: port}, ipv4.ProtocolNumber)
 }
 
 // A packetConn is a UDP socket of the stack that takes the addresses of
@@ -206,20 +355,16 @@ func (n *Network) keep(c io.Closer) bool {
 }
 
 // NewNetwork returns a network for a guest. It ends with Close, or when
-// parent does.
+// NewNetwork returns a network, as its first guest has it. It ends with
+// Close, or when parent does.
 func NewNetwork(parent context.Context) (*Network, error) {
-	gateway, _, _ := address(GatewayIP)
+	gateway4, _, _ := address(GatewayIP)
 	host, _, _ := address(HostIP)
 	gateway6, _, _ := address(GatewayIPv6)
 	host6, _, _ := address(HostIPv6)
 	mac, _ := net.ParseMAC(netGatewayMAC)
-	guest, _ := net.ParseMAC(netGuestMAC)
-	// The gateway also answers for the host's addresses, and connects what
-	// the guest sends there to the host's own loopback.
-	l := &link{mac: tcpip.LinkAddress(mac), answers: map[tcpip.Address]bool{gateway: true, host: true, gateway6: true, host6: true}}
-	copy(l.guest[:], guest)
 
-	// IPv6 as the guest's network has it: the gateway's address is its own
+	// IPv6 as the guests' network has it: the gateway's address is its own
 	// from the start (no duplicate address detection), and the gateway
 	// neither looks for routers nor takes advertisements of them.
 	s := stack.New(stack.Options{
@@ -227,8 +372,14 @@ func NewNetwork(parent context.Context) (*Network, error) {
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6},
 		Clock:              networkClock(),
 	})
-	n := &Network{stack: s, link: l}
-	n.ctx, n.cancel = context.WithCancel(context.Background())
+	l := &lan{stack: s, names: newDNSServer(net.DefaultResolver)}
+	// The gateway also answers for the host's addresses, and connects what
+	// a guest sends there to the host's own loopback.
+	l.gateway = &gateway{lan: l, mac: tcpip.LinkAddress(mac), answers: map[tcpip.Address]bool{gateway4: true, host: true, gateway6: true, host6: true}}
+	l.ctx, l.cancel = context.WithCancel(context.Background())
+	l.mu.Lock()
+	n := l.add(0, nil)
+	l.mu.Unlock()
 	fail := func(err error) (*Network, error) {
 		n.Close()
 		return nil, err
@@ -237,17 +388,17 @@ func NewNetwork(parent context.Context) (*Network, error) {
 	// and the stack answers no SYN for its ports meanwhile: a guest whose
 	// next connection to the same place has the same port, one in a few
 	// hundred, would wait a minute for it. The wait is for segments that
-	// are late on their way, which the guest's link has none of.
+	// are late on their way, which the guests' link has none of.
 	linger := tcpip.TCPTimeWaitTimeoutOption(time.Second)
 	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &linger); err != nil {
 		return fail(errors.New(err.String()))
 	}
-	if err := s.CreateNIC(netNIC, l); err != nil {
+	if err := s.CreateNIC(netNIC, l.gateway); err != nil {
 		return fail(errors.New(err.String()))
 	}
 	var routes []tcpip.Route
 	for _, a := range []tcpip.ProtocolAddress{
-		{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: gateway, PrefixLen: netPrefix}},
+		{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: gateway4, PrefixLen: netPrefix}},
 		{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: gateway6, PrefixLen: netPrefix6}},
 	} {
 		if err := s.AddProtocolAddress(netNIC, a, stack.AddressProperties{}); err != nil {
@@ -255,8 +406,8 @@ func NewNetwork(parent context.Context) (*Network, error) {
 		}
 		routes = append(routes, tcpip.Route{Destination: a.AddressWithPrefix.Subnet(), NIC: netNIC})
 	}
-	// The gateway takes what the guest sends to any address, and answers
-	// as that address. The guest asks for the host's IPv6 address in that
+	// The gateway takes what a guest sends it for any address, and answers
+	// as that address. A guest asks for the host's IPv6 address in that
 	// address's group of its own (solicited-node multicast), which the
 	// stack takes only once it is in it.
 	s.SetSpoofing(netNIC, true)
@@ -266,23 +417,21 @@ func NewNetwork(parent context.Context) (*Network, error) {
 		return fail(errors.New(err.String()))
 	}
 
-	// A connection of the guest to an address is one of this process to
+	// A connection of a guest to an address is one of this process to
 	// that address, and to the host's loopback for the host's addresses.
 	// The stack hands its handlers what no socket of its own takes: on
 	// the gateway's addresses that is a port that nothing listens on,
 	// which is refused (reachable). Neither map changes.
 	loopback := map[tcpip.Address][]string{host: {"127.0.0.1", "::1"}, host6: {"::1", "127.0.0.1"}}
 	loopbackOf := map[tcpip.Address]tcpip.Address{host: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), host6: tcpip.AddrFrom16([16]byte{15: 1})}
-	s.SetTransportProtocolHandler(tcp.ProtocolNumber, n.forwardTCP(loopback).HandlePacket)
-	s.SetTransportProtocolHandler(udp.ProtocolNumber, n.forwardUDP(loopbackOf))
-	s.SetTransportProtocolHandler(icmp.ProtocolNumber4, n.forwardPing(loopbackOf))
+	s.SetTransportProtocolHandler(tcp.ProtocolNumber, l.forwardTCP(loopback).HandlePacket)
+	s.SetTransportProtocolHandler(udp.ProtocolNumber, l.forwardUDP(loopbackOf))
+	s.SetTransportProtocolHandler(icmp.ProtocolNumber4, l.forwardPing(loopbackOf))
 
-	// DNS, at the gateway's addresses: the names of the gateway and the
-	// host, and for all others what the host resolves them to. The
-	// guest's resolv.conf names the IPv4 address; a guest that sets its
-	// own may name either.
-	names := newDNSServer(net.DefaultResolver, map[string]netip.Addr{
-		"gateway": netip.MustParseAddr(GatewayIP), "host": netip.MustParseAddr(HostIP)})
+	// DNS, at the gateway's addresses: the names of the network's guests,
+	// and for all others what the host resolves them to. A guest's
+	// resolv.conf names the IPv4 address; a guest that sets its own may
+	// name either.
 	for _, ip := range []string{GatewayIP, GatewayIPv6} {
 		addr, protocol, _ := address(ip)
 		at := tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: 53}
@@ -296,11 +445,11 @@ func NewNetwork(parent context.Context) (*Network, error) {
 			return fail(e)
 		}
 		n.keep(streams)
-		go names.serveUDP(n.ctx, datagrams)
-		go names.serveTCP(n.ctx, streams)
+		go l.names.serveUDP(l.ctx, datagrams)
+		go l.names.serveTCP(l.ctx, streams)
 	}
 
-	// DHCP: the guest's address, its gateway and its name server, for a
+	// DHCP: a guest's address, its gateway and its name server, for a
 	// guest that asks for them rather than taking them from the kernel's
 	// command line.
 	leases, e := dhcpListen(s)
@@ -308,17 +457,12 @@ func NewNetwork(parent context.Context) (*Network, error) {
 		return fail(e)
 	}
 	n.keep(leases)
-	go (&dhcpServer{mac: l.guest, ip: netip.MustParseAddr(GuestIP), gateway: netip.MustParseAddr(GatewayIP),
-		mask: netip.MustParseAddr(netMask), mtu: netMTU}).serve(n.ctx, leases)
+	go (&dhcpServer{lease: l.lease, gateway: netip.MustParseAddr(GatewayIP), mask: netip.MustParseAddr(netMask), mtu: netMTU}).serve(l.ctx, leases)
 
 	n.stop = context.AfterFunc(parent, n.Close)
 	return n, nil
 }
 
-// unreachable are the unicast addresses that are not the guest's to reach
-// through this process: those of the guest's own network, IPv4's and
-// IPv6's, which are the gateway's, the guest's, the host's or nobody's and
-// never those of the same numbers on the host's network, and the
 // addresses, apart from link-local ones, at which a cloud serves its
 // instances over IPv6, their metadata and its credentials among it:
 // Amazon's (fd00:ec2::254 and its neighbours) and Google's (fd20:ce::254).
@@ -355,30 +499,60 @@ func group(a tcpip.Address) bool {
 }
 
 // Close ends the network: its services, and the connections that it made
-// for the guest.
+// Close ends the guest's part in the network: the host's ports that were
+// published for it, with their connections, and its names and addresses,
+// which are free for the next guest that joins. For the network that
+// NewNetwork returned it ends the network: every guest's part, the
+// gateway's services, and the connections that it made for the guests.
 func (n *Network) Close() {
 	n.close.Do(func() {
 		if n.stop != nil {
 			n.stop()
+		}
+		l := n.lan
+		first := n.index == 0
+		var others []*Network
+		l.mu.Lock()
+		if first {
+			// No guest joins from here on, and those that have leave.
+			l.closed = true
+			for _, g := range l.guests[1:] {
+				if g != nil {
+					others = append(others, g)
+				}
+			}
+		}
+		l.mu.Unlock()
+		for _, g := range others {
+			g.Close()
+		}
+
+		n.link.left.Store(true)
+		l.mu.Lock()
+		if l.guests[n.index] == n {
+			l.guests[n.index] = nil
+			l.refresh()
+		}
+		l.mu.Unlock()
+		for _, name := range n.hostnames {
+			l.names.remove(name, n.ip)
 		}
 		n.mu.Lock()
 		n.closed = true
 		closers := n.closers
 		n.closers = nil
 		n.mu.Unlock()
-		if n.cancel != nil {
-			n.cancel()
-		}
+		n.cancel()
 		for _, c := range closers {
 			c.Close()
 		}
-		n.stack.Destroy()
+		if first {
+			l.cancel()
+			l.stack.Destroy()
+		}
 	})
 }
 
-// dhcpListen is the gateway's DHCP socket: port 67 at any address of the
-// guest's link, so that it takes the requests that a guest without an
-// address sends to all (broadcast), and may answer to all.
 func dhcpListen(s *stack.Stack) (net.PacketConn, error) {
 	var wq waiter.Queue
 	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
@@ -413,6 +587,7 @@ const (
 	netDataValid  = 1 << 1 // the checksum is good: nothing to verify
 	netGSOTCPv4   = 1
 	netGSOTCPv6   = 4
+	netGSOECN     = 0x80 // with the other two: TCP has ECN
 
 	netQueueSize = 256
 	netReceive   = 0
@@ -424,21 +599,22 @@ const (
 	netFrameMax = header.EthernetMinimumSize + 65535
 )
 
-// A link is the guest's Ethernet device and the stack's end of it: what the
-// guest sends is the stack's to route, and what the stack sends is copied
-// to the guest's buffers by a CPU of the guest.
+// A link is a guest's Ethernet device, its end of the network's link: what
+// the guest sends to the gateway is the stack's to route, what it sends to
+// another guest of the network is that guest's, and what either sends to
+// it is copied to the guest's buffers by a CPU of the guest.
 //
 // Neither end computes or verifies the checksum of a packet, which never
 // leaves this process's memory, and TCP's segments are as large as its
-// window allows in both directions, not the MTU: the stack and the guest's
-// kernel each do the work of one large packet where a wire would have them
-// do that of forty small ones.
+// window allows in every direction, not the MTU: the stack and the guests'
+// kernels each do the work of one large packet where a wire would have
+// them do that of forty small ones.
 type link struct {
-	mac     tcpip.LinkAddress // the gateway's
-	guest   [6]byte
-	answers map[tcpip.Address]bool // whom the gateway answers ARP requests for
-
-	dispatcher atomic.Pointer[stack.NetworkDispatcher]
+	lan *lan
+	mac [6]byte // the guest's
+	// left is that the guest is off the network (Network.Close): what its
+	// device still sends is lost.
+	left atomic.Bool
 
 	// features is what the guest's driver took, and 0 while there is none.
 	features atomic.Uint64
@@ -461,7 +637,7 @@ type link struct {
 	// +checklocks:mu
 	wake func()
 	// +checklocks:mu
-	pending []*stack.PacketBuffer
+	pending []packet
 
 	// sent is the guest's frames on their way into the stack, which a
 	// goroutine of the link's routes while the guest goes on: the stack's
@@ -471,6 +647,15 @@ type link struct {
 	done    chan struct{}
 	routing sync.WaitGroup
 	spin    bool
+}
+
+// A packet is one on its way to a guest: the stack's, or a frame that
+// another guest of the network sent, which comes with what the sender's
+// driver said of it (its virtio header) for the receiver's.
+type packet struct {
+	*stack.PacketBuffer
+	header   [netHeaderSize]byte
+	switched bool
 }
 
 func (l *link) ID() uint32 { return virtio.IDNet }
@@ -484,7 +669,7 @@ func (l *link) Features() uint64 {
 // one pair of queues, and the MTU.
 func (l *link) Config() []byte {
 	c := make([]byte, 12)
-	copy(c, l.guest[:])
+	copy(c, l.mac[:])
 	c[6], c[8] = 1, 1
 	binary.LittleEndian.PutUint16(c[10:], netMTU)
 	return c
@@ -512,8 +697,8 @@ func (l *link) Stop() {
 		close(done)
 		l.routing.Wait()
 	}
-	for _, pkt := range pending {
-		pkt.DecRef()
+	for _, p := range pending {
+		p.DecRef()
 	}
 }
 
@@ -542,7 +727,7 @@ func (l *link) route(sent chan *stack.PacketBuffer, done chan struct{}) {
 				}
 			}
 		}
-		if d := l.dispatcher.Load(); d != nil {
+		if d := l.lan.gateway.dispatcher.Load(); d != nil {
 			h, _ := pkt.LinkHeader().Consume(header.EthernetMinimumSize)
 			(*d).DeliverNetworkPacket(header.Ethernet(h).Type(), pkt)
 		}
@@ -559,10 +744,10 @@ func (l *link) Kick(i int) {
 	}
 }
 
-// Serve is for the packets that the stack sent since a CPU last looked.
+// Serve is for the packets that came for the guest since a CPU last looked.
 func (l *link) Serve() { l.fill() }
 
-// send gives the stack the frames that the guest sent.
+// send has the frames that the guest sent go their ways.
 func (l *link) send() {
 	l.tx.Lock()
 	defer l.tx.Unlock()
@@ -575,13 +760,7 @@ func (l *link) send() {
 	q := queues[netTransmit]
 	sent := false
 	for q.Pop(&l.chain) {
-		if pkt := l.packet(l.chain.Out); pkt != nil {
-			select {
-			case l.sent <- pkt:
-			case <-l.done:
-				pkt.DecRef()
-			}
-		}
+		l.forward(l.chain.Out)
 		q.Push(l.chain.Head, 0)
 		sent = true
 	}
@@ -594,23 +773,89 @@ func (l *link) send() {
 	}
 }
 
-// packet is one frame of the guest, after its virtio header, as a packet
-// for the stack, or nil if it is not for the gateway or for everyone. The
-// stack keeps the packet, so it is copied out of the guest's memory, which
-// the guest uses again.
-func (l *link) packet(out [][]byte) *stack.PacketBuffer {
+// forward sends one frame of the guest, a virtio header and the frame, the
+// way of its Ethernet address: to the stack if that is the gateway's, to
+// the other guests of the network if it is theirs, and to both if it is a
+// group's (broadcast, multicast). The frame is copied out of the guest's
+// memory, which the guest uses again.
+//
+// +checklocks:l.tx
+func (l *link) forward(out [][]byte) {
 	size := virtio.Size(out) - netHeaderSize
-	if size < header.EthernetMinimumSize || size > netFrameMax {
-		return nil
+	if size < header.EthernetMinimumSize || size > netFrameMax || l.left.Load() {
+		return
 	}
+	var h [netHeaderSize]byte
+	virtio.Read(h[:], out)
 	view := buffer.NewViewSize(size)
 	frame := view.AsSlice()
 	virtio.Read(frame, virtio.Skip(out, netHeaderSize))
-	if to := header.Ethernet(frame).DestinationAddress(); to != l.mac && !header.IsMulticastEthernetAddress(to) {
-		view.Release()
-		return nil
+	to := header.Ethernet(frame).DestinationAddress()
+	gateway, group := to == l.lan.gateway.mac, header.IsMulticastEthernetAddress(to)
+	var others *stack.PacketBuffer
+	if m := l.lan.members.Load(); !gateway && len(m.all) > 1 {
+		// The stack changes the packets that it takes, so the guests
+		// have a copy of what is for both.
+		if group {
+			others = stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame)})
+		} else {
+			others = stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithView(view)})
+			view = nil
+		}
+		m.deliver(l, to, packet{PacketBuffer: others, header: h, switched: true})
+		others.DecRef()
 	}
-	return stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithView(view)})
+	if view == nil {
+		return
+	}
+	if !gateway && !group {
+		view.Release()
+		return
+	}
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithView(view)})
+	select {
+	case l.sent <- pkt:
+	case <-l.done:
+		pkt.DecRef()
+	}
+}
+
+// deliver has the guests that a frame is for take it: the one with its
+// Ethernet address, or every guest but its sender for a group's address,
+// and for an address that no guest of the network was given, as a switch
+// does with one that it has not seen.
+func (m *members) deliver(from *link, to tcpip.LinkAddress, p packet) {
+	if len(to) == 6 && !header.IsMulticastEthernetAddress(to) {
+		if n := m.byMAC[[6]byte([]byte(to))]; n != nil {
+			if n.link != from {
+				n.link.queue(p)
+			}
+			return
+		}
+	}
+	for _, n := range m.all {
+		if n.link != from {
+			n.link.queue(p)
+		}
+	}
+}
+
+// queue has a packet wait for a CPU of the guest, which copies it to the
+// guest's memory (fill). A packet for a guest without a driver, or one
+// with netPending of them waiting, is lost.
+func (l *link) queue(p packet) {
+	l.mu.Lock()
+	if l.wake == nil || len(l.pending) >= netPending {
+		l.mu.Unlock()
+		return
+	}
+	p.IncRef()
+	l.pending = append(l.pending, p)
+	wake, first := l.wake, len(l.pending) == 1
+	l.mu.Unlock()
+	if first {
+		wake()
+	}
 }
 
 // fill copies the packets that wait for the guest to the buffers that its
@@ -629,7 +874,7 @@ func (l *link) fill() {
 	q, features := queues[netReceive], l.features.Load()
 	done := 0
 	for ; done < len(pending); done++ {
-		if !l.receive(q, pending[done], features) {
+		if takes(features, pending[done]) && !l.receive(q, pending[done], features) {
 			break
 		}
 		pending[done].DecRef()
@@ -645,12 +890,35 @@ func (l *link) fill() {
 	}
 }
 
+// takes is whether a guest's driver takes a packet as its sender left it:
+// with a checksum to finish, or longer than the MTU. One that it does not
+// is lost; the drivers of Linux take them all.
+func takes(features uint64, p packet) bool {
+	if !p.switched {
+		const needed = netGuestCsum | netGuestTSO4 | netGuestTSO6 | netMergeRx
+		gso := p.GSOOptions
+		return gso.Type == stack.GSONone || !gso.NeedsCsum || features&needed == needed
+	}
+	if p.header[0]&netNeedsCsum != 0 && features&netGuestCsum == 0 {
+		return false
+	}
+	switch p.header[1] &^ netGSOECN {
+	case 0:
+		return true
+	case netGSOTCPv4:
+		return features&netGuestTSO4 != 0
+	case netGSOTCPv6:
+		return features&netGuestTSO6 != 0
+	}
+	return false
+}
+
 // receive copies a packet to the guest's buffers, and says false if these
 // do not hold it yet. A packet that no buffers of the guest will ever hold
 // is lost.
 //
 // +checklocks:l.rx
-func (l *link) receive(q *virtio.Queue, pkt *stack.PacketBuffer, features uint64) bool {
+func (l *link) receive(q *virtio.Queue, pkt packet, features uint64) bool {
 	total := netHeaderSize + pkt.Size()
 	l.used, l.room = l.used[:0], l.room[:0]
 	for have := 0; have < total; {
@@ -670,7 +938,15 @@ func (l *link) receive(q *virtio.Queue, pkt *stack.PacketBuffer, features uint64
 	}
 
 	var h [netHeaderSize]byte
-	if gso := pkt.GSOOptions; gso.Type != stack.GSONone && gso.NeedsCsum {
+	if pkt.switched {
+		// As the other guest's driver sent it: with the checksum and the
+		// segments left to do, or neither, and then with a checksum
+		// that the guest need not verify.
+		h = pkt.header
+		if h[0]&netNeedsCsum == 0 && features&netGuestCsum != 0 {
+			h[0] |= netDataValid
+		}
+	} else if gso := pkt.GSOOptions; gso.Type != stack.GSONone && gso.NeedsCsum {
 		// TCP left the checksum to the receiver, and the segment as long
 		// as its window allowed.
 		h[0] = netNeedsCsum
@@ -697,69 +973,78 @@ func (l *link) receive(q *virtio.Queue, pkt *stack.PacketBuffer, features uint64
 	return true
 }
 
-// The stack's end.
+// A gateway is the stack's end of the network's link: the Ethernet device
+// of the gateway, which every guest's frames for it come in by, and whose
+// packets go to the guest that they are for.
+type gateway struct {
+	lan     *lan
+	mac     tcpip.LinkAddress
+	answers map[tcpip.Address]bool // whom the gateway answers ARP requests for
 
-func (l *link) Attach(d stack.NetworkDispatcher) {
-	if d == nil {
-		l.dispatcher.Store(nil)
-		return
-	}
-	l.dispatcher.Store(&d)
+	dispatcher atomic.Pointer[stack.NetworkDispatcher]
 }
 
-func (l *link) IsAttached() bool                        { return l.dispatcher.Load() != nil }
-func (l *link) MTU() uint32                             { return netMTU }
-func (l *link) SetMTU(uint32)                           {}
-func (l *link) MaxHeaderLength() uint16                 { return header.EthernetMinimumSize }
-func (l *link) LinkAddress() tcpip.LinkAddress          { return l.mac }
-func (l *link) SetLinkAddress(tcpip.LinkAddress)        {}
-func (l *link) ARPHardwareType() header.ARPHardwareType { return header.ARPHardwareEther }
-func (l *link) AddHeader(*stack.PacketBuffer)           {}
-func (l *link) ParseHeader(*stack.PacketBuffer) bool    { return true }
-func (l *link) Wait()                                   {}
-func (l *link) Close()                                  {}
-func (l *link) SetOnCloseAction(func())                 {}
+func (g *gateway) Attach(d stack.NetworkDispatcher) {
+	if d == nil {
+		g.dispatcher.Store(nil)
+		return
+	}
+	g.dispatcher.Store(&d)
+}
 
-// Capabilities: the stack finds the guest's Ethernet address by ARP, and
-// does not verify the checksums of what the guest sent. It computes those
+func (g *gateway) IsAttached() bool                        { return g.dispatcher.Load() != nil }
+func (g *gateway) MTU() uint32                             { return netMTU }
+func (g *gateway) SetMTU(uint32)                           {}
+func (g *gateway) MaxHeaderLength() uint16                 { return header.EthernetMinimumSize }
+func (g *gateway) LinkAddress() tcpip.LinkAddress          { return g.mac }
+func (g *gateway) SetLinkAddress(tcpip.LinkAddress)        {}
+func (g *gateway) ARPHardwareType() header.ARPHardwareType { return header.ARPHardwareEther }
+func (g *gateway) AddHeader(*stack.PacketBuffer)           {}
+func (g *gateway) ParseHeader(*stack.PacketBuffer) bool    { return true }
+func (g *gateway) Wait()                                   {}
+func (g *gateway) Close()                                  {}
+func (g *gateway) SetOnCloseAction(func())                 {}
+
+// Capabilities: the stack finds a guest's Ethernet address by ARP, and
+// does not verify the checksums of what a guest sent. It computes those
 // of what it sends, but for TCP's large segments (SupportedGSO): a
 // datagram of UDP over IPv6 with none is no datagram to the guest's
 // kernel, whatever the device says of the checksum, and may come in
 // fragments, which only the stack sees whole.
-func (l *link) Capabilities() stack.LinkEndpointCapabilities {
+func (g *gateway) Capabilities() stack.LinkEndpointCapabilities {
 	return stack.CapabilityResolutionRequired | stack.CapabilityRXChecksumOffload
 }
 
 // GSOMaxSize is the longest packet that TCP makes of what it has to send.
-func (l *link) GSOMaxSize() uint32 { return 65535 }
+func (g *gateway) GSOMaxSize() uint32 { return 65535 }
 
-// SupportedGSO: with a guest that takes them, TCP sends segments of more
-// than the MTU, which the guest's kernel takes for as many small ones that
-// were put together on their way.
-func (l *link) SupportedGSO() stack.SupportedGSO {
+// SupportedGSO: with guests that take them, TCP sends segments of more
+// than the MTU, which a guest's kernel takes for as many small ones that
+// were put together on their way. Every guest of the network that has a
+// driver must take them, as those of Linux do.
+func (g *gateway) SupportedGSO() stack.SupportedGSO {
 	const needed = netGuestCsum | netGuestTSO4 | netGuestTSO6 | netMergeRx
-	if l.features.Load()&needed == needed {
-		return stack.HostGSOSupported
+	supported := stack.GSONotSupported
+	for _, n := range g.lan.members.Load().all {
+		switch features := n.link.features.Load(); {
+		case features == 0:
+		case features&needed != needed:
+			return stack.GSONotSupported
+		default:
+			supported = stack.HostGSOSupported
+		}
 	}
-	return stack.GSONotSupported
+	return supported
 }
 
-// WritePackets takes the stack's packets for the guest. They wait for a CPU
-// of the guest, which copies them to the guest's memory (fill).
-func (l *link) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
-	l.mu.Lock()
-	was := len(l.pending)
+// WritePackets takes the stack's packets for the guests. Each waits for a
+// CPU of the guest that it is for.
+func (g *gateway) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	m := g.lan.members.Load()
 	for _, pkt := range pkts.AsSlice() {
-		if l.wake == nil || len(l.pending) >= netPending || !l.frame(pkt) {
-			continue
+		if g.frame(pkt) {
+			m.deliver(nil, pkt.EgressRoute.RemoteLinkAddress, packet{PacketBuffer: pkt})
 		}
-		l.pending = append(l.pending, pkt.IncRef())
-	}
-	wake := l.wake
-	queued := was == 0 && len(l.pending) > 0
-	l.mu.Unlock()
-	if queued && wake != nil {
-		wake()
 	}
 	return pkts.Len(), nil
 }
@@ -767,14 +1052,14 @@ func (l *link) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
 // frame makes an Ethernet frame of a packet, and says false for one that is
 // not to be sent: the gateway answers for its own addresses and not, as a
 // stack that takes every address for its own would, for all. It answers
-// ARP requests and IPv6's neighbor solicitations for them only, so that the
-// guest finds its own address free, and pings over IPv6, which it does not
-// pass on, only to them.
-func (l *link) frame(pkt *stack.PacketBuffer) bool {
+// ARP requests and IPv6's neighbor solicitations for them only, so that a
+// guest finds its own address free and the other guests at theirs, and
+// pings over IPv6, which it does not pass on, only to them.
+func (g *gateway) frame(pkt *stack.PacketBuffer) bool {
 	switch pkt.NetworkProtocolNumber {
 	case arp.ProtocolNumber:
 		if h := header.ARP(pkt.NetworkHeader().Slice()); h.IsValid() && h.Op() == header.ARPReply &&
-			!l.answers[tcpip.AddrFromSlice(h.ProtocolAddressSender())] {
+			!g.answers[tcpip.AddrFromSlice(h.ProtocolAddressSender())] {
 			return false
 		}
 	case ipv6.ProtocolNumber:
@@ -788,16 +1073,16 @@ func (l *link) frame(pkt *stack.PacketBuffer) bool {
 		switch icmp.Type() {
 		case header.ICMPv6NeighborAdvert:
 			if body := header.NDPNeighborAdvert(icmp.MessageBody()); len(body) >= header.NDPNAMinimumSize &&
-				!l.answers[body.TargetAddress()] {
+				!g.answers[body.TargetAddress()] {
 				return false
 			}
 		case header.ICMPv6EchoReply:
-			if !l.answers[header.IPv6(pkt.NetworkHeader().Slice()).SourceAddress()] {
+			if !g.answers[header.IPv6(pkt.NetworkHeader().Slice()).SourceAddress()] {
 				return false
 			}
 		}
 	}
-	from := l.mac
+	from := g.mac
 	if a := pkt.EgressRoute.LocalLinkAddress; a != "" {
 		from = a
 	}

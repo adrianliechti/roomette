@@ -37,6 +37,15 @@
  *
  * With -d the command returns once the port is open, and the service runs
  * on in the background: what follows it in a script may tell the host.
+ *
+ * and the guest's loopback, shared with the host's (loopback.c):
+ *
+ *   kwbox loopback        what the guest sends to 127.0.0.1 or ::1 at a port
+ *                         that nothing in the guest takes goes to the host's
+ *                         loopback, and the host has the ports that the
+ *                         guest's programs take on its own. The boot layer's
+ *                         rc runs it when the host asks for it
+ *                         (kw.loopback on the kernel's command line).
  */
 
 typedef unsigned char u8;
@@ -485,6 +494,8 @@ static int vsock_serve(char **argv, int tcp)
 	}
 }
 
+#include "loopback.c"
+
 static int vsock(int argc, char **argv)
 {
 	command = "vsock";
@@ -504,6 +515,7 @@ static int kwbox(int argc, char **argv)
 		"       kwbox vsock open FD[,FD...]=PORT... -- PROGRAM [ARGUMENT...]",
 		"       kwbox vsock listen [-d] PORT -- PROGRAM [ARGUMENT...]",
 		"       kwbox vsock forward [-d] PORT",
+		"       kwbox loopback",
 	};
 	u32 i;
 	int r;
@@ -516,6 +528,8 @@ static int kwbox(int argc, char **argv)
 			sys(SYS_ppoll, 0, 0, 0, 0);
 	if (argc >= 2 && same(argv[1], "vsock") && (r = vsock(argc - 2, argv + 2)) >= 0)
 		return r;
+	if (argc == 2 && same(argv[1], "loopback"))
+		return loopback();
 	for (i = 0; i < sizeof(usage) / sizeof(usage[0]); i++) {
 		struct line l;
 		l.n = 0;

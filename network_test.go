@@ -15,8 +15,8 @@ import (
 
 // Use a listener on the virtual gateway, so this exercises DHCP, the
 // Ethernet device and TCP even on hosts with no Internet access. The guest
-// also reaches a server on the host's loopback, by address and by name, and
-// two services on one port at addresses of their own, and the gateway and
+// also reaches a server on the host's loopback, and finds another guest of
+// the network by name, and two services on one port at addresses of their own, and the gateway and
 // the host over IPv6, whether or not the host has IPv6 itself. The host
 // reaches a port of the guest. A guest with several CPUs has the network device on
 // its first, and the programs that use it anywhere.
@@ -36,6 +36,12 @@ func guestNetwork(t *testing.T, cpus int) {
 		t.Fatal(err)
 	}
 	defer n.Close()
+	// A second guest of the network, which never runs: the first finds
+	// its name and address with the gateway's DNS.
+	peer, err := n.Join("peer")
+	if err != nil {
+		t.Fatal(err)
+	}
 	ln, err := n.Listen(8080)
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +99,7 @@ trap '/bin/busybox halt -f' EXIT
 echo "hostname $(/bin/busybox hostname)"
 /bin/busybox wget -qO- http://192.168.127.1:8080/test
 /bin/busybox wget -qO- http://` + HostIP + ":" + port + `/
-/bin/busybox nslookup host.containers.internal
+/bin/busybox nslookup peer
 # A guest that asks for a lease gets the same address.
 /bin/busybox udhcpc -f -q -n -t 3 -T 1 -i eth0 -s /configure
 /bin/busybox wget -qO- http://192.0.2.1:8080/
@@ -119,7 +125,7 @@ esac
 		"etc/inittab": []byte("::sysinit:/kw/lib/sysinit\n::sysinit:/bin/sh /test\n"),
 		"test":        []byte(script), "configure": []byte(configure)}})
 	for _, want := range []string{"inet " + GuestIP + "/24", "default via " + GatewayIP + " dev eth0", "hostname roomette",
-		"GUEST-NETWORK-OK", "HOST-LOOPBACK-OK", "Address: " + HostIP, "lease " + GuestIP + " via " + GatewayIP + " dns " + GatewayIP,
+		"GUEST-NETWORK-OK", "HOST-LOOPBACK-OK", "Address: " + peer.IP(), "lease " + GuestIP + " via " + GatewayIP + " dns " + GatewayIP,
 		"SERVICE-AT-192.0.2.1", "SERVICE-AT-192.0.2.2", "inet6 " + GuestIPv6 + "/64", "default via " + GatewayIPv6 + " dev eth0",
 		"GATEWAY-V6-OK", "PING6-GATEWAY-OK", "PING6-NOT-PASSED-ON"} {
 		if err != nil || !strings.Contains(output.String(), want) {
@@ -157,6 +163,12 @@ func TestGuestDatagramsAndPorts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer n.Close()
+	// A second guest of the network, which never runs: the first finds
+	// its name and address with the gateway's DNS.
+	peer, err := n.Join("peer")
+	if err != nil {
+		t.Fatal(err)
+	}
 	echo := func(c net.PacketConn) {
 		t.Cleanup(func() { c.Close() })
 		go func() {
@@ -313,7 +325,7 @@ for to in ` + refused + `; do
 	$B nc -w 5 $to ` + unused + ` < /dev/null && echo "connected to $to"
 done
 echo "refused: $(($($B date +%s) - start < 3))"
-$B nslookup host.containers.internal ` + GatewayIPv6 + ` | $B grep -q "Address: ` + HostIP + `" && echo DNS6-OK
+$B nslookup peer ` + GatewayIPv6 + ` | $B grep -q "Address: ` + peer.IP() + `" && echo DNS6-OK
 start=$($B date +%s)
 i=0; while [ $i -lt 2000 ]; do $B nc ` + HostIP + ` ` + port + ` < /dev/null > /dev/null; i=$((i+1)); done
 echo "connections: $(($($B date +%s) - start < 40))"

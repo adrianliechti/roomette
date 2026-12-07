@@ -24,6 +24,7 @@ import (
 	"github.com/adrianliechti/roomette/internal/host"
 	"github.com/adrianliechti/roomette/internal/kernel"
 	"github.com/adrianliechti/roomette/internal/x64"
+	"github.com/adrianliechti/roomette/vsock"
 )
 
 // The part of WASI that the kernel uses: its command line, its console, a
@@ -290,6 +291,22 @@ func Run(parent context.Context, c Config) error {
 		cons.in = in
 		go readConsole(ctx, c.ConsoleInput, in, cons.woken)
 	}
+	// The guest's loopback, shared with the host's: the guest's programs
+	// for it (kwbox loopback) and this process talk over the sockets.
+	if c.Loopback {
+		if c.Network == nil {
+			return errors.New("Config.Loopback needs Config.Network")
+		}
+		if c.Sockets == nil {
+			c.Sockets = vsock.New()
+			defer c.Sockets.Close()
+		}
+		unshare, err := c.Network.shareLoopback(ctx, c.Sockets)
+		if err != nil {
+			return err
+		}
+		defer unshare()
+	}
 	bal := &balloon{}
 	devices, err := virtioDevices(c, disks, cons, bal)
 	if err != nil {
@@ -342,8 +359,12 @@ func Run(parent context.Context, c Config) error {
 	// guest's rc sets them; the kernel passes what it does not know on to
 	// /init.
 	if c.Network != nil {
-		cmdline += " ip=[" + GuestIPv6 + "]::[" + GatewayIPv6 + "]:" + strconv.Itoa(netPrefix6) + ":roomette:eth0:off" +
-			" ip=" + GuestIP + "::" + GatewayIP + ":" + netMask + ":roomette:eth0:off:" + GatewayIP
+		cmdline += " ip=[" + c.Network.IPv6() + "]::[" + GatewayIPv6 + "]:" + strconv.Itoa(netPrefix6) + ":roomette:eth0:off" +
+			" ip=" + c.Network.IP() + "::" + GatewayIP + ":" + netMask + ":roomette:eth0:off:" + GatewayIP
+	}
+	// The guest's rc starts kwbox loopback for it.
+	if c.Loopback {
+		cmdline += " kw.loopback=1"
 	}
 	w := &wasi{mem: mem, console: cons.out, args: []string{"vmlinux", cmdline},
 		initrd: append(bytes.Clone(initrd), initArchive(initFiles)...), open: map[uint32]int{}, next: 4}

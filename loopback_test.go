@@ -1,0 +1,229 @@
+package roomette
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// freePorts are ports of the host's loopback, TCP's and UDP's, that nothing
+// had a moment ago, below those that a system gives to sockets which ask
+// for none: a UDP port from there on is not one that the guest reports.
+func freePorts(t *testing.T, n int) []string {
+	t.Helper()
+	var ports []string
+	for port := 20000 + rand.IntN(5000); len(ports) < n && port < 32768; port++ {
+		p := strconv.Itoa(port)
+		ln, err := net.Listen("tcp", "127.0.0.1:"+p)
+		if err != nil {
+			continue
+		}
+		c, err := net.ListenPacket("udp", "127.0.0.1:"+p)
+		ln.Close()
+		if err != nil {
+			continue
+		}
+		c.Close()
+		ports = append(ports, p)
+	}
+	if len(ports) < n {
+		t.Fatal("no free ports on the host's loopback")
+	}
+	return ports
+}
+
+// A guest that shares the host's loopback (Config.Loopback). Its programs
+// reach a server and a UDP service on the host's 127.0.0.1 as their own
+// 127.0.0.1 and ::1, and are refused at once where the host has nothing.
+// The host reaches what the guest listens on, at its loopback of IPv4 or
+// of IPv6 alone or at all addresses, TCP and UDP, on its own 127.0.0.1, and
+// the guest's programs see a peer on their loopback. A port that both
+// sides have is each side's own. A port that the guest has closed is
+// refused to the guest too, while the host still has it open for it. A
+// network namespace of the guest's has a loopback of its own. When
+// the guest is gone, so are its ports on the host.
+func TestSharedLoopback(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	n, err := NewNetwork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+
+	serve := func(what string) (string, *http.Server) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			host, _, _ := net.SplitHostPort(r.RemoteAddr)
+			fmt.Fprintf(w, "%s from %s\n", what, host)
+		})}
+		t.Cleanup(func() { s.Close() })
+		go s.Serve(ln)
+		return strconv.Itoa(ln.Addr().(*net.TCPAddr).Port), s
+	}
+	hostPort, _ := serve("HOST-SERVER")
+	bothPort, _ := serve("HOST-OWN")
+	echo, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		buf := make([]byte, 8192)
+		for {
+			k, from, err := echo.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			echo.WriteTo(append([]byte("echo "), buf[:k]...), from)
+		}
+	}()
+	udpPort := strconv.Itoa(echo.LocalAddr().(*net.UDPAddr).Port)
+	free := freePorts(t, 7)
+	closed, loop4, loop6, any, udp, stale, done := free[0], free[1], free[2], free[3], free[4], free[5], free[6]
+
+	// The host's programs, which reach the guest's once these listen.
+	type reply struct{ what, got string }
+	fromHost := make(chan []reply, 1)
+	go func() {
+		var got []reply
+		tcp := func(what, address, want string) {
+			var last string
+			for ctx.Err() == nil {
+				if c, err := net.DialTimeout("tcp", address, time.Second); err == nil {
+					c.SetDeadline(time.Now().Add(5 * time.Second))
+					b, _ := io.ReadAll(c)
+					c.Close()
+					if last = string(b); last == want {
+						break
+					}
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			got = append(got, reply{what, last})
+		}
+		tcp("loopback of IPv4", "127.0.0.1:"+loop4, "GUEST-LOOP4\n")
+		tcp("loopback of IPv6", "127.0.0.1:"+loop6, "GUEST-LOOP6\n")
+		tcp("all addresses", "127.0.0.1:"+any, "GUEST-ANY\n")
+		// Over the host's ::1 too, where the host has it.
+		if ln, err := net.Listen("tcp", "[::1]:0"); err == nil {
+			ln.Close()
+			tcp("from ::1", "[::1]:"+loop4, "GUEST-LOOP4\n")
+		}
+		var last string
+		for ctx.Err() == nil && last != "to the guest" {
+			if c, err := net.Dial("udp4", "127.0.0.1:"+udp); err == nil {
+				c.Write([]byte("to the guest"))
+				c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+				buf := make([]byte, 100)
+				k, _ := c.Read(buf)
+				c.Close()
+				last = string(buf[:k])
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		got = append(got, reply{"UDP", last})
+		// The port that both have is the host's own here.
+		if r, err := http.Get("http://127.0.0.1:" + bothPort + "/"); err == nil {
+			b, _ := io.ReadAll(r.Body)
+			r.Body.Close()
+			got = append(got, reply{"own", string(b)})
+		}
+		// The guest ends once the host is done.
+		for ctx.Err() == nil {
+			if c, err := net.DialTimeout("tcp", "127.0.0.1:"+done, time.Second); err == nil {
+				b, _ := io.ReadAll(c)
+				c.Close()
+				if string(b) == "DONE\n" {
+					break
+				}
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		fromHost <- got
+	}()
+
+	script := `trap '/bin/busybox halt -f' EXIT
+B=/bin/busybox
+echo "tcp v4: $($B wget -qO- http://127.0.0.1:` + hostPort + `/)"
+echo "tcp v6: $($B wget -qO- http://[::1]:` + hostPort + `/)"
+echo "udp v4: $(echo loop | $B nc -u -w 2 127.0.0.1 ` + udpPort + `)"
+# Ports that neither side has are refused at once, TCP and UDP.
+start=$($B date +%s)
+$B nc -w 5 127.0.0.1 ` + closed + ` < /dev/null && echo "connected to a closed port"
+$B nc -w 5 ::1 ` + closed + ` < /dev/null && echo "connected to a closed port"
+echo x | $B nc -u -w 5 127.0.0.1 ` + closed + `
+echo "refused: $(($($B date +%s) - start < 3))"
+# A network namespace of its own, as a container with its own network has,
+# has a loopback of its own: the host's server is not there.
+# Nothing has the port there, so the connection is refused; it is not sent
+# on its way to the host, which that namespace has no route to (unreachable).
+$B unshare -n $B sh -c "$B ip link set lo up; $B nc -v -w 2 127.0.0.1 ` + hostPort + ` < /dev/null 2>&1" | $B grep -q unreachable && echo "a namespace of its own was sent to the host"
+echo "namespace: done"
+# A port that both have is the guest's own here.
+$B nc -l -p ` + bothPort + ` -e /bin/echo GUEST-OWN &
+$B sleep 0.2
+echo "own: $($B nc 127.0.0.1 ` + bothPort + ` < /dev/null)"
+# A port that the guest had: the host still has it open for the guest, and
+# the guest is refused there rather than sent around.
+$B nc -l -p ` + stale + ` -e /bin/echo ONCE &
+$B sleep 2.5
+echo "once: $($B nc 127.0.0.1 ` + stale + ` < /dev/null)"
+start=$($B date +%s)
+$B nc -w 5 127.0.0.1 ` + stale + ` < /dev/null && echo "connected to a port that was"
+echo "stale: $(($($B date +%s) - start < 3))"
+# The guest's services for the host's programs.
+(while :; do $B nc -v -l -s 127.0.0.1 -p ` + loop4 + ` -e /bin/echo GUEST-LOOP4 2>&1 | $B grep -m 1 'connect to'; done) &
+(while :; do $B nc -l -s ::1 -p ` + loop6 + ` -e /bin/echo GUEST-LOOP6; done) &
+(while :; do $B nc -l -p ` + any + ` -e /bin/echo GUEST-ANY; done) &
+(while :; do $B nc -u -l -s 127.0.0.1 -p ` + udp + ` -e /bin/cat; done) &
+while ! $B nc -l -p ` + done + ` -e /bin/echo DONE; do :; done
+# The answer is on its way to the host while the guest still runs.
+$B sleep 1
+exec $B poweroff -f
+`
+	var output bytes.Buffer
+	err = Run(ctx, Config{Kernel: Bundle, Network: n, Loopback: true, Console: &output, InitFiles: map[string][]byte{
+		"etc/inittab": []byte("::sysinit:/kw/lib/sysinit\n::sysinit:/bin/sh /test\n"), "test": []byte(script)}})
+	out := strings.ReplaceAll(output.String(), "\r", "")
+	for _, want := range []string{"tcp v4: HOST-SERVER from 127.0.0.1\n", "tcp v6: HOST-SERVER from 127.0.0.1\n", "udp v4: echo loop\n",
+		"refused: 1\n", "namespace: done\n", "own: GUEST-OWN\n", "once: ONCE\n", "stale: 1\n", "(127.0.0.1:"} {
+		if err != nil || !strings.Contains(out, want) {
+			t.Fatalf("shared loopback without %q: %v\n%s", want, err, out)
+		}
+	}
+	if strings.Contains(out, "was sent to the host") {
+		t.Fatalf("a network namespace of the guest's shares the host's loopback\n%s", out)
+	}
+	if strings.Contains(out, "connected to a") {
+		t.Fatalf("the guest connected to a port that nothing has\n%s", out)
+	}
+	want := map[string]string{"loopback of IPv4": "GUEST-LOOP4\n", "loopback of IPv6": "GUEST-LOOP6\n", "all addresses": "GUEST-ANY\n",
+		"from ::1": "GUEST-LOOP4\n", "UDP": "to the guest", "own": "HOST-OWN from 127.0.0.1\n"}
+	for _, r := range <-fromHost {
+		if r.got != want[r.what] {
+			t.Errorf("the host's program, %s: %q, want %q\n%s", r.what, r.got, want[r.what], out)
+		}
+	}
+	// The guest's ports are the host's no more.
+	for _, port := range []string{loop4, any, done} {
+		if c, err := net.DialTimeout("tcp", "127.0.0.1:"+port, time.Second); err == nil {
+			c.Close()
+			t.Errorf("port %s of the guest is still open on the host", port)
+		}
+	}
+}

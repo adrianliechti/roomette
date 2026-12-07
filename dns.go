@@ -8,19 +8,21 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-// The gateway answers the guest's DNS queries at its addresses, over UDP and
-// TCP. It knows the names of the gateway and of the host in two domains of
-// its own, and asks the host's resolver for every other name: the host's own
-// way of resolving them, with its hosts file, the servers of its VPN and its
-// rules for which server answers which domain, rather than one server read
-// from a file.
+// The gateway answers the guests' DNS queries at its addresses, over UDP and
+// TCP. It knows the names of the guests that joined the network with one
+// (Network.Join), and asks the host's resolver for every other name: the
+// host's own way of resolving them, with its hosts file, the servers of its
+// VPN and its rules for which server answers which domain, rather than one
+// server read from a file.
 const (
 	dnsTTL = 30 // seconds that the guest may keep an answer
 	// dnsTimeout is how long the host's resolver has for one query: the
@@ -37,9 +39,6 @@ const (
 	dnsInFlight = 64
 )
 
-// dnsZones are the gateway's own domains, in which it knows every name.
-var dnsZones = []string{"containers.internal.", "docker.internal."}
-
 // A resolver answers for names as the host does: *net.Resolver.
 type hostResolver interface {
 	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
@@ -53,25 +52,72 @@ type hostResolver interface {
 
 // A dnsServer is the gateway's DNS service.
 type dnsServer struct {
-	// names are the gateway's own records, by full name in lower case,
-	// and reverse their names by address.
-	names    map[string]netip.Addr
+	mu sync.RWMutex
+	// guests are the addresses of the network's guests by their names,
+	// full and in lower case, and reverse a name of each by its address.
+	// A name has the addresses of every guest that joined with it.
+	// +checklocks:mu
+	guests map[string][]dnsGuest
+	// +checklocks:mu
 	reverse  map[netip.Addr]string
 	resolver hostResolver
 	slots    chan struct{}
 }
 
-// newDNSServer is the DNS service with the gateway's own names: each of
-// records, a name and an address, in each of dnsZones.
-func newDNSServer(r hostResolver, records map[string]netip.Addr) *dnsServer {
-	d := &dnsServer{names: map[string]netip.Addr{}, reverse: map[netip.Addr]string{}, resolver: r, slots: make(chan struct{}, dnsInFlight)}
-	for name, ip := range records {
-		for _, zone := range dnsZones {
-			d.names[name+"."+zone] = ip
+// A dnsGuest is a guest's two addresses.
+type dnsGuest struct{ ip, ip6 netip.Addr }
+
+func newDNSServer(r hostResolver) *dnsServer {
+	return &dnsServer{guests: map[string][]dnsGuest{}, reverse: map[netip.Addr]string{}, resolver: r, slots: make(chan struct{}, dnsInFlight)}
+}
+
+// add has a full name, in lower case, answered with a guest's addresses.
+func (d *dnsServer) add(name string, ip, ip6 netip.Addr) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.guests[name] = append(d.guests[name], dnsGuest{ip, ip6})
+	for _, a := range []netip.Addr{ip, ip6} {
+		if _, ok := d.reverse[a]; !ok {
+			d.reverse[a] = name // the first of a guest's names
 		}
-		d.reverse[ip] = name + "." + dnsZones[0]
 	}
-	return d
+}
+
+// remove takes back what add did for the guest with an IPv4 address.
+func (d *dnsServer) remove(name string, ip netip.Addr) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for i, g := range d.guests[name] {
+		if g.ip != ip {
+			continue
+		}
+		if d.guests[name] = slices.Delete(d.guests[name], i, i+1); len(d.guests[name]) == 0 {
+			delete(d.guests, name)
+		}
+		for _, a := range []netip.Addr{g.ip, g.ip6} {
+			if d.reverse[a] == name {
+				delete(d.reverse, a)
+			}
+		}
+		return
+	}
+}
+
+// guest is the addresses of the guests with a name, and whether there are
+// any.
+func (d *dnsServer) guest(name string) ([]dnsGuest, bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	guests, ok := d.guests[name]
+	return guests, ok
+}
+
+// named is a name of the guest with an address.
+func (d *dnsServer) named(ip netip.Addr) (string, bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	name, ok := d.reverse[ip]
+	return name, ok
 }
 
 // serveUDP answers the queries that come to c until c is closed.
@@ -182,7 +228,7 @@ func (d *dnsServer) answer(ctx context.Context, query []byte, udp bool) []byte {
 	lookup, cancel := context.WithTimeout(ctx, dnsTimeout)
 	m.Answers, m.RCode = d.resolve(lookup, q)
 	cancel()
-	m.Authoritative = d.own(strings.ToLower(q.Name.String()))
+	_, m.Authoritative = d.guest(strings.ToLower(q.Name.String()))
 	if edns {
 		var opt dnsmessage.Resource
 		opt.Header.SetEDNS0(size, dnsmessage.RCodeSuccess, false)
@@ -211,17 +257,6 @@ func pack(m dnsmessage.Message, size int) []byte {
 	return b
 }
 
-// own says whether a full name, in lower case, is in the gateway's own
-// domains.
-func (d *dnsServer) own(name string) bool {
-	for _, zone := range dnsZones {
-		if name == zone || strings.HasSuffix(name, "."+zone) {
-			return true
-		}
-	}
-	return false
-}
-
 // resolve finds the records of one question, and says how the lookup
 // ended.
 func (d *dnsServer) resolve(ctx context.Context, q dnsmessage.Question) ([]dnsmessage.Resource, dnsmessage.RCode) {
@@ -234,20 +269,23 @@ func (d *dnsServer) resolve(ctx context.Context, q dnsmessage.Question) ([]dnsme
 		return dnsmessage.Resource{Header: header, Body: body}
 	}
 
-	if d.own(name) {
-		ip, ok := d.names[name]
-		if !ok {
-			return nil, dnsmessage.RCodeNameError
-		}
-		if q.Type == dnsmessage.TypeA || q.Type == dnsmessage.TypeALL {
-			header.Type = dnsmessage.TypeA
-			return []dnsmessage.Resource{answer(&dnsmessage.AResource{A: ip.As4()})}, dnsmessage.RCodeSuccess
-		}
-		return nil, dnsmessage.RCodeSuccess
-	}
-
 	var answers []dnsmessage.Resource
 	var err error
+	if guests, ok := d.guest(name); ok {
+		// A guest's name has its addresses, and no records of other
+		// types; the host is not asked for it.
+		for _, g := range guests {
+			switch q.Type {
+			case dnsmessage.TypeA, dnsmessage.TypeALL:
+				header.Type = dnsmessage.TypeA
+				answers = append(answers, answer(&dnsmessage.AResource{A: g.ip.As4()}))
+			case dnsmessage.TypeAAAA:
+				answers = append(answers, answer(&dnsmessage.AAAAResource{AAAA: g.ip6.As16()}))
+			}
+		}
+		return answers, dnsmessage.RCodeSuccess
+	}
+
 	switch q.Type {
 	case dnsmessage.TypeA, dnsmessage.TypeAAAA:
 		// Both families at once: a name with addresses of the other
@@ -271,7 +309,7 @@ func (d *dnsServer) resolve(ctx context.Context, q dnsmessage.Question) ([]dnsme
 		if !ok {
 			return nil, dnsmessage.RCodeNameError
 		}
-		if own, ok := d.reverse[ip]; ok {
+		if own, ok := d.named(ip); ok {
 			n, _ := dnsmessage.NewName(own)
 			return []dnsmessage.Resource{answer(&dnsmessage.PTRResource{PTR: n})}, dnsmessage.RCodeSuccess
 		}
