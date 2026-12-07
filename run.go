@@ -307,6 +307,7 @@ func Run(parent context.Context, c Config) error {
 	if err := host.Commit(reserved[:size]); err != nil {
 		return fmt.Errorf("guest memory: %w", err)
 	}
+	host.PreferHuge(reserved[:size])
 	mem := ram(reserved[:size])
 	bal.attach(mem, host.Reclaim)
 	defer bal.detach()
