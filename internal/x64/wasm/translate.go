@@ -845,7 +845,9 @@ func (t *xwtr) body() int {
 			}
 			t.more = nil
 		}
-		if at >= uint64(len(t.code)) || k == xMaxBlock || k > 0 && t.C.Len() > xMaxCode {
+		// The second time, as a loop, the block is as long as it was:
+		// its code is not the same size.
+		if at >= uint64(len(t.code)) || k == xMaxBlock || k > 0 && !t.Loop && t.C.Len() > xMaxCode {
 			t.ExitIn(-1, int64(at), w.ResultContinue)
 			return k
 		}

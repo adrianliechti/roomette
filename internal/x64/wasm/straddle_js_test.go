@@ -207,3 +207,106 @@ func TestWasmStraddleChanged(t *testing.T) {
 		}
 	}
 }
+
+// A page that the JIT knows but has made no block from is not protected:
+// translated code stores into it, and what the JIT then makes of it is of
+// the page as it is, not as it was when the JIT first looked. Here a
+// block looks at the page after without going on into it, stores into
+// that page, and jumps to an instruction that goes on into it.
+func TestWasmStraddleAfterAStore(t *testing.T) {
+	m := newXMachineApart(mmu.R | mmu.W | mmu.X | mmu.D)
+	const P = xtCode
+	code := []byte{}
+	// P+0xfe0: mov word [rip+0x17], 0x5566  -> N+0
+	code = append(code, 0x66, 0xc7, 0x05, 0x17, 0, 0, 0, 0x66, 0x55)
+	for len(code) < 0x12 {
+		code = append(code, 0x90)
+	}
+	code = append(code, 0xff, 0xe1) // P+0xff2: jmp rcx
+	for len(code) < 0x1c {
+		code = append(code, 0x90)
+	}
+	// P+0xffc: add rax, 0x11223344 ; N+2: syscall
+	code = append(code, 0x48, 0x05, 0x44, 0x33, 0x22, 0x11, 0x0f, 0x05)
+	m.codeAt(P+0xfe0, code)
+	le.PutUint64(m.RAM[xtRegs:], 0)
+	le.PutUint64(m.RAM[xtRegs+8*4:], xtStack+0x800)
+	le.PutUint64(m.RAM[xtRegs+8*1:], P+0xffc) // rcx
+	le.PutUint64(m.RAM[xtRegs+xrRIP:], P+0xfe0)
+	le.PutUint64(m.RAM[xtRegs+xrFlags:], 0x202)
+	g := xcompare(t, "stale after", m.RAM, xtBudget)
+	if v, want := g.Get(xtRegs), uint64(0x55663344); v != want {
+		t.Errorf("rax = %#x, want %#x (stats %+v)", v, want, g.JIT.Stats)
+	}
+}
+
+// The same, with no instruction in two pages: the block that is made in
+// the page after is of what the store left there.
+func TestWasmStoreIntoThePageAfter(t *testing.T) {
+	m := &xmachine{wasmtest.NewMachine(mmu.R | mmu.W | mmu.X | mmu.D)}
+	const P, N = xtCode, xtCode + 0x1000
+	put := func(at uint64, b []byte) {
+		for i, v := range b {
+			m.RAM[m.Phys(at+uint64(i))] = v
+		}
+	}
+	// P+0xfe0: mov dword [rip+d], 0x55667788 -> the immediate at N+0x12
+	a := []byte{0xc7, 0x05, 0, 0, 0, 0, 0x88, 0x77, 0x66, 0x55}
+	le.PutUint32(a[2:], uint32(N+0x12-(P+0xfe0+10)))
+	for len(a) < 0x12 {
+		a = append(a, 0x90)
+	}
+	a = append(a, 0xff, 0xe1) // P+0xff2: jmp rcx
+	put(P+0xfe0, a)
+	put(N+0x10, []byte{0x48, 0x05, 0x44, 0x33, 0x22, 0x11, 0x0f, 0x05}) // add rax, 0x11223344; syscall
+	le.PutUint64(m.RAM[xtRegs:], 0)
+	le.PutUint64(m.RAM[xtRegs+8*1:], N+0x10) // rcx
+	le.PutUint64(m.RAM[xtRegs+8*4:], xtStack+0x800)
+	le.PutUint64(m.RAM[xtRegs+xrRIP:], P+0xfe0)
+	le.PutUint64(m.RAM[xtRegs+xrFlags:], 0x202)
+	g := xcompare(t, "stale next own", m.RAM, xtBudget)
+	if v, want := g.Get(xtRegs), uint64(0x55667788); v != want {
+		t.Errorf("rax = %#x, want %#x (stats %+v)", v, want, g.JIT.Stats)
+	}
+}
+
+// The same in one page: code that ran cold there, a translated store into
+// it, and then its block.
+func TestWasmStoreIntoAPageRunCold(t *testing.T) {
+	saved := xtHot
+	xtHot = 3
+	defer func() { xtHot = saved }()
+	m := &xmachine{wasmtest.NewMachine(mmu.R | mmu.W | mmu.X | mmu.D)}
+	const P, N = xtCode, xtCode + 0x1000
+	var b []byte
+	// loop:
+	b = append(b, 0x44, 0x89, 0x05)              // mov [rip+d], r8d  -> f's immediate
+	b = le.AppendUint32(b, uint32(N+0x12-(P+7))) //
+	b = append(b, 0x41, 0x83, 0xf9, 0x03)        // cmp r9d, 3
+	b = append(b, 0x77, 0x09)                    // ja skip
+	b = append(b, 0xff, 0xd1)                    // call rcx
+	b = append(b, 0x41, 0x81, 0xc0, 0, 1, 0, 0)  // add r8d, 0x100
+	// skip:
+	b = append(b, 0x41, 0xff, 0xc9) // dec r9d
+	b = append(b, 0x75, 0x100-27)   // jnz loop
+	b = append(b, 0x0f, 0x05)       // syscall
+	if len(b) != 29 {
+		t.Fatalf("len %d", len(b))
+	}
+	m.code(b)
+	f := []byte{0x48, 0x05, 0x00, 0x00, 0x00, 0x00, 0xc3} // add rax, imm32; ret
+	for i, v := range f {
+		m.RAM[m.Phys(N+0x10+uint64(i))] = v
+	}
+	le.PutUint64(m.RAM[xtRegs:], 0)
+	le.PutUint64(m.RAM[xtRegs+8*1:], N+0x10)        // rcx
+	le.PutUint64(m.RAM[xtRegs+8*4:], xtStack+0x800) // rsp
+	le.PutUint64(m.RAM[xtRegs+8*8:], 0x1000)        // r8
+	le.PutUint64(m.RAM[xtRegs+8*9:], 10)            // r9
+	le.PutUint64(m.RAM[xtRegs+xrRIP:], P)
+	le.PutUint64(m.RAM[xtRegs+xrFlags:], 0x202)
+	g := xcompare(t, "stale own", m.RAM, xtBudget)
+	if v, want := g.Get(xtRegs), uint64(0x1000+0x1100+0x1200); v != want {
+		t.Errorf("rax = %#x, want %#x (stats %+v)", v, want, g.JIT.Stats)
+	}
+}

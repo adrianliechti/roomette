@@ -506,14 +506,16 @@ func (j *JIT) stopAt(pc uint64) bool {
 }
 
 // page returns what is known of page hp, with its blocks compared with its
-// contents if they may differ. The runtime gets the page's hash, to find it
-// good without the JIT the next time.
+// contents if they may differ: always those of a page that is not
+// protected yet, which translated code stores into without a word. The
+// runtime gets the page's hash, to find it good without the JIT the next
+// time.
 func (j *JIT) page(hp uint64) *wpage {
 	pg := j.pages[hp]
 	if pg == nil {
 		pg = &wpage{was: bytes.Clone(j.pageBytes(hp)), blocks: map[uint16]*wblock{}, checked: j.epoch}
 		j.pages[hp] = pg
-	} else if pg.checked != j.epoch || pg.stale {
+	} else if pg.checked != j.epoch || pg.stale || !pg.code {
 		j.Stats.Compares++
 		if now := j.pageBytes(hp); !bytes.Equal(now, pg.was) {
 			j.revalidate(pg, hp, now)

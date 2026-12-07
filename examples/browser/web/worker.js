@@ -160,7 +160,9 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
 
   const kernel = await WebAssembly.compileStreaming(fetch("roomette.wasm"));
   let initrd = new Uint8Array(WebAssembly.Module.customSections(kernel, "roomette.initrd")[0]);
-  const extra = new Uint8Array(await (await fetch("files.cpio")).arrayBuffer());
+  // The files that the server adds (-files), where it serves any.
+  const added = await fetch("files.cpio");
+  const extra = added.ok ? new Uint8Array(await added.arrayBuffer()) : new Uint8Array(0);
   if (extra.length) {
     const both = new Uint8Array(((initrd.length + 3) & ~3) + extra.length);
     both.set(initrd);

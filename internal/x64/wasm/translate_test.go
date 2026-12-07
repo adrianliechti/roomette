@@ -1,6 +1,8 @@
 package wasm
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"os"
@@ -144,4 +146,27 @@ func TestWasmCoverage(t *testing.T) {
 		fmt.Fprintf(&b, "%-14s %6d of %-6d % x\n", name, c.all-c.took, c.all, c.example)
 	}
 	t.Logf("%d ops, %d not all translated:\n%s", len(by), len(names), b.String())
+}
+
+// A block that branches back to its start is translated twice, the second
+// time as a loop, whose code is a little larger: where the first reaches
+// the branch just below the most code that a block has, the second is as
+// long all the same.
+func TestWasmLoopAtCodeLimit(t *testing.T) {
+	cpu := x64.New(nil, nil)
+	for n := 40; n <= 56; n++ {
+		code := bytes.Repeat([]byte{0x0f, 0x58, 0xe5}, n) // addps xmm4, xmm5
+		code = append(code, 0xff, 0xc9, 0x0f, 0x85)       // dec ecx; jnz start
+		code = binary.LittleEndian.AppendUint32(code, uint32(-(len(code) + 4)))
+		page := make([]byte, 4096)
+		copy(page, code)
+		func() {
+			defer func() {
+				if e := recover(); e != nil {
+					t.Errorf("a loop of %d addps: %v", n, e)
+				}
+			}()
+			translate(cpu, page, 0, nil, xtFeatures)
+		}()
+	}
 }
