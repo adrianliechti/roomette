@@ -314,7 +314,10 @@ func Run(parent context.Context, c Config) error {
 		return fmt.Errorf("guest memory: %w", err)
 	}
 	mem := ram(reserved[:size])
-	bal.mem = mem
+	if !bal.attach(mem) {
+		return errors.New("roomette: the Balloon is another guest's")
+	}
+	defer bal.detach()
 	m := &machine{mem: mem, disks: disks, boot: time.Now(), finished: make(chan error, 1)}
 	// A disk's worker and the first CPU look for each other's work for a
 	// while before they sleep, where the host has processors to spare.

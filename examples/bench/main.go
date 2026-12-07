@@ -128,10 +128,11 @@ var workloads = []workload{
 
 	// The host's memory: after a boot, with a gibibyte in the page cache,
 	// after a gibibyte that the guest freed, and after the host asked for
-	// what it can have back.
+	// what it can have back. The disk stays open from the second on: the
+	// kernel drops the pages of a disk that no program has open.
 	{"reclaim", "rss boot", 0, `host rss`},
-	{"reclaim", "page cache 1 GiB", 1024, `$B dd if=/dev/vda of=/dev/null bs=1M count=1024 status=none; host rss`},
-	{"reclaim", "tmpfs 1 GiB freed", 1024, `$B dd if=/dev/zero of=/tmp/r bs=1M count=1024 status=none; $B rm /tmp/r; $B sleep 4; host rss`},
+	{"reclaim", "page cache 1 GiB", 1024, `exec 9< /dev/vda; $B dd if=/dev/vda of=/dev/null bs=1M count=1024 status=none; host rss`},
+	{"reclaim", "tmpfs 1 GiB freed", 0, `$B dd if=/dev/zero of=/tmp/r bs=1M count=1024 status=none; $B rm /tmp/r; $B sleep 4; host rss`},
 	{"reclaim", "ask back", 0, `host reclaim; host rss`},
 }
 

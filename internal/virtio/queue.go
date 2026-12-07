@@ -82,13 +82,18 @@ func (q *Queue) Pop(c *Chain) bool {
 	return false
 }
 
+// maxIndirect is the most descriptors of an indirect table, as in QEMU.
+// The drivers' chains are no longer than their queues, of 256 descriptors
+// at most here.
+const maxIndirect = 1024
+
 // walk collects the buffers of the chain that begins at descriptor head.
 func (q *Queue) walk(head uint16, c *Chain) bool {
 	c.Head, c.Out, c.In = head, c.Out[:0], c.In[:0]
 	table, count := q.mem[q.desc:q.desc+16*uint64(q.num)], q.num
 	size := uint64(len(q.mem))
 	indirect := false
-	var outEnd, inEnd uint64
+	var outEnd, inEnd, total uint64
 	// A chain has no more descriptors than its table.
 	for i, left := uint32(head), count; ; left-- {
 		if left == 0 || i >= count {
@@ -103,7 +108,7 @@ func (q *Queue) walk(head uint16, c *Chain) bool {
 		if flags&descIndirect != 0 {
 			// A table of its own for the rest of the chain, which the
 			// driver uses once and for one chain.
-			if indirect || flags&descNext != 0 || length == 0 || length%16 != 0 {
+			if indirect || flags&descNext != 0 || length == 0 || length%16 != 0 || length > 16*maxIndirect {
 				return false
 			}
 			indirect, table, count = true, q.mem[addr:addr+length], uint32(length/16)
@@ -111,6 +116,11 @@ func (q *Queue) walk(head uint16, c *Chain) bool {
 			continue
 		}
 		if length != 0 {
+			// The buffers of a chain are apart: more bytes than the
+			// memory has would be the same ones again.
+			if total += length; total > size {
+				return false
+			}
 			if flags&descWrite != 0 {
 				c.In = join(q.mem, c.In, &inEnd, addr, length)
 			} else if len(c.In) != 0 {

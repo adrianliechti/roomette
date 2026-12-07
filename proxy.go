@@ -116,24 +116,28 @@ func guestProxy(value string) string {
 }
 
 // scutilProxies reads the output of macOS's scutil --proxy: the proxy
-// servers that are on, and the exceptions.
+// servers that are on, and the exceptions. They are the keys of the
+// outermost dictionary. One inside it, __SCOPED__, has the settings of
+// single network services, a VPN's say, which are not the system's.
 func scutilProxies(out string) proxySettings {
 	keys := map[string]string{}
 	var p proxySettings
-	exceptions := false
+	depth, exceptions := 0, false
 	sc := bufio.NewScanner(strings.NewReader(out))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		key, value, ok := strings.Cut(line, " : ")
 		switch {
 		case line == "}":
-			exceptions = false
+			depth--
+			exceptions = exceptions && depth > 1
+		case strings.HasSuffix(line, "{"):
+			depth++
+			exceptions = depth == 2 && key == "ExceptionsList"
 		case !ok:
 		case exceptions:
 			p.bypass = append(p.bypass, bypassEntry(value))
-		case key == "ExceptionsList":
-			exceptions = true
-		default:
+		case depth == 1:
 			keys[key] = value
 		}
 	}

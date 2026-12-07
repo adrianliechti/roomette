@@ -40,7 +40,13 @@ func (e *entropy) Stop() {
 
 func (e *entropy) Serve() {}
 
-// Kick answers the driver's requests: each buffer that it may write, full.
+// entropyMost is the most bytes that one request gets. The driver asks
+// for a page or less; a request may be for as much as the guest's memory,
+// and gets fewer bytes than it asked for, as a device may answer.
+const entropyMost = 64 << 10
+
+// Kick answers the driver's requests: the buffers that it may write, full,
+// up to entropyMost bytes.
 func (e *entropy) Kick(int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -48,6 +54,7 @@ func (e *entropy) Kick(int) {
 	for q != nil && q.Pop(&e.chain) {
 		n := 0
 		for _, b := range e.chain.In {
+			b = b[:min(len(b), entropyMost-n)]
 			rand.Read(b)
 			n += len(b)
 		}

@@ -38,6 +38,9 @@ const (
 	// balloonPage is the size of a page of the balloon, whatever the
 	// guest's own pages are.
 	balloonPage = 4096
+	// balloonBatch is how many page numbers of a request are sorted
+	// together into runs: the stock driver sends no more with one.
+	balloonBatch = 256
 )
 
 // A Balloon asks a running guest for memory back (Config.Balloon). The
@@ -50,7 +53,8 @@ const (
 // few seconds after: a Balloon is for the memory that the guest still
 // uses, such as files that it read.
 type Balloon struct {
-	dev balloon
+	dev     balloon
+	reclaim sync.Mutex // one Reclaim at a time
 }
 
 // Ask asks the guest to give the host n bytes of its memory, in pages of
@@ -60,30 +64,38 @@ func (b *Balloon) Ask(n int64) {
 	b.dev.ask(uint32(max(0, min(n, MaxMemory)) / balloonPage))
 }
 
-// Given is how much of its memory the guest has given the host.
+// Given is how much of its memory the guest has given the host: the pages
+// of its memory that it named and did not take back, each counted once.
 func (b *Balloon) Given() int64 {
 	b.dev.mu.Lock()
 	defer b.dev.mu.Unlock()
 	return int64(b.dev.given) * balloonPage
 }
 
-// Reclaim asks the guest for all of its memory until it gives no more for a
-// moment, then lets it have its memory again, and returns how much it gave.
-// What the guest could spare, such as its page cache, is the host's again,
-// and the guest takes memory back as it needs it. Its programs may wait
-// for memory while the guest gives. Reclaim fails if the guest's driver
-// does not have the device.
+// Reclaim asks the guest for all of its memory until it gives less than a
+// mebibyte in half a second, then lets it have its memory again, and
+// returns how much it gave. What the guest could spare, such as its page
+// cache, is the host's again, and the guest takes memory back as it needs
+// it. Its programs may wait for memory while the guest gives. A guest that
+// gives slowly keeps Reclaim until ctx ends. Reclaim fails if the guest's
+// driver does not have the device, and one Reclaim waits for another.
 func (b *Balloon) Reclaim(ctx context.Context) (int64, error) {
+	b.reclaim.Lock()
+	defer b.reclaim.Unlock()
 	if !b.dev.started() {
 		return 0, errors.New("roomette: the guest has no balloon driver")
 	}
 	defer b.Ask(0)
 	b.Ask(MaxMemory)
-	// The stock driver pauses for 200 ms where it found no page to give,
-	// and looks again: the guest has given all it can when it gave none
-	// for longer.
-	const settle = 500 * time.Millisecond
-	most, since := b.Given(), time.Now()
+	// The stock driver gives a mebibyte with each request, and pauses for
+	// 200 ms where it found no page to give before it looks again: the
+	// guest has given all it can when it gave less for longer.
+	const (
+		settle = 500 * time.Millisecond
+		step   = balloonBatch * balloonPage
+	)
+	most := b.Given()
+	mark, since := most, time.Now()
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	for time.Since(since) < settle && b.dev.started() {
@@ -92,18 +104,22 @@ func (b *Balloon) Reclaim(ctx context.Context) (int64, error) {
 			return most, ctx.Err()
 		case <-tick.C:
 		}
-		if n := b.Given(); n > most {
-			most, since = n, time.Now()
+		n := b.Given()
+		most = max(most, n)
+		if n >= mark+step {
+			mark, since = n, time.Now()
 		}
 	}
 	return most, nil
 }
 
 type balloon struct {
-	// mem is the guest's memory, which the balloon's page numbers are in.
-	mem []byte
-
-	mu     sync.Mutex
+	mu sync.Mutex
+	// mem is the guest's memory, which the balloon's page numbers are in,
+	// and held has a bit for each of its pages that the guest gave: what
+	// the guest says counts once, and only of its memory.
+	mem    []byte
+	held   []uint64
 	queues []*virtio.Queue
 	chain  virtio.Chain
 	pages  []uint32
@@ -112,6 +128,25 @@ type balloon struct {
 	// guest gave; changed, that the driver has to read target again.
 	target, given uint32
 	changed       bool
+}
+
+// attach gives the balloon the memory of the guest that it is for, and
+// reports whether it had none: it is for one guest at a time.
+func (b *balloon) attach(mem []byte) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.mem != nil {
+		return false
+	}
+	b.mem = mem
+	return true
+}
+
+// detach takes the memory away when the guest has ended.
+func (b *balloon) detach() {
+	b.mu.Lock()
+	b.mem, b.held, b.given = nil, nil, 0
+	b.mu.Unlock()
 }
 
 func (b *balloon) ID() uint32       { return virtio.IDBalloon }
@@ -137,12 +172,14 @@ func (b *balloon) Queues() []uint16 {
 func (b *balloon) Start(_ uint64, queues []*virtio.Queue, wake func()) {
 	b.mu.Lock()
 	b.queues, b.wake, b.given, b.changed = queues, wake, 0, false
+	clear(b.held)
 	b.mu.Unlock()
 }
 
 func (b *balloon) Stop() {
 	b.mu.Lock()
 	b.queues, b.wake, b.given = nil, nil, 0
+	clear(b.held)
 	b.mu.Unlock()
 }
 
@@ -189,9 +226,12 @@ func (b *balloon) Kick(i int) {
 	for q.Pop(&b.chain) {
 		switch i {
 		case balloonInflate:
-			b.given += b.discard()
+			b.runs(func(first, n uint32) {
+				host.Discard(b.mem[uint64(first)*balloonPage : uint64(first+n)*balloonPage])
+				b.mark(first, n, true)
+			})
 		case balloonDeflate:
-			b.given -= min(b.given, b.count())
+			b.runs(func(first, n uint32) { b.mark(first, n, false) })
 		case balloonReports:
 			for _, free := range b.chain.In {
 				host.Discard(free)
@@ -202,33 +242,56 @@ func (b *balloon) Kick(i int) {
 	}
 }
 
-// count is how many page numbers the chain has.
-func (b *balloon) count() uint32 {
-	return uint32(virtio.Size(b.chain.Out) / 4)
+// runs calls f for the pages that the chain names, as runs of pages that
+// follow each other: first and how many. The page numbers are the guest's,
+// any 32 bits and any number of them. Those beyond the memory count for
+// nothing, a batch of them is sorted at a time, as the driver sends them in
+// no order, and no more are read than the memory has pages: a chain with
+// more names some twice.
+func (b *balloon) runs(f func(first, n uint32)) {
+	pages := uint32(len(b.mem) / balloonPage)
+	if b.held == nil {
+		b.held = make([]uint64, (pages+63)/64)
+	}
+	batch := b.pages[:0]
+	flush := func() {
+		slices.Sort(batch)
+		for i := 0; i < len(batch); {
+			j := i + 1
+			for j < len(batch) && batch[j] == batch[j-1]+1 {
+				j++
+			}
+			f(batch[i], uint32(j-i))
+			i = j
+		}
+		batch = batch[:0]
+	}
+	left := pages
+	for _, buf := range b.chain.Out {
+		for ; len(buf) >= 4 && left > 0; buf, left = buf[4:], left-1 {
+			if p := binary.LittleEndian.Uint32(buf); p < pages {
+				if batch = append(batch, p); len(batch) == balloonBatch {
+					flush()
+				}
+			}
+		}
+	}
+	flush()
+	b.pages = batch
 }
 
-// discard gives the host the pages of the chain, as runs of pages that
-// follow each other, and returns how many pages it had. The driver sends
-// its page numbers in one buffer.
-func (b *balloon) discard() uint32 {
-	b.pages = b.pages[:0]
-	for _, buf := range b.chain.Out {
-		for ; len(buf) >= 4; buf = buf[4:] {
-			b.pages = append(b.pages, binary.LittleEndian.Uint32(buf))
+// mark has the n pages from first given, or taken back, and counts those
+// that were not so before.
+func (b *balloon) mark(first, n uint32, given bool) {
+	for p := first; p < first+n; p++ {
+		word, bit := &b.held[p/64], uint64(1)<<(p%64)
+		switch {
+		case given && *word&bit == 0:
+			*word |= bit
+			b.given++
+		case !given && *word&bit != 0:
+			*word &^= bit
+			b.given--
 		}
 	}
-	slices.Sort(b.pages)
-	for i := 0; i < len(b.pages); {
-		j := i + 1
-		for j < len(b.pages) && b.pages[j] == b.pages[j-1]+1 {
-			j++
-		}
-		// The numbers are the guest's: any 32 bits.
-		start, end := uint64(b.pages[i])*balloonPage, (uint64(b.pages[j-1])+1)*balloonPage
-		if end <= uint64(len(b.mem)) {
-			host.Discard(b.mem[start:end])
-		}
-		i = j
-	}
-	return uint32(len(b.pages))
 }

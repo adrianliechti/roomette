@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"strconv"
@@ -91,11 +92,17 @@ exec busybox poweroff -f
 	}
 }
 
-// zeroImage is a disk image of zeros.
-type zeroImage struct{}
+// patternImage is a disk whose every eight bytes say where they are, so
+// that a page of zeros in place of one of its pages shows.
+type patternImage struct{}
 
-func (zeroImage) ReadAt(p []byte, _ int64) (int, error) {
-	clear(p)
+func (patternImage) ReadAt(p []byte, off int64) (int, error) {
+	for i := 0; i < len(p); {
+		at := off + int64(i)
+		var word [8]byte
+		binary.LittleEndian.PutUint64(word[:], uint64(at&^7)*0x9e3779b97f4a7c15+0x1234567)
+		i += copy(p[i:], word[at&7:])
+	}
 	return len(p), nil
 }
 
@@ -131,21 +138,28 @@ func TestBalloonReclaimsPageCache(t *testing.T) {
 		reclaimed = resident(t)
 		fmt.Fprintln(c, "seen")
 	}()
+	// The disk stays open: the kernel drops the pages of a disk that no
+	// program has open. What the guest reads of it afterwards is what it
+	// read before, whether from the pages that it kept or from the disk.
 	const init = `#!/bin/busybox sh
 busybox mount -t proc proc /proc
 busybox mount -t devtmpfs dev /dev
-busybox dd if=/dev/vda of=/dev/null bs=1M 2>/dev/null
+exec 9< /dev/vda
+sum=$(busybox sha256sum < /dev/vda)
+echo "held: $(($(busybox awk '/^Buffers:/ { print $2 }' /proc/meminfo) > 300000))"
 kwbox vsock open 3=1024 -- busybox sh -c "echo cached >&3; busybox head -n1 <&3" > /dev/null
-# The page cache is still there to the guest, which reads it again.
-echo "cached: $(busybox dd if=/dev/vda of=/dev/null bs=1M 2>&1 | busybox grep -c copied)"
+echo "left: $(($(busybox awk '/^Buffers:/ { print $2 }' /proc/meminfo) < 100000))"
+[ "$(busybox sha256sum < /dev/vda)" = "$sum" ] && echo "read: the same"
 exec busybox poweroff -f
 `
 	var console bytes.Buffer
 	err = Run(ctx, Config{Kernel: Bundle, Memory: 1 << 30, Sockets: sockets, Console: &console, Balloon: &bal,
-		Disks:     []Disk{{Image: zeroImage{}, Size: 400 << 20}},
+		Disks:     []Disk{{Image: patternImage{}, Size: 400 << 20}},
 		InitFiles: map[string][]byte{"init": []byte(init)}})
-	if err != nil || !strings.Contains(console.String(), "cached: 1") {
-		t.Fatalf("%v\n%s", err, console.String())
+	for _, want := range []string{"held: 1", "left: 1", "read: the same"} {
+		if err != nil || !strings.Contains(console.String(), want) {
+			t.Fatalf("no %q: %v\n%s", want, err, console.String())
+		}
 	}
 	t.Logf("resident: %d MiB with 400 MiB of page cache, %d MiB after the guest gave %d MiB", cached, reclaimed, given>>20)
 	// The guest's kernel gives the last of its page cache slowly, at times,

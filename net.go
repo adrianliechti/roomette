@@ -153,6 +153,15 @@ func NewNetwork(parent context.Context) (*Network, error) {
 		n.Close()
 		return nil, err
 	}
+	// A connection that the host's side closed first lingers in TIME-WAIT,
+	// and the stack answers no SYN for its ports meanwhile: a guest whose
+	// next connection to the same place has the same port, one in a few
+	// hundred, would wait a minute for it. The wait is for segments that
+	// are late on their way, which the guest's link has none of.
+	linger := tcpip.TCPTimeWaitTimeoutOption(time.Second)
+	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &linger); err != nil {
+		return fail(errors.New(err.String()))
+	}
 	if err := s.CreateNIC(netNIC, l); err != nil {
 		return fail(errors.New(err.String()))
 	}
@@ -186,7 +195,24 @@ func NewNetwork(parent context.Context) (*Network, error) {
 	datagrams := forwarder.UDP(s, nat, &natLock, false)
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
 		// One to an address that is not the guest's to reach is dropped.
-		return !reachable(id.LocalAddress) || datagrams.HandlePacket(id, pkt)
+		if !reachable(id.LocalAddress) {
+			return true
+		}
+		// One to where the host has no way, as over IPv6 from a host
+		// without it, is refused: the forwarder would log each of them
+		// and leave the guest to wait.
+		to := id.LocalAddress
+		natLock.Lock()
+		if host, ok := nat[to]; ok {
+			to = host
+		}
+		natLock.Unlock()
+		probe, err := net.Dial("udp", net.JoinHostPort(to.String(), strconv.Itoa(int(id.LocalPort))))
+		if err != nil {
+			return false
+		}
+		probe.Close()
+		return datagrams.HandlePacket(id, pkt)
 	})
 	s.SetTransportProtocolHandler(icmp.ProtocolNumber4, forwarder.ICMP(s, nat, &natLock).HandlePacket)
 	n.ports = forwarder.NewPortsForwarder(s)
@@ -635,15 +661,14 @@ func (l *link) Wait()                                   {}
 func (l *link) Close()                                  {}
 func (l *link) SetOnCloseAction(func())                 {}
 
-// Capabilities: the stack finds the guest's Ethernet address by ARP, does
-// not verify the checksums of what the guest sent, and, with a guest that
-// takes it so, does not compute those of what it sends.
+// Capabilities: the stack finds the guest's Ethernet address by ARP, and
+// does not verify the checksums of what the guest sent. It computes those
+// of what it sends, but for TCP's large segments (SupportedGSO): a
+// datagram of UDP over IPv6 with none is no datagram to the guest's
+// kernel, whatever the device says of the checksum, and may come in
+// fragments, which only the stack sees whole.
 func (l *link) Capabilities() stack.LinkEndpointCapabilities {
-	c := stack.CapabilityResolutionRequired | stack.CapabilityRXChecksumOffload
-	if l.features.Load()&netGuestCsum != 0 {
-		c |= stack.CapabilityTXChecksumOffload
-	}
-	return c
+	return stack.CapabilityResolutionRequired | stack.CapabilityRXChecksumOffload
 }
 
 // GSOMaxSize is the longest packet that TCP makes of what it has to send.

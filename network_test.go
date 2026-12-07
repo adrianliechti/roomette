@@ -10,6 +10,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
 
 // Use a listener on the virtual gateway, so this exercises DHCP, the
@@ -130,5 +133,77 @@ esac
 	}
 	if reply := <-fromGuest; reply != "GUEST-PORT-OK\n" {
 		t.Fatalf("dialing the guest: %q", reply)
+	}
+}
+
+// Datagrams from the gateway reach the guest's programs over IPv4 and
+// IPv6, small ones and ones in fragments: over IPv6 the guest's kernel
+// takes none without a checksum. A datagram to where the host has no way
+// is refused at once. And the guest's connections to one port of the host,
+// which the host's side closes first, do not wait for one another's ports.
+func TestGuestDatagramsAndPorts(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	n, err := NewNetwork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	for _, ip := range []string{GatewayIP, GatewayIPv6} {
+		addr, protocol, _ := address(ip)
+		conn, err := gonet.DialUDP(n.stack, &tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: 9999}, nil, protocol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		go func() {
+			buf := make([]byte, 8192)
+			for {
+				k, from, err := conn.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				conn.WriteTo(append([]byte("echo "), buf[:k]...), from)
+			}
+		}()
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	script := `trap '/bin/busybox halt -f' EXIT
+B=/bin/busybox
+echo "v4: $(echo ping4 | $B nc -u -w 2 ` + GatewayIP + ` 9999)"
+echo "v6: $(echo ping6 | $B nc -u -w 2 ` + GatewayIPv6 + ` 9999)"
+i=0; while [ $i -lt 300 ]; do echo 123456789; i=$((i+1)); done > /tmp/big
+echo "v4 big: $($B nc -u -w 2 ` + GatewayIP + ` 9999 < /tmp/big | $B wc -c)"
+echo "v6 big: $($B nc -u -w 2 ` + GatewayIPv6 + ` 9999 < /tmp/big | $B wc -c)"
+start=$($B date +%s)
+i=0; while [ $i -lt 2000 ]; do $B nc ` + HostIP + ` ` + port + ` < /dev/null > /dev/null; i=$((i+1)); done
+echo "connections: $(($($B date +%s) - start < 40))"
+exec $B poweroff -f
+`
+	var output bytes.Buffer
+	err = Run(ctx, Config{Kernel: Bundle, Network: n, Console: &output, InitFiles: map[string][]byte{
+		"etc/inittab": []byte("::sysinit:/kw/lib/sysinit\n::sysinit:/bin/sh /test\n"), "test": []byte(script)}})
+	out := strings.ReplaceAll(output.String(), "\r", "")
+	for _, want := range []string{"v4: echo ping4\n", "v6: echo ping6\n", "v4 big: 3005\n", "v6 big: 3005\n", "connections: 1\n"} {
+		if err != nil || !strings.Contains(out, want) {
+			t.Errorf("no %q: %v\n%s", want, err, out)
+		}
 	}
 }

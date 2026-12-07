@@ -1,6 +1,7 @@
 package roomette
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -70,6 +71,18 @@ func TestScutilProxies(t *testing.T) {
 	}
 	if p := scutilProxies("<dictionary> {\n  HTTPEnable : 0\n  HTTPProxy : off.example\n}\n"); p.any() {
 		t.Errorf("a proxy that is off: %q", p.servers)
+	}
+	// The settings of one network service are not the system's: neither
+	// its proxy server where the system has none, nor its having none.
+	scoped := "  __SCOPED__ : <dictionary> {\n    utun4 : <dictionary> {\n      ExceptionsList : <array> {\n        0 : *.vpn.example\n      }\n" +
+		"      HTTPEnable : %d\n      HTTPPort : 3128\n      HTTPProxy : proxy.vpn.example\n    }\n  }\n}\n"
+	p = scutilProxies("<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n  }\n  HTTPEnable : 0\n" + fmt.Sprintf(scoped, 1))
+	if p.any() || !slices.Equal(p.bypass, []string{".local"}) {
+		t.Errorf("a service's proxy taken for the system's: %q, exceptions %q", p.servers, p.bypass)
+	}
+	p = scutilProxies("<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 8080\n  HTTPProxy : proxy.corp.example\n" + fmt.Sprintf(scoped, 0))
+	if p.server("http") != "http://proxy.corp.example:8080" || len(p.bypass) != 0 {
+		t.Errorf("the system's proxy lost to a service's settings: %q, exceptions %q", p.servers, p.bypass)
 	}
 }
 
