@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -271,14 +272,21 @@ static void strings(void) {
 
 // A signal handler starts with ZMM16-31 and the opmask registers zeros, the
 // frame has them where CPUID leaf 0xD says, and sigreturn takes them back
-// from it, as the handler changed them; on an alternate stack of
-// AT_MINSIGSTKSZ bytes.
+// from it, as the handler changed them; on an alternate stack, of which
+// the frame takes no more than AT_MINSIGSTKSZ bytes. sigaltstack takes a
+// stack of x86-64's MINSIGSTKSZ too, and sigreturn refuses a frame that
+// XRSTOR does.
 static uint32_t off_k, off_hi16;
 static uint64_t seen[2];
+static unsigned long minsig;
+static char *alt_top;
+static unsigned placed;
 static void handler(int sig, siginfo_t *si, void *ctx) {
 	(void)sig, (void)si;
 	__asm__ volatile("kmovq %%k1, %0\n\tvmovq %%xmm17, %1" : "=m"(seen[0]), "=m"(seen[1]));
 	ucontext_t *uc = ctx;
+	// The frame starts with the handler's return address, below ctx.
+	placed = (char *)ctx < alt_top && (char *)ctx - 8 >= alt_top - minsig;
 	unsigned char *fp = (unsigned char *)uc->uc_mcontext.fpregs;
 	uint32_t magic1, xstate_size;
 	uint64_t xfeatures;
@@ -295,6 +303,18 @@ static void handler(int sig, siginfo_t *si, void *ctx) {
 	memset(fp + off_hi16 + 64, 0x5a, 8); // zmm17's low quadword
 }
 
+// spoil makes the frame one that XRSTOR refuses, in one of three ways.
+static int how;
+static void spoil(int sig, siginfo_t *si, void *ctx) {
+	(void)sig, (void)si;
+	unsigned char *fp = (unsigned char *)((ucontext_t *)ctx)->uc_mcontext.fpregs;
+	switch (how) {
+	case 0: fp[519] |= 0x40; break; // XSTATE_BV's bit 62, which XCR0 never has
+	case 1: fp[26] |= 1; break;     // MXCSR's bit 16, which is reserved
+	case 2: fp[528] = 1; break;     // a reserved byte of the header
+	}
+}
+
 static void signals(void) {
 	begin();
 	unsigned a, b, c, d;
@@ -305,11 +325,20 @@ static void signals(void) {
 	// The frame holds the state that XCR0 enables, whose size is EBX of
 	// CPUID leaf 0xD, and more.
 	__cpuid_count(0xd, 0, a, b, c, d);
-	unsigned long minsig = getauxval(AT_MINSIGSTKSZ);
+	minsig = getauxval(AT_MINSIGSTKSZ);
 	unsigned enough = minsig > b;
 	mix(&enough, 4);
-	stack_t ss = {.ss_sp = aligned_alloc(64, (minsig + 63) & ~63ul), .ss_size = minsig};
-	sigaltstack(&ss, 0);
+	// A stack of 2048 bytes is one, though this frame would not fit. The
+	// handler's has room for the handler below the frame.
+	static char least[2048];
+	stack_t ss = {.ss_sp = least, .ss_size = sizeof least};
+	unsigned took = sigaltstack(&ss, 0) == 0;
+	mix(&took, 4);
+	ss.ss_size = minsig + 65536;
+	ss.ss_sp = aligned_alloc(64, (ss.ss_size + 63) & ~63ul);
+	alt_top = (char *)ss.ss_sp + ss.ss_size;
+	took = sigaltstack(&ss, 0) == 0;
+	mix(&took, 4);
 	struct sigaction sa = {.sa_sigaction = handler, .sa_flags = SA_SIGINFO | SA_ONSTACK};
 	sigaction(SIGUSR1, &sa, 0);
 	static uint64_t in[9] __attribute__((aligned(64))), out[9] __attribute__((aligned(64)));
@@ -331,7 +360,21 @@ static void signals(void) {
 			: [out] "=m"(*(uint64_t(*)[8])out), [ko] "=m"(out[8])
 			: [in] "m"(*(uint64_t(*)[8])in), [k] "m"(in[8]), [pid] "r"(pid)
 			: "rax", "rdi", "rsi", "rcx", "r11", "xmm17", "k1", "memory");
-		mix(out, sizeof out), mix(seen, sizeof seen);
+		mix(out, sizeof out), mix(seen, sizeof seen), mix(&placed, 4);
+	}
+	// A frame that XRSTOR refuses ends the process that returns to it.
+	for (how = 0; how < 3; how++) {
+		pid_t child = fork();
+		if (child == 0) {
+			struct sigaction sb = {.sa_sigaction = spoil, .sa_flags = SA_SIGINFO};
+			sigaction(SIGUSR2, &sb, 0);
+			raise(SIGUSR2);
+			_exit(0);
+		}
+		int status = 0;
+		waitpid(child, &status, 0);
+		unsigned died = WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV;
+		mix(&died, 4);
 	}
 	end("signals");
 }
