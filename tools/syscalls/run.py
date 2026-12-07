@@ -463,8 +463,10 @@ $B chmod 755 /bin/bash
 ulimit -n 1048576
 export PATH=/bin:/sbin HOME=/tmp TEST_SRCDIR={tests}
 # What gVisor's runner tells a test that runs on Linux itself: that the
-# machine has every feature that a test may ask about.
-export GVISOR_PLATFORM_SUPPORT=32BIT:TRUE,ALIGNMENT_CHECK:TRUE,INT3:TRUE,MULTIPROCESS:TRUE,VSYSCALL:TRUE
+# machine has every feature that a test may ask about, but 32-bit code, as
+# gVisor's platforms without it say: the guest's x86-64 has no far call or
+# jump to a 32-bit segment, nor i386's system calls.
+export GVISOR_PLATFORM_SUPPORT=32BIT:FALSE,ALIGNMENT_CHECK:TRUE,INT3:TRUE,MULTIPROCESS:TRUE,VSYSCALL:TRUE
 # The guest is here within milliseconds of its boot, and Linux takes the
 # time of a connection's last TCP timestamp, in seconds since then, of 0
 # for none: a port that a connection closed in the first second is not
