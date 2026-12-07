@@ -23,3 +23,6 @@ wasm-arm64-tasks-have-SVE.patch
 wasm-x86-64-tasks-have-AVX-512-state.patch
 wasm-a-vDSO-for-every-task-that-reads-the-clock.patch
 wasm-map-a-program-s-data-without-execute-permission.patch
+wasm-ptrace-s-own-requests-and-registers-of-x86-64-t.patch
+wasm-clone-s-TLS-semctl-the-vsyscall-page-and-cpuinf.patch
+open-proc-openat2-and-fdinfo-of-arch-wasm-s-x86-64-t.patch

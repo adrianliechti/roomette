@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Mon, 7 Dec 2026 20:10:00 +0000
+Subject: [PATCH] wasm: clone's TLS, semctl, the vsyscall page and cpuinfo as
+ x86-64's
+
+What x86-64 programs see of Linux on x86-64 and did not here:
+
+- clone() with CLONE_SETTLS and a base beyond user space fails with
+  EPERM, as arch_prctl(ARCH_SET_FS) does, where the child started with
+  a base that faults.
+- semctl()'s IPC_STAT, SEM_STAT and SEM_STAT_ANY write x86-64's struct
+  semid64_ds, which has padding after each time: the generic layout had
+  the program read the count of semaphores as the change time, and 0
+  as the count.
+- A call of the vsyscall page with a bad pointer is the caller's
+  SIGSEGV, as emulate_vsyscall() makes it, rather than EFAULT.
+- /proc/cpuinfo has the "power management:" line, empty, after the
+  address sizes.
+
+diff --git a/arch/wasm/include/asm/x86.h b/arch/wasm/include/asm/x86.h
+--- a/arch/wasm/include/asm/x86.h
++++ b/arch/wasm/include/asm/x86.h
+@@ -229,7 +229,7 @@ void x86_user_mode_loop(struct pt_regs *regs);
+ void x86_do_signal_or_restart(struct pt_regs *regs);
+ /* x86_sys.c (process setup) */
+ void x86_start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp);
+-void x86_copy_thread(struct pt_regs *childregs, const struct kernel_clone_args *args);
++int x86_copy_thread(struct pt_regs *childregs, const struct kernel_clone_args *args);
+ void x86_show_regs(struct pt_regs *regs);
+ /* x86_fpu.c */
+ void kw_save_fxsave(const struct kw_x64_regs *r, struct user_fpregs_struct *fx);
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -400,7 +400,10 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 		*childregs = *current_pt_regs();
+ #ifdef CONFIG_WASM_X86
+ 		if (pt_regs_is_x86(childregs)) {
+-			x86_copy_thread(childregs, args);
++			int err = x86_copy_thread(childregs, args);
++
++			if (err)
++				return err;
+ 			goto user_done;
+ 		}
+ #endif
+diff --git a/arch/wasm/kernel/syscalls/syscall_x86_64.tbl b/arch/wasm/kernel/syscalls/syscall_x86_64.tbl
+--- a/arch/wasm/kernel/syscalls/syscall_x86_64.tbl
++++ b/arch/wasm/kernel/syscalls/syscall_x86_64.tbl
+@@ -74,7 +74,7 @@
+ 63	common	uname			sys_x86_newuname
+ 64	common	semget			sys_semget
+ 65	common	semop			sys_semop
+-66	common	semctl			sys_semctl
++66	common	semctl			sys_x86_semctl
+ 67	common	shmdt			sys_shmdt
+ 68	common	msgget			sys_msgget
+ 69	common	msgsnd			sys_msgsnd
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -333,7 +333,8 @@ asmlinkage long __wasm_sys_getcpu(const struct pt_regs *regs);
+ /*
+  * The legacy vsyscall page (0xffffffffff600000: gettimeofday, time and
+  * getcpu at 0, 0x400 and 0x800), as x86-64's emulate mode: a call there
+- * faults, runs the syscall and returns to the caller.
++ * faults, runs the syscall and returns to the caller. false leaves the
++ * fault to be the task's SIGSEGV.
+  */
+ static bool x86_emulate_vsyscall(struct pt_regs *regs, unsigned long addr)
+ {
+@@ -357,6 +358,12 @@ static bool x86_emulate_vsyscall(struct pt_regs *regs, unsigned long addr)
+ 	default:
+ 		return false;
+ 	}
++	/*
++	 * As x86-64's emulate_vsyscall(): a bad pointer is the caller's
++	 * SIGSEGV, at the call, not an error that it returns.
++	 */
++	if (ret == -EFAULT)
++		return false;
+ 	r->gpr[X64_RAX] = (u64)ret;
+ 	r->gpr[X64_RSP] += 8;
+ 	r->rip = ret_addr;
+diff --git a/arch/wasm/kernel/x86_cpu.c b/arch/wasm/kernel/x86_cpu.c
+--- a/arch/wasm/kernel/x86_cpu.c
++++ b/arch/wasm/kernel/x86_cpu.c
+@@ -224,7 +224,9 @@ int x86_cpuinfo_show(struct seq_file *m, unsigned long cpu_id)
+ 		   loops_per_jiffy / (5000UL / HZ) % 100);
+ 	seq_puts(m, "clflush size\t: 64\n");
+ 	seq_puts(m, "cache_alignment\t: 64\n");
+-	seq_puts(m, "address sizes\t: 46 bits physical, 48 bits virtual\n\n");
++	seq_puts(m, "address sizes\t: 46 bits physical, 48 bits virtual\n");
++	/* x86's names the CPU's power features, of which this one has none. */
++	seq_puts(m, "power management:\n\n");
+ 	return 0;
+ }
+ #endif
+diff --git a/arch/wasm/kernel/x86_sys.c b/arch/wasm/kernel/x86_sys.c
+--- a/arch/wasm/kernel/x86_sys.c
++++ b/arch/wasm/kernel/x86_sys.c
+@@ -24,8 +24,10 @@
+ #include <linux/fcntl.h>
+ #include <linux/fs.h>
+ #include <linux/highuid.h>
++#include <linux/ipc.h>
+ #include <linux/mm.h>
+ #include <linux/mman.h>
++#include <linux/sem.h>
+ #include <linux/sched/mm.h>
+ #include <linux/sched.h>
+ #include <linux/sched/task_stack.h>
+@@ -59,10 +61,13 @@ void x86_start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
+ 	regs->kernel = 0;
+ }
+ 
+-void x86_copy_thread(struct pt_regs *childregs, const struct kernel_clone_args *args)
++int x86_copy_thread(struct pt_regs *childregs, const struct kernel_clone_args *args)
+ {
+ 	struct kw_x64_regs *r = &childregs->x86;
+ 
++	/* As x86-64's set_new_tls(), and arch_prctl(ARCH_SET_FS) here. */
++	if ((args->flags & CLONE_SETTLS) && args->tls >= TASK_SIZE_X86)
++		return -EPERM;
+ 	r->gpr[X64_RAX] = 0;	/* child returns 0 */
+ 	if (args->stack)
+ 		r->gpr[X64_RSP] = args->stack;
+@@ -70,6 +75,7 @@ void x86_copy_thread(struct pt_regs *childregs, const struct kernel_clone_args *
+ 		r->fs_base = args->tls;
+ 		r->fs = 0;
+ 	}
++	return 0;
+ }
+ 
+ void x86_show_regs(struct pt_regs *regs)
+@@ -290,6 +296,50 @@ SYSCALL_DEFINE4(x86_epoll_ctl, int, epfd, int, op, int, fd,
+ 	return do_epoll_ctl(epfd, op, fd, &epds, false);
+ }
+ 
++/*
++ * x86-64's struct semid64_ds has a word of padding after each of its two
++ * times, which the generic one of 64 bits has not: semctl's IPC_STAT,
++ * SEM_STAT and SEM_STAT_ANY give an x86 task that layout. IPC_SET reads
++ * only sem_perm, which both lay out alike.
++ */
++struct x86_semid64_ds {
++	struct ipc64_perm sem_perm;
++	long sem_otime;
++	unsigned long __unused1;
++	long sem_ctime;
++	unsigned long __unused2;
++	unsigned long sem_nsems;
++	unsigned long __unused3;
++	unsigned long __unused4;
++};
++
++asmlinkage long __wasm_sys_semctl(const struct pt_regs *regs);
++
++SYSCALL_DEFINE0(x86_semctl)
++{
++	struct pt_regs *regs = current_pt_regs();
++	int cmd = regs->user.x[2];
++	void __user *buf = (void __user *)regs->user.x[3];
++	struct semid64_ds sem;
++	struct x86_semid64_ds xs;
++	long ret;
++
++	ret = __wasm_sys_semctl(regs);
++	if (ret < 0 || (cmd != IPC_STAT && cmd != SEM_STAT && cmd != SEM_STAT_ANY))
++		return ret;
++	/* The call wrote the generic layout, which is the shorter. */
++	if (copy_from_user(&sem, buf, sizeof(sem)))
++		return -EFAULT;
++	memset(&xs, 0, sizeof(xs));
++	xs.sem_perm = sem.sem_perm;
++	xs.sem_otime = sem.sem_otime;
++	xs.sem_ctime = sem.sem_ctime;
++	xs.sem_nsems = sem.sem_nsems;
++	if (copy_to_user(buf, &xs, sizeof(xs)))
++		return -EFAULT;
++	return ret;
++}
++
+ /* SECCOMP_MODE_STRICT (asm/seccomp.h): read, write, exit, rt_sigreturn. */
+ const int x86_seccomp_mode1_syscalls[] = { 0, 1, 60, 15, -1 };
+ 

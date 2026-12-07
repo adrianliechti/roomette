@@ -83,3 +83,61 @@ func TestX87Extended(t *testing.T) {
 		t.Fatalf("tag word %#x", r.fpuTW)
 	}
 }
+
+// FIADD, FISUB, FISUBR, FIMUL, FIDIV and FIDIVR take an integer of 32 or 16
+// bits from memory, and FICOMP compares with one. Dividing by zero with the
+// exception masked gives an infinity, which FISTP stores as the integer
+// indefinite.
+func TestX87IntegerOperands(t *testing.T) {
+	const indefinite = math.MinInt32
+	fild, fistp := []byte{0xdb, 0x06}, []byte{0xdb, 0x1f} // fild dword [rsi]; fistp dword [rdi]
+	for _, tc := range []struct {
+		name  string
+		value int32
+		d     int32 // at [rsi+4]
+		w     int16 // at [rsi+8]
+		op    []byte
+		want  int64
+	}{
+		{"fiadd", 5, -7, 0, []byte{0xda, 0x46, 0x04}, -2},
+		{"fisub", 5, 7, 0, []byte{0xda, 0x66, 0x04}, -2},
+		{"fisubr", 5, 12, 0, []byte{0xda, 0x6e, 0x04}, 7},
+		{"fimul", -3, 7, 0, []byte{0xda, 0x4e, 0x04}, -21},
+		{"fidiv", -21, 7, 0, []byte{0xda, 0x76, 0x04}, -3},
+		{"fidivr", 4, -20, 0, []byte{0xda, 0x7e, 0x04}, -5},
+		{"fidiv by zero", 1, 0, 0, []byte{0xda, 0x76, 0x04}, indefinite},
+		{"fiadd word", 5, 0, -300, []byte{0xde, 0x46, 0x08}, -295},
+		{"fisub word", 5, 0, 2, []byte{0xde, 0x66, 0x08}, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, m, r := testCPU(t)
+			copy(m.page[0][:], append(append(append([]byte{}, fild...), tc.op...), fistp...))
+			le.PutUint32(m.page[2][:], uint32(tc.value))
+			le.PutUint32(m.page[2][4:], uint32(tc.d))
+			le.PutUint16(m.page[2][8:], uint16(tc.w))
+			r.gpr[6], r.gpr[7] = 0x2000, 0x2100
+			if got := run(c, 3); got != EvBudget {
+				t.Fatalf("event %d at %#x", got, r.rip)
+			}
+			if got := signed(le.Uint64(m.page[2][0x100:]), 4); got != tc.want {
+				t.Fatalf("stored %d, want %d", got, tc.want)
+			}
+		})
+	}
+
+	// fild dword [rsi]; ficomp dword [rsi+4]; fnstsw ax: 3 < 5 sets C0 alone.
+	c, m, r := testCPU(t)
+	copy(m.page[0][:], []byte{0xdb, 0x06, 0xda, 0x5e, 0x04, 0xdf, 0xe0})
+	le.PutUint32(m.page[2][:], 3)
+	le.PutUint32(m.page[2][4:], 5)
+	r.gpr[6] = 0x2000
+	if got := run(c, 3); got != EvBudget {
+		t.Fatalf("event %d at %#x", got, r.rip)
+	}
+	if cc := r.gpr[0] & 0x4500; cc != 0x100 {
+		t.Fatalf("condition codes %#x after ficomp, want C0", cc)
+	}
+	if r.fpuTW != 0xffff {
+		t.Fatalf("tag word %#x: ficomp did not pop", r.fpuTW)
+	}
+}

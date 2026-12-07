@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Mon, 7 Dec 2026 20:00:00 +0000
+Subject: [PATCH] wasm: ptrace's own requests and registers of x86-64 tasks
+
+An x86 tracer of an x86 task had only the regsets (PTRACE_GETREGSET and
+SETREGSET): x86-64's own requests, which gdb and gVisor's tests use,
+reached ptrace_request() and failed with EIO. x86_arch_ptrace() has them
+as x86-64's arch_ptrace() does: PTRACE_GETREGS, SETREGS, GETFPREGS and
+SETFPREGS through the same regsets, and PEEKUSR and POKEUSR at the
+offsets of x86-64's struct user, the general registers first. There are
+no debug registers: they read as 0, and only 0 can be written to them.
+
+A system call's rax is -ENOSYS from its entry on, as x86-64's entry sets
+it, so that a tracer sees that at the entry stop (it saw the number,
+which orig_ax holds) and a call that the tracer or seccomp skips returns
+it, or what the tracer put there. A tracer's fs_base or gs_base beyond
+user space is refused with EIO, as by x86-64's putreg().
+
+diff --git a/arch/wasm/include/asm/x86.h b/arch/wasm/include/asm/x86.h
+--- a/arch/wasm/include/asm/x86.h
++++ b/arch/wasm/include/asm/x86.h
+@@ -220,6 +220,8 @@ u64 kw_x86_isa_enabled(void);
+ 
+ struct user_regset_view;
+ extern const struct user_regset_view x86_user_regset_view;
++long x86_arch_ptrace(struct task_struct *child, long request,
++		     unsigned long addr, unsigned long data);
+ 
+ /* traps.c: the x86 task's loop; returns when exec made it arm64. */
+ void x86_user_mode_loop(struct pt_regs *regs);
+diff --git a/arch/wasm/kernel/ptrace.c b/arch/wasm/kernel/ptrace.c
+--- a/arch/wasm/kernel/ptrace.c
++++ b/arch/wasm/kernel/ptrace.c
+@@ -450,5 +450,10 @@ void ptrace_disable(struct task_struct *child)
+ long arch_ptrace(struct task_struct *child, long request, unsigned long addr,
+ 		 unsigned long data)
+ {
++#ifdef CONFIG_WASM_X86
++	/* x86-64's requests and struct user, for an x86 tracer of an x86 task. */
++	if (test_thread_flag(TIF_X86) && test_tsk_thread_flag(child, TIF_X86))
++		return x86_arch_ptrace(child, request, addr, data);
++#endif
+ 	return ptrace_request(child, request, addr, data);
+ }
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -285,8 +285,12 @@ static void x86_do_syscall(struct pt_regs *regs, u64 kind)
+ 	regs->syscallno = nr;
+ 	regs->cause = PT_CAUSE_SYSCALL;
+ 
+-	if (nr == NO_SYSCALL)
+-		r->gpr[X64_RAX] = (u64)-ENOSYS;
++	/*
++	 * As x86-64's entry: rax holds -ENOSYS until the call returns, which
++	 * a tracer sees at the entry stop and is the result of a call that
++	 * it or seccomp skips; the number is orig_ax.
++	 */
++	r->gpr[X64_RAX] = (u64)-ENOSYS;
+ 
+ 	if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) &&
+ 	    nr != NO_SYSCALL) {
+diff --git a/arch/wasm/kernel/x86_ptrace.c b/arch/wasm/kernel/x86_ptrace.c
+--- a/arch/wasm/kernel/x86_ptrace.c
++++ b/arch/wasm/kernel/x86_ptrace.c
+@@ -3,6 +3,9 @@
+  * x86 tasks (CONFIG_WASM_X86): x86-64's ptrace regsets (NT_PRSTATUS with
+  * user_regs_struct, NT_PRFPREG with the FXSAVE image, NT_X86_XSTATE with
+  * the XSAVE image), for PTRACE_GETREGSET, PTRACE_SETREGSET and core dumps. ptrace.c's task_user_regset_view() picks this view for them.
++ * x86_arch_ptrace() has x86-64's own requests, which read and write the
++ * same registers: PTRACE_GETREGS, SETREGS, GETFPREGS, SETFPREGS, and
++ * PEEKUSR and POKEUSR in struct user.
+  *
+  * Copyright (C) 2026 Jeremy Su
+  */
+@@ -13,6 +16,7 @@
+ #include <linux/sched/task_stack.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
++#include <linux/uaccess.h>
+ #include <asm/syscall.h>
+ #include <asm/x86.h>
+ 
+@@ -49,6 +53,9 @@ static void kw_regs_to_user64(const struct pt_regs *regs, struct x86_user_regs_s
+ 
+ static int kw_user64_to_regs(struct pt_regs *regs, const struct x86_user_regs_struct *ur)
+ {
++	/* As x86-64's putreg(): a base past user space is refused. */
++	if (ur->fs_base >= TASK_SIZE_X86 || ur->gs_base >= TASK_SIZE_X86)
++		return -EIO;
+ 	regs->x86.gpr[X64_R15] = ur->r15;
+ 	regs->x86.gpr[X64_R14] = ur->r14;
+ 	regs->x86.gpr[X64_R13] = ur->r13;
+@@ -226,3 +233,79 @@ const struct user_regset_view x86_user_regset_view = {
+ 	.regsets = x86_64_regsets,
+ 	.n = ARRAY_SIZE(x86_64_regsets),
+ };
++
++/* x86-64's own requests (arch/x86/include/uapi/asm/ptrace-abi.h). */
++#define X86_PTRACE_GETREGS	12
++#define X86_PTRACE_SETREGS	13
++#define X86_PTRACE_GETFPREGS	14
++#define X86_PTRACE_SETFPREGS	15
++
++/*
++ * struct user of x86-64 (sys/user.h): the general registers first, the
++ * debug registers at 848, and 912 bytes in all. What lies between, a core
++ * dump's bookkeeping, reads as 0, as on x86-64.
++ */
++#define X86_USER_DEBUGREG	848
++#define X86_USER_SIZE		912
++
++/* A register of user_regs_struct, by its offset: x86-64's getreg(). */
++static unsigned long x86_getreg(struct task_struct *child, unsigned long offset)
++{
++	struct x86_user_regs_struct ur;
++
++	kw_regs_to_user64(task_pt_regs(child), &ur);
++	return *(unsigned long *)((char *)&ur + offset);
++}
++
++/* And putreg(): one register written as SETREGS would write it. */
++static int x86_putreg(struct task_struct *child, unsigned long offset,
++		      unsigned long value)
++{
++	struct pt_regs *regs = task_pt_regs(child);
++	struct x86_user_regs_struct ur;
++
++	kw_regs_to_user64(regs, &ur);
++	*(unsigned long *)((char *)&ur + offset) = value;
++	return kw_user64_to_regs(regs, &ur);
++}
++
++/*
++ * The requests of an x86 tracer for an x86 tracee, as x86-64's
++ * arch_ptrace() has them; any other goes to ptrace_request(). The task has
++ * no debug registers: they read as 0, and only 0 can be written to them.
++ */
++long x86_arch_ptrace(struct task_struct *child, long request,
++		     unsigned long addr, unsigned long data)
++{
++	unsigned long __user *datap = (unsigned long __user *)data;
++
++	switch (request) {
++	case PTRACE_PEEKUSR:
++		if ((addr & (sizeof(data) - 1)) || addr >= X86_USER_SIZE)
++			return -EIO;
++		return put_user(addr < sizeof(struct x86_user_regs_struct) ?
++				x86_getreg(child, addr) : 0, datap);
++	case PTRACE_POKEUSR:
++		if ((addr & (sizeof(data) - 1)) || addr >= X86_USER_SIZE)
++			return -EIO;
++		if (addr < sizeof(struct x86_user_regs_struct))
++			return x86_putreg(child, addr, data);
++		if (addr >= X86_USER_DEBUGREG && !data)
++			return 0;
++		return -EIO;
++	case X86_PTRACE_GETREGS:
++		return copy_regset_to_user(child, &x86_user_regset_view, 0, 0,
++					   sizeof(struct x86_user_regs_struct), datap);
++	case X86_PTRACE_SETREGS:
++		return copy_regset_from_user(child, &x86_user_regset_view, 0, 0,
++					     sizeof(struct x86_user_regs_struct), datap);
++	case X86_PTRACE_GETFPREGS:
++		return copy_regset_to_user(child, &x86_user_regset_view, 1, 0,
++					   sizeof(struct user_fpregs_struct), datap);
++	case X86_PTRACE_SETFPREGS:
++		return copy_regset_from_user(child, &x86_user_regset_view, 1, 0,
++					     sizeof(struct user_fpregs_struct), datap);
++	default:
++		return ptrace_request(child, request, addr, data);
++	}
++}

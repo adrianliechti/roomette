@@ -67,6 +67,22 @@ dup_test:RlimitTest.DupLimitedByNROpenSysctl  # ENOMEM
 [aarch64] fault_test:TaggedAddressesTest.*
 [aarch64] prctl_test:PrctlTest.TaggedAddrCtrl
 
+# The x87 interpreter keeps no exception flags and raises no #MF: an x87
+# exception that the control word unmasks does not end in SIGFPE at the
+# next x87 instruction. (SSE's unmasked exceptions do.)
+[x86_64] exceptions_test:ExceptionTest.X87DivideByZeroUnmasked
+[x86_64] exceptions_test:ExceptionTest.X87StatusClobber
+
+# A stack access at a non-canonical address is a page fault, SIGSEGV, in
+# the x64 translator, where x86-64 raises #SS, which Linux makes SIGBUS.
+[x86_64] sysret_test:SysretTest.BadRsp
+
+# The kernel's CPU topology in sysfs is the generic one, which has no
+# die_id or die_cpus (only x86's and s390's have them).
+[x86_64] sysfs_cpu_topology_test:SysfsCPUTopologyTest.ListsMatchMasks
+[x86_64] sysfs_cpu_topology_test:SysfsCPUTopologyTest.IDsAreConsistent
+[x86_64] sysfs_cpu_topology_test:SysfsCPUTopologyTest.StableAcrossSaveRestore
+
 # With two CPUs, IPv6's duplicate address detection, which a kernel worker
 # finishes after the address is added (on loopback without probing), is
 # mostly not done when the test binds to the address right after: 3 of 20
