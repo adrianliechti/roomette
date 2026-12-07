@@ -119,12 +119,13 @@ type balloon struct {
 	// mem is the guest's memory, which the balloon's page numbers are in,
 	// and held has a bit for each of its pages that the guest gave: what
 	// the guest says counts once, and only of its memory.
-	mem    []byte
-	held   []uint64
-	queues []*virtio.Queue
-	chain  virtio.Chain
-	pages  []uint32
-	wake   func()
+	mem     []byte
+	release func([]byte)
+	held    []uint64
+	queues  []*virtio.Queue
+	chain   virtio.Chain
+	pages   []uint32
+	wake    func()
 	// target is how many pages the host asks for, and given how many the
 	// guest gave; changed, that the driver has to read target again.
 	target, given uint32
@@ -133,20 +134,20 @@ type balloon struct {
 
 // attach gives the balloon the memory of the guest that it is for, and
 // reports whether it had none: it is for one guest at a time.
-func (b *balloon) attach(mem []byte) bool {
+func (b *balloon) attach(mem []byte, release func([]byte)) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.mem != nil {
 		return false
 	}
-	b.mem = mem
+	b.mem, b.release = mem, release
 	return true
 }
 
 // detach takes the memory away when the guest has ended.
 func (b *balloon) detach() {
 	b.mu.Lock()
-	b.mem, b.held, b.given = nil, nil, 0
+	b.mem, b.release, b.held, b.given = nil, nil, nil, 0
 	b.mu.Unlock()
 }
 
@@ -228,7 +229,7 @@ func (b *balloon) Kick(i int) {
 		switch i {
 		case balloonInflate:
 			width := uint32(os.Getpagesize() / balloonPage)
-			b.runs(func(first, n uint32) { b.inflate(first, n, width, host.Discard) })
+			b.runs(func(first, n uint32) { b.inflate(first, n, width, b.release) })
 		case balloonDeflate:
 			b.runs(func(first, n uint32) { b.mark(first, n, false) })
 		case balloonReports:
