@@ -118,17 +118,18 @@ They see SVE too, with vectors of 128 bits (`sve`, and `svebf16` with BF16): sig
 
 **x86-64 guests** see x86-64-v3 by default: v2 (CX16, LAHF/SAHF, POPCNT, SSE3, SSSE3, SSE4.1, SSE4.2) plus AVX, AVX2, FMA, F16C, BMI1, BMI2, LZCNT, MOVBE and XSAVE with 256-bit state. `ROOMETTE_X64_LEVEL=v2` offers v2 and only the scalar v3 extensions. `ROOMETTE_X64_LEVEL=v4` offers x86-64-v4 as well: AVX-512 F, DQ, CD, BW and VL, with ZMM0-31 and the opmask registers in XSAVE, signal frames and `ptrace`, and `avx512f`, `avx512dq`, `avx512cd`, `avx512bw` and `avx512vl` in `/proc/cpuinfo`. Guests see the same features on either host.
 
-x86-64-v4 is not the default because programs that were not built for it gain nothing, and glibc picks its EVEX string functions once AVX512VL and AVX512BW are there, which run up to a fifth slower than its AVX2 ones where the host has no AVX-512 of its own. Every translator runs AVX-512: as the guest wrote it on x86-64 hosts with AVX-512, with AVX2 on those without, with AdvSIMD on ARM64 hosts and with WebAssembly's 128-bit SIMD in a browser. A program built for v4 runs faster or slower as it does natively: its `dot` takes 327 ms on the Xeon itself, against 227 ms for v3's. Small C programs built for v3 and for v4, in milliseconds on a 4-core Intel Xeon (Emerald Rapids), the best of 13 runs; the last two columns leave the host's AVX-512 unused, as on a processor without it (`memcpy`, `strlen` and `memchr` are glibc's):
+x86-64-v4 is not the default because programs that were not built for it gain nothing, and on a host without AVX-512 of its own they lose a little: glibc picks its EVEX string functions once AVX512VL and AVX512BW are there, whose opmasks translated code computes with AVX2, and they run up to a sixth slower than its AVX2 ones there. On a host with AVX-512 they run as they compare on the processor itself, where glibc's EVEX `memcpy` takes 5 % longer than its AVX2 one and its `strlen` and `memchr` 2 % and 6 % less. Every translator runs AVX-512: as the guest wrote it on x86-64 hosts with AVX-512, with AVX2 on those without, with AdvSIMD on ARM64 hosts and with WebAssembly's 128-bit SIMD in a browser. A program built for v4 runs faster or slower as it does natively: its `dot` takes 266 ms on the Xeon itself, against 160 ms for v3's. Small C programs built for v3 and for v4, on the engine alone, in milliseconds on a 4-core Intel Xeon (Emerald Rapids), the best of 13 runs; the last two columns leave the host's AVX-512 unused, as on a processor without it (`memcpy`, `strlen` and `memchr` are glibc's):
 
 | Workload | v3 program, v3 guest | v3 program, v4 guest | v4 program, v4 guest | v3 program, v4 guest, no AVX-512 on the host | v4 program, v4 guest, no AVX-512 on the host |
 | --- | --: | --: | --: | --: | --: |
-| `dot` | 216 | 227 | 327 | 245 | 224 |
-| `saxpy` | 108 | 107 | 63 | 108 | 59 |
-| `isum` | 178 | 183 | 79 | 190 | 163 |
-| `histogram` | 166 | 162 | 162 | 165 | 163 |
-| `matmul` | 15 | 15 | 13 | 16 | 15 |
-| `memcpy` | 244 | 267 | 280 | 285 | 363 |
-| `strlen` | 73 | 79 | 79 | 89 | 86 |
+| `dot` | 171 | 170 | 273 | 171 | 173 |
+| `saxpy` | 98 | 98 | 60 | 101 | 64 |
+| `isum` | 152 | 151 | 65 | 170 | 148 |
+| `histogram` | 172 | 162 | 162 | 158 | 158 |
+| `matmul` | 20 | 20 | 17 | 21 | 18 |
+| `memcpy` | 201 | 210 | 220 | 216 | 288 |
+| `strlen` | 74 | 73 | 74 | 86 | 87 |
+| `memchr` | 72 | 71 | 69 | 75 | 77 |
 | `memchr` | 72 | 74 | 76 | 70 | 73 |
 
 ## Networking
