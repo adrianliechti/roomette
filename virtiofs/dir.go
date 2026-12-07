@@ -29,6 +29,18 @@ import (
 // the guest too, and the guest's: nothing connects a program of the guest
 // to one of the host through it.
 //
+// The extended attributes of regular files and directories are the host's
+// on Linux and macOS (XattrFS). A guest's user.mime_type is the host's
+// user.mime_type on Linux and its mime_type on macOS, which has no
+// namespaces: what macOS keeps of a file, such as com.apple.quarantine, the
+// guest sees as user.com.apple.quarantine. The guest's security. and
+// trusted. attributes, such as the capabilities that setcap gives a
+// program, are the host's user.roomette.security.capability (on macOS
+// roomette.security.capability): the host keeps them for the guest
+// without privileges, and a program of the guest cannot set them as user.
+// attributes. POSIX ACLs are not kept, and Windows has no attributes for
+// the guest.
+//
 // One Dir can be the FS of several shares, of one guest or of several at
 // once, which then agree on what it keeps. For a guest that is not to change
 // the files, see ReadOnlyFS.
@@ -516,6 +528,10 @@ func (d *Dir) truncate(name string, size int64) error {
 
 func (d *Dir) StatFS() (StatFS, error) { return hostStatFS(d.root.Name()) }
 
+// Sync syncs the host's file system that has the directory, or on macOS
+// all of them.
+func (d *Dir) Sync() error { return hostSync(d.root) }
+
 // A dirFile is an open file of a Dir. end is the same file opened to
 // append, for a guest's program that does (opened).
 type dirFile struct {
@@ -571,3 +587,22 @@ func (f *dirFile) Stat() (Attr, error) {
 func (f *dirFile) Truncate(size int64) error { return f.f.Truncate(size) }
 
 func (f *dirFile) Chmod(mode fs.FileMode) error { return f.f.Chmod(mode) }
+
+func (f *dirFile) Allocate(mode uint32, offset, length int64) error {
+	return hostAllocate(f.f, mode, offset, length)
+}
+
+func (f *dirFile) SeekData(offset int64, whence int) (int64, error) {
+	return hostSeekData(f.f, offset, whence)
+}
+
+// CopyFrom copies between two files of the host in the host's kernel, where
+// it can.
+func (f *dirFile) CopyFrom(src File, srcOffset, offset, n int64) (int64, error) {
+	if s, ok := src.(*dirFile); ok {
+		if done, ok, err := hostCopy(f.f, s.f, offset, srcOffset, n); ok {
+			return done, err
+		}
+	}
+	return copyRange(f, src, offset, srcOffset, n)
+}

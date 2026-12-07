@@ -53,6 +53,10 @@ import (
 // An error is one that says what happened (fs.ErrNotExist, fs.ErrExist,
 // fs.ErrPermission, a syscall.Errno of the host) or an Errno, which is
 // Linux's number for it; anything else reaches the guest as EIO.
+//
+// An FS may have more: extended attributes (XattrFS), and Sync() error,
+// which has what was written to any of its files reach their storage when
+// a guest's program syncs the whole file system (sync(1), syncfs(2)).
 type FS interface {
 	// Stat is a file's attributes: the link's, if it is a symbolic link.
 	Stat(name string) (Attr, error)
@@ -95,13 +99,33 @@ type FS interface {
 // A File is an open regular file. ReadAt and WriteAt are called at several
 // offsets at once.
 //
-// A File that also has Stat() (Attr, error) says what the file is like now
-// whatever became of its name: a file that was removed while it is open has
-// attributes still. One that also has Append(p []byte) (int, error) is
-// written with it where a guest's program opened it to append: at the end
-// that the file has when it is written, which is not for the guest alone to
-// know. Without it such a write goes where the guest's kernel saw the file
-// end.
+// The server uses these methods of a File that has them:
+//
+//   - Stat() (Attr, error) says what the file is like now whatever became
+//     of its name: a file that was removed while it is open has attributes
+//     still.
+//   - Append(p []byte) (int, error) writes where a guest's program opened
+//     the file to append: at the end that the file has when it is
+//     written, which is not for the guest alone to know. Without it such a
+//     write goes where the guest's kernel saw the file end.
+//   - Allocate(mode uint32, offset, length int64) error is fallocate(2):
+//     storage for a range of the file, which grows to hold it unless mode
+//     has AllocKeepSize, or with AllocPunchHole the range's storage freed,
+//     or with AllocZeroRange the range zeroed. Without it the guest's C
+//     library writes zeros where a program asks for storage.
+//   - SeekData(offset int64, whence int) (int64, error) is where data
+//     (SeekData) or a hole (SeekHole) begins at offset or after it, as
+//     lseek(2) has it for a sparse file. Without it the file is data from
+//     start to end.
+//   - CopyFrom(src File, srcOffset, offset, n int64) (int64, error)
+//     copies up to n bytes of another open file of the FS into this one,
+//     as copy_file_range(2) does: the host's own copy, or a clone where the
+//     host's file system shares blocks. Without it the server copies with
+//     ReadAt and WriteAt, which is still the host's copy: the data does
+//     not pass through the guest.
+//
+// A method that the FS cannot do on this host returns ENOSYS: the guest's
+// kernel then does without it and does not ask again.
 type File interface {
 	io.ReaderAt
 	io.WriterAt
@@ -126,6 +150,48 @@ const (
 
 // Access is the access mode alone.
 func (f OpenFlags) Access() OpenFlags { return f & 3 }
+
+// An XattrFS is an FS whose files have extended attributes: what
+// getfattr(1) and setfattr(1) show, and what setcap(8), cp -a, rsync -X and
+// tar --xattrs keep. A name is the guest's, with its namespace, as
+// user.mime_type or security.capability is, and the guest's kernel checked
+// that the program may read or change the attribute. An XattrFS that has
+// none on this host returns ENOSYS: the guest's programs then find that
+// the share has none (EOPNOTSUPP).
+type XattrFS interface {
+	FS
+	// Xattr is the value of a file's attribute: ENODATA if it has none
+	// of the name.
+	Xattr(name, attr string) ([]byte, error)
+	// Xattrs is the names of a file's attributes.
+	Xattrs(name string) ([]string, error)
+	// SetXattr gives a file an attribute, or another value of one. With
+	// XattrCreate it fails with EEXIST where the file has the attribute
+	// already, and with XattrReplace with ENODATA where it does not.
+	SetXattr(name, attr string, value []byte, flags int) error
+	// RemoveXattr takes an attribute from a file: ENODATA if it has none
+	// of the name.
+	RemoveXattr(name, attr string) error
+}
+
+// The flags of SetXattr, as setxattr(2) has them.
+const (
+	XattrCreate  = 1
+	XattrReplace = 2
+)
+
+// The modes of a File's Allocate, as fallocate(2) has them.
+const (
+	AllocKeepSize  = 0x01
+	AllocPunchHole = 0x02
+	AllocZeroRange = 0x10
+)
+
+// What a File's SeekData looks for, as lseek(2) has it.
+const (
+	SeekData = 3
+	SeekHole = 4
+)
 
 // The flags of Rename, as renameat2(2) has them.
 const (
@@ -243,6 +309,8 @@ const (
 	ENOENT       Errno = 2
 	EINTR        Errno = 4
 	EIO          Errno = 5
+	ENXIO        Errno = 6
+	E2BIG        Errno = 7
 	EBADF        Errno = 9
 	EAGAIN       Errno = 11
 	ENOMEM       Errno = 12
@@ -259,6 +327,7 @@ const (
 	ENOSPC       Errno = 28
 	EROFS        Errno = 30
 	EMLINK       Errno = 31
+	ERANGE       Errno = 34
 	ENAMETOOLONG Errno = 36
 	ENOSYS       Errno = 38
 	ENOTEMPTY    Errno = 39

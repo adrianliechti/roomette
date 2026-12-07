@@ -127,13 +127,17 @@ func (d *device) serve(c *virtio.Chain, scratch []byte) uint32 {
 	r.decode(head)
 	rest := virtio.Skip(c.Out, inHeaderSize)
 	size := min(virtio.Size(rest), max(int(r.length)-inHeaderSize, 0))
+	limit := maxArgs
+	if r.opcode == opSetxattr {
+		limit = maxXattrArgs
+	}
 	switch {
 	case r.opcode == opWrite:
 		if r.args = flat(rest, writeInSize, scratch); r.args == nil {
 			return r.fail(EINVAL)
 		}
 		r.data = virtio.Skip(rest, writeInSize)
-	case size > maxArgs:
+	case size > limit:
 		return r.fail(EINVAL)
 	default:
 		r.args = flat(rest, size, scratch)
@@ -187,6 +191,22 @@ func (d *device) serve(c *virtio.Chain, scratch []byte) uint32 {
 		return r.fsync()
 	case opFsyncdir:
 		return r.reply(nil)
+	case opSyncfs:
+		return r.syncfs()
+	case opGetxattr:
+		return r.getxattr()
+	case opListxattr:
+		return r.listxattr()
+	case opSetxattr:
+		return r.setxattr()
+	case opRemovexattr:
+		return r.removexattr()
+	case opFallocate:
+		return r.allocate()
+	case opLseek:
+		return r.lseek()
+	case opCopyRange:
+		return r.copyRange()
 	case opOpendir:
 		return r.opendir()
 	case opReaddir:
@@ -201,10 +221,7 @@ func (d *device) serve(c *virtio.Chain, scratch []byte) uint32 {
 		d.clear()
 		return r.reply(nil)
 	}
-	// What the server has no answer for the kernel does itself, or does
-	// without, and does not ask for again: the locks of files, the flush
-	// at each close, seeks for holes, copies of ranges, access checks,
-	// which it makes itself from the modes and owners.
+	// The kernel does the rest itself, or does without (fuse.go).
 	return r.fail(ENOSYS)
 }
 
@@ -463,6 +480,9 @@ func (r *request) setattr() uint32 {
 	if e == 0 {
 		e = errno(d.fs.SetAttr(path, file, set))
 	}
+	if e == 0 && valid&setKill != 0 {
+		r.kill(n, path, file)
+	}
 	d.tree.RUnlock()
 	if e != 0 {
 		return r.fail(e)
@@ -643,6 +663,9 @@ func (r *request) open() uint32 {
 		f, err = d.fs.Open(path, flags)
 		e = errno(err)
 	}
+	if e == 0 && flags&Truncate != 0 && le.Uint32(r.args[4:])&openKill != 0 {
+		r.kill(n, path, f)
+	}
 	d.tree.RUnlock()
 	if e != 0 {
 		return r.fail(e)
@@ -676,6 +699,9 @@ func (r *request) create() uint32 {
 	if err != nil && errno(err) == EEXIST && flags&openExclusive == 0 {
 		// Made since the kernel looked.
 		f, err = d.fs.Open(path, flags)
+		if err == nil && flags&Truncate != 0 && le.Uint32(r.args[12:])&openKill != 0 {
+			r.kill(nil, path, f)
+		}
 	}
 	if err != nil {
 		return r.fail(errno(err))
@@ -743,6 +769,9 @@ func (r *request) write() uint32 {
 	if e != 0 {
 		return r.fail(e)
 	}
+	if le.Uint32(r.args[20:])&writeKill != 0 {
+		r.killWritten(h)
+	}
 	total := 0
 	var err error
 	if end, ok := h.file.(interface{ Append([]byte) (int, error) }); ok && h.flags&Append != 0 && le.Uint32(r.args[20:])&writeCache == 0 {
@@ -790,6 +819,152 @@ func (r *request) fsync() uint32 {
 		return r.fail(errno(err))
 	}
 	return r.reply(nil)
+}
+
+// syncfs has what the guest wrote to the share reach its storage: the
+// kernel wrote its pages before it asks.
+func (r *request) syncfs() uint32 {
+	s, ok := r.d.fs.(interface{ Sync() error })
+	if !ok {
+		return r.fail(ENOSYS)
+	}
+	if err := s.Sync(); err != nil {
+		return r.fail(errno(err))
+	}
+	return r.reply(nil)
+}
+
+// file is the open file of a handle in the request's arguments.
+func (r *request) file(at int) (File, Errno) {
+	h := r.d.handle(le.Uint64(r.args[at:]))
+	if h == nil || h.file == nil {
+		return nil, EBADF
+	}
+	return h.file, 0
+}
+
+// allocate is fallocate(2): the kernel sends the modes that the File's
+// Allocate takes, and none else.
+func (r *request) allocate() uint32 {
+	if len(r.args) < allocateSize {
+		return r.fail(EINVAL)
+	}
+	f, e := r.file(0)
+	if e != 0 {
+		return r.fail(e)
+	}
+	a, ok := f.(interface {
+		Allocate(mode uint32, offset, length int64) error
+	})
+	if !ok {
+		return r.fail(ENOSYS)
+	}
+	offset, length, mode := int64(le.Uint64(r.args[8:])), int64(le.Uint64(r.args[16:])), le.Uint32(r.args[24:])
+	if offset < 0 || length <= 0 {
+		return r.fail(EINVAL)
+	}
+	if err := a.Allocate(mode, offset, length); err != nil {
+		return r.fail(errno(err))
+	}
+	return r.reply(nil)
+}
+
+// lseek is for SEEK_DATA and SEEK_HOLE alone: the kernel knows where the
+// rest goes.
+func (r *request) lseek() uint32 {
+	if len(r.args) < lseekInSize {
+		return r.fail(EINVAL)
+	}
+	f, e := r.file(0)
+	if e != 0 {
+		return r.fail(e)
+	}
+	s, ok := f.(interface {
+		SeekData(offset int64, whence int) (int64, error)
+	})
+	if !ok {
+		return r.fail(ENOSYS)
+	}
+	offset, whence := int64(le.Uint64(r.args[8:])), int(le.Uint32(r.args[16:]))
+	if offset < 0 || (whence != SeekData && whence != SeekHole) {
+		return r.fail(EINVAL)
+	}
+	at, err := s.SeekData(offset, whence)
+	if err != nil {
+		return r.fail(errno(err))
+	}
+	b := r.out[:8]
+	le.PutUint64(b, uint64(at))
+	return r.reply(b)
+}
+
+// copyMax is the most that one request copies: a copy holds the guest's CPU
+// that asks for it, and a program that copies more asks again.
+const copyMax = 64 << 20
+
+// copyRange is copy_file_range(2) between two open files of the share:
+// the host copies, and the data does not pass through the guest.
+func (r *request) copyRange() uint32 {
+	if len(r.args) < copyInSize {
+		return r.fail(EINVAL)
+	}
+	src, e := r.file(0)
+	if e != 0 {
+		return r.fail(e)
+	}
+	dst, e := r.file(24)
+	if e != 0 {
+		return r.fail(e)
+	}
+	srcOffset, offset := int64(le.Uint64(r.args[8:])), int64(le.Uint64(r.args[32:]))
+	n, flags := min(le.Uint64(r.args[40:]), copyMax), le.Uint64(r.args[48:])
+	if srcOffset < 0 || offset < 0 || flags != 0 {
+		return r.fail(EINVAL)
+	}
+	var done int64
+	var err error
+	if c, ok := dst.(interface {
+		CopyFrom(src File, srcOffset, offset, n int64) (int64, error)
+	}); ok {
+		done, err = c.CopyFrom(src, srcOffset, offset, int64(n))
+	} else {
+		done, err = copyRange(dst, src, offset, srcOffset, int64(n))
+	}
+	if err != nil && done == 0 {
+		return r.fail(errno(err))
+	}
+	b := r.out[:8]
+	le.PutUint32(b, uint32(done))
+	le.PutUint32(b[4:], 0)
+	return r.reply(b)
+}
+
+// copyBuffers are what copyRange copies through.
+var copyBuffers = sync.Pool{New: func() any { return new([1 << 20]byte) }}
+
+// copyRange copies up to n bytes of src at srcOffset to dst at offset with
+// ReadAt and WriteAt, until src ends.
+func copyRange(dst, src File, offset, srcOffset, n int64) (int64, error) {
+	buf := copyBuffers.Get().(*[1 << 20]byte)
+	defer copyBuffers.Put(buf)
+	var done int64
+	for done < n {
+		m, err := src.ReadAt(buf[:min(n-done, int64(len(buf)))], srcOffset+done)
+		if m > 0 {
+			w, werr := dst.WriteAt(buf[:m], offset+done)
+			done += int64(w)
+			if werr != nil {
+				return done, werr
+			}
+		}
+		if err == io.EOF || (err == nil && m == 0) {
+			return done, nil
+		}
+		if err != nil {
+			return done, err
+		}
+	}
+	return done, nil
 }
 
 func (r *request) opendir() uint32 {
@@ -930,7 +1105,7 @@ func (r *request) init() uint32 {
 	d.clear()
 
 	want := uint32(initAsyncRead | initAtomicTrunc | initBigWrites | initAutoInval | initAsyncDIO |
-		initParallelDirops | initMaxPages)
+		initParallelDirops | initMaxPages | initKillPrivV2)
 	if d.timeout > 0 {
 		// What the kernel may keep, it is worth giving it ahead of time.
 		want |= initReaddirplus | initReaddirplusAuto | initCacheSymlinks

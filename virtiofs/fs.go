@@ -168,3 +168,32 @@ func (readOnlyFS) Unlink(string) error                                   { retur
 func (readOnlyFS) Rmdir(string) error                                    { return EROFS }
 func (readOnlyFS) Rename(string, string, uint32) error                   { return EROFS }
 func (readOnlyFS) SetAttr(string, File, SetAttr) error                   { return EROFS }
+
+// Xattr and Xattrs are those of the FS that it reads, if it has them.
+func (r readOnlyFS) Xattr(name, attr string) ([]byte, error) {
+	if x, ok := r.reads.(XattrFS); ok {
+		return x.Xattr(name, attr)
+	}
+	return nil, ENOSYS
+}
+
+func (r readOnlyFS) Xattrs(name string) ([]string, error) {
+	if x, ok := r.reads.(XattrFS); ok {
+		return x.Xattrs(name)
+	}
+	return nil, ENOSYS
+}
+
+func (r readOnlyFS) SetXattr(string, string, []byte, int) error {
+	if _, ok := r.reads.(XattrFS); ok {
+		return EROFS
+	}
+	return ENOSYS
+}
+
+func (r readOnlyFS) RemoveXattr(string, string) error {
+	if _, ok := r.reads.(XattrFS); ok {
+		return EROFS
+	}
+	return ENOSYS
+}

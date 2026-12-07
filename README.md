@@ -212,6 +212,10 @@ A `Dir` serves the directory with the rights of the process, and nothing outside
 - The owner. Files belong to `Owner`, except those that a guest program created as another user or gave away with `chown`.
 - FIFOs, sockets and device nodes that guest programs create. The host has an empty file for each, which `Close` removes, and the guest's kernel does the rest, as it does for those on a disk: they connect the guest's programs, not the guest and the host.
 
+Extended attributes are the host's on Linux and macOS (`virtiofs.XattrFS`): `user.*` attributes are the host file's own (on macOS, which has no namespaces, `com.apple.quarantine` is the guest's `user.com.apple.quarantine`), so `cp -a`, `rsync -X` and `tar --xattrs` keep them. The guest's `security.*` and `trusted.*` attributes, such as the capabilities that `setcap` gives a program, are user attributes of the host under `user.roomette.` (on macOS `roomette.`), which the host keeps without privileges and the guest cannot set as `user.*` attributes. A write, a truncation or a `chown` by a program without `CAP_FSETID` takes set-user-ID, set-group-ID and capabilities from the file, as Linux does, and the share does it without the guest's kernel asking for the file's capabilities at every write. POSIX ACLs are not kept, and Windows hosts have no attributes for the guest.
+
+The guest's `copy_file_range` is the host's: `cp` in the guest copies within the share without the data passing through the guest, and on Linux the host's file system clones the blocks where it can (Btrfs, XFS). `fallocate` allocates, and on Linux punches holes, and `lseek` finds a sparse file's data and holes, on Linux and macOS. `sync` in the guest syncs the host's file system (on Linux `syncfs`, on macOS `sync`).
+
 `virtiofs.ReadOnlyFS(home)` is the same files for a guest that is not to change them, and one `Dir` can serve several shares, of one guest or of several at once. `Owners` and `SetOwner` carry the owners that a `Dir` keeps from one to the next.
 
 `virtiofs.FromFS` makes a share of any `fs.FS`, for a guest that only reads: files that the program embeds, a zip archive, files in memory, or a directory.
@@ -227,7 +231,7 @@ The files belong to the guest's root and have the modes that the `fs.FS` reports
 
 Anything else that can answer for files by their paths is a share too: implement `virtiofs.FS`, or embed a `Dir` and change what it answers.
 
-A request is served on the guest CPU that makes it, in the guest's memory: a read fills the guest's pages straight from the host's file. A large file that the host has in memory reads and writes at about 1.2 GiB/s, and a request for a file's attributes takes about 20 µs, of which the host has 2. A share has no extended attributes, and file locks hold among the guest's programs only. On Windows a file's mode is what Windows keeps of it: whether it may be written.
+A request is served on the guest CPU that makes it, in the guest's memory: a read fills the guest's pages straight from the host's file. A large file that the host has in memory reads and writes at about 1.2 GiB/s, and a request for a file's attributes takes about 20 µs, of which the host has 2. File locks hold among the guest's programs only. On Windows a file's mode is what Windows keeps of it: whether it may be written.
 
 ## Disks
 

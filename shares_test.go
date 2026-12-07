@@ -275,3 +275,69 @@ exec busybox poweroff -f
 		t.Log(console)
 	}
 }
+
+// What a share does beyond reading and writing (testdata/share.c), with and
+// without a timeout: extended attributes, allocation and holes, copies
+// that the host makes, and what a write takes from a privileged file. The
+// host has what the guest did.
+func TestGuestShareCalls(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("the host's attributes, holes and allocations as Linux has them")
+	}
+	elf, err := os.ReadFile("testdata/share-arm64.elf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, timeout := range []time.Duration{0, time.Second} {
+		dir := t.TempDir()
+		big := make([]byte, 100<<20+12345)
+		rand.NewChaCha8([32]byte{2}).Read(big)
+		if err := os.WriteFile(filepath.Join(dir, "big"), big, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		home, err := virtiofs.NewDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		home.Owner = virtiofs.Owner{UID: 1000, GID: 1000}
+		init := `#!/bin/busybox sh
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mkdir -p /mnt
+/bin/busybox mount -t virtiofs home /mnt
+cd /mnt && /share || echo "FAILED: $?"
+echo SHARE-DONE
+exec /bin/busybox poweroff -f
+`
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		var console bytes.Buffer
+		err = Run(ctx, Config{Kernel: Bundle, Console: &console,
+			InitFiles: map[string][]byte{"init": []byte(init), "share": elf},
+			Shares:    []Share{{Tag: "home", FS: home, Timeout: timeout}}})
+		cancel()
+		home.Close()
+		out := strings.ReplaceAll(console.String(), "\r", "")
+		if err != nil || !strings.Contains(out, "share ok\n") || !strings.Contains(out, "SHARE-DONE") {
+			t.Fatalf("timeout %v: %v\n%s", timeout, err, out)
+		}
+		for _, line := range strings.Split(out, "\n") {
+			if strings.HasPrefix(line, "copied ") {
+				t.Logf("timeout %v: %s", timeout, line)
+			}
+		}
+		if copied, err := os.ReadFile(filepath.Join(dir, "copy")); err != nil || !bytes.Equal(copied, big) {
+			t.Errorf("the host's copy: %v, %d bytes", err, len(copied))
+		}
+		for _, name := range []string{"s", "t", "o"} {
+			if fi, err := os.Stat(filepath.Join(dir, name)); err != nil || fi.Mode()&(fs.ModeSetuid|fs.ModeSetgid) != 0 {
+				t.Errorf("%s: %v %v", name, fi.Mode(), err)
+			}
+		}
+		if fi, err := os.Stat(filepath.Join(dir, "a")); err != nil || fi.Size() != 1<<20 {
+			t.Errorf("the allocated file: %v", err)
+		}
+		hostXattrs(t, dir)
+	}
+}

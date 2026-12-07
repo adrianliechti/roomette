@@ -30,7 +30,20 @@ type node struct {
 	ino uint64
 	// files are the node's open files.
 	files []*handle
+	// caps is what the server knows of the file's capabilities, which a
+	// write takes away (kill).
+	caps capsState
 }
+
+// What the server knows of whether a file has capabilities
+// (security.capability).
+type capsState uint8
+
+const (
+	capsUnknown capsState = iota
+	capsNone
+	capsSome
+)
 
 // is says whether the file with these attributes is the node's.
 func (n *node) is(a *Attr) bool {
