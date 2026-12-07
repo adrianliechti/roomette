@@ -2313,7 +2313,9 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 	case x.NOP, x.PAUSE, x.LFENCE, x.MFENCE, x.SFENCE, x.PREFETCHT0, x.PREFETCHT1, x.PREFETCHT2, x.PREFETCHNTA, x.PREFETCHW, x.CLD:
 		// CLD: translated code runs with the direction flag clear.
 		return true, false
-	case x.MOV:
+	case x.MOV, x.MOVNTI:
+		// MOVNTI is a store of a register like any other: memory has
+		// no order here that its hint could relax.
 		return t.move(i), false
 	case x.MOVBE:
 		return t.movbe(i), false

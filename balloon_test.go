@@ -97,6 +97,12 @@ func TestBalloonInflates(t *testing.T) {
 	if got := bal.Given(); got != 48<<10 {
 		t.Fatalf("given %d, want %d", got, 48<<10)
 	}
+	// Nor is the last number there is, after which there is none.
+	d.Add(balloonInflate, [][]byte{pfns(1<<32-2, 2)})
+	d.Kick(balloonInflate)
+	if got := bal.Given(); got != 56<<10 {
+		t.Fatalf("given %d, want %d", got, 56<<10)
+	}
 }
 
 // A report is the free memory itself, which comes back to the guest with

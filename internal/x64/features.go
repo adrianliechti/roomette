@@ -1,6 +1,7 @@
 package x64
 
 import (
+	"fmt"
 	"hash/crc32"
 	"math/bits"
 	"os"
@@ -60,6 +61,17 @@ var SupportedISA = func() uint64 {
 	}
 	return baseISA | V3ISA
 }()
+
+// CheckLevel reports a ROOMETTE_X64_LEVEL that names no level, which
+// SupportedISA takes for none given.
+func CheckLevel() error {
+	switch level := os.Getenv("ROOMETTE_X64_LEVEL"); level {
+	case "", "v2", "v3", "v4":
+		return nil
+	default:
+		return fmt.Errorf("ROOMETTE_X64_LEVEL=%s: the levels are v2, v3 and v4", level)
+	}
+}
 
 // isaClosure drops the features of mask whose prerequisites it lacks, as
 // the kernel does: AVX, XSAVEOPT and XSAVEC need XSAVE; FMA, F16C, AVX2 and

@@ -100,8 +100,8 @@ func guestProxy(value string) string {
 	if err != nil {
 		return value
 	}
-	host := u.Hostname()
-	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+	host := strings.TrimSuffix(u.Hostname(), ".")
+	if ip := net.ParseIP(host); !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
 		return value
 	}
 	port := u.Port()

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -39,15 +40,16 @@ import (
 const (
 	GatewayIP = "192.168.127.1"
 	GuestIP   = "192.168.127.2"
-	// HostIP is the host itself as the guest sees it: a connection to it
-	// reaches what listens on the host's loopback, 127.0.0.1 or ::1. The
-	// guest's DNS server knows it as host.containers.internal and
-	// host.docker.internal.
+	// HostIP is the host itself as the guest sees it: a TCP connection to
+	// it reaches what listens on the host's loopback, 127.0.0.1 or ::1,
+	// and UDP what does on 127.0.0.1. The guest's DNS server knows it as
+	// host.containers.internal and host.docker.internal.
 	HostIP = "192.168.127.254"
 
 	GatewayIPv6 = "fd4f:8024:e668::1"
 	GuestIPv6   = "fd4f:8024:e668::2"
-	// HostIPv6 is the host as HostIP is, over IPv6.
+	// HostIPv6 is the host as HostIP is, over IPv6; UDP to it reaches
+	// what listens on ::1.
 	HostIPv6 = "fd4f:8024:e668::fe"
 )
 
@@ -181,7 +183,11 @@ func NewNetwork(parent context.Context) (*Network, error) {
 	nat := map[tcpip.Address]tcpip.Address{host: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), host6: tcpip.AddrFrom16([16]byte{15: 1})}
 	var natLock sync.Mutex
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, forwardTCP(s, loopback).HandlePacket)
-	s.SetTransportProtocolHandler(udp.ProtocolNumber, forwarder.UDP(s, nat, &natLock, false).HandlePacket)
+	datagrams := forwarder.UDP(s, nat, &natLock, false)
+	s.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
+		// One to an address that is not the guest's to reach is dropped.
+		return !reachable(id.LocalAddress) || datagrams.HandlePacket(id, pkt)
+	})
 	s.SetTransportProtocolHandler(icmp.ProtocolNumber4, forwarder.ICMP(s, nat, &natLock).HandlePacket)
 	n.ports = forwarder.NewPortsForwarder(s)
 
@@ -229,12 +235,35 @@ func NewNetwork(parent context.Context) (*Network, error) {
 	return n, nil
 }
 
+// cloudServices are the addresses, apart from link-local ones, at which a
+// cloud serves its instances over IPv6, their metadata and its credentials
+// among it: Amazon's (fd00:ec2::254 and its neighbours) and Google's
+// (fd20:ce::254).
+var cloudServices = []netip.Prefix{netip.MustParsePrefix("fd00:ec2::/32"), netip.MustParsePrefix("fd20:ce::/64")}
+
+// reachable is whether an address is the guest's to reach through this
+// process. Link-local addresses are not, IPv4's or IPv6's, nor are a
+// cloud's services for the host: 169.254.169.254 is the metadata service of
+// most.
+func reachable(a tcpip.Address) bool {
+	ip, ok := netip.AddrFromSlice(a.AsSlice())
+	if ip = ip.Unmap(); !ok || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return false
+	}
+	for _, p := range cloudServices {
+		if p.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
 // forwardTCP makes a connection of the guest to an address one of this
 // process to that address. One to the host's addresses is to what listens
 // on the host's loopback, at the first of the addresses of loopback that
 // takes it, so that the guest reaches a service whether it listens on
-// 127.0.0.1 or on ::1. Link-local addresses, such as a cloud's metadata
-// service, are not the guest's to reach.
+// 127.0.0.1 or on ::1. One to an address that is not the guest's to reach
+// is refused.
 func forwardTCP(s *stack.Stack, loopback map[tcpip.Address][]string) *tcp.Forwarder {
 	const (
 		inFlight = 128 // connections that the guest has opening at once
@@ -244,7 +273,7 @@ func forwardTCP(s *stack.Stack, loopback map[tcpip.Address][]string) *tcp.Forwar
 		id := r.ID()
 		to := loopback[id.LocalAddress]
 		if to == nil {
-			if ip := net.IP(id.LocalAddress.AsSlice()); ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			if !reachable(id.LocalAddress) {
 				r.Complete(true)
 				return
 			}

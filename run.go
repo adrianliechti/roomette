@@ -156,13 +156,6 @@ func (w *wasi) call(name string, s []uint64) uint32 {
 	return 0
 }
 
-// Run boots the guest and blocks until it powers off or the context is
-// cancelled. It returns an error if the guest halts instead, which is how a
-// guest reports failure.
-//
-// The kernel is a WebAssembly module. Run compiles it to the host's machine
-// code (internal/kernel) and serves what it imports: the devices, the clock
-// and the switch between Linux tasks.
 // A vcpu is one CPU of the guest: an instance of the kernel on a goroutine
 // of its own, the Linux tasks whose stacks of compiled code are on it, and
 // the guest CPU that runs their user code.
@@ -226,6 +219,13 @@ func (v *vcpu) switchTo(t *kernel.Task, a []uint64) {
 	t.Switch(to, prev)
 }
 
+// Run boots the guest and blocks until it powers off or the context is
+// cancelled. It returns an error if the guest halts instead, which is how a
+// guest reports failure.
+//
+// The kernel is a WebAssembly module. Run compiles it to the host's machine
+// code (internal/kernel) and serves what it imports: the devices, the clock
+// and the switch between Linux tasks.
 func Run(parent context.Context, c Config) error {
 	size := c.Memory
 	if size == 0 {
@@ -233,6 +233,9 @@ func Run(parent context.Context, c Config) error {
 	}
 	if size < MinMemory || size > MaxMemory || size%(64<<10) != 0 {
 		return fmt.Errorf("roomette: memory of %d bytes: it must be a multiple of 64 KiB from %d MiB to %d GiB", size, MinMemory>>20, MaxMemory>>30)
+	}
+	if err := x64.CheckLevel(); err != nil {
+		return fmt.Errorf("roomette: %w", err)
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()

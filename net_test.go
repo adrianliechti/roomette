@@ -6,10 +6,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
 	"github.com/adrianliechti/roomette/internal/virtio/virtiotest"
+	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
 // arpRequest is the frame with which the guest asks who has an address.
@@ -160,5 +162,27 @@ func TestNetworkLink(t *testing.T) {
 		if reply := ask(neighborSolicitation(guest, probe[0], probe[1])); reply != nil {
 			t.Fatalf("an answer for %s from %q: % x", probe[1], probe[0], reply)
 		}
+	}
+}
+
+// The guest reaches public and private addresses through the host, but
+// not link-local ones nor a cloud's services for the host, in any spelling.
+func TestReachable(t *testing.T) {
+	for ip, want := range map[string]bool{
+		"93.184.216.34": true, "10.0.0.5": true, "2606:2800:220:1::1": true, "fd12:3456::1": true, HostIP: true, HostIPv6: true,
+		"169.254.169.254": false, "fe80::1": false, "ff02::1": false, "224.0.0.251": false,
+		"fd00:ec2::254": false, "fd00:ec2::253": false, "fd20:ce::254": false,
+	} {
+		a, _, err := address(ip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := reachable(a); got != want {
+			t.Errorf("reachable(%s) = %v, want %v", ip, got, want)
+		}
+	}
+	// An IPv4 address in an IPv6 packet.
+	if reachable(tcpip.AddrFrom16(netip.MustParseAddr("::ffff:169.254.169.254").As16())) {
+		t.Error("reachable(::ffff:169.254.169.254)")
 	}
 }

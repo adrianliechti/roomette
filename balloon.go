@@ -223,7 +223,8 @@ func (b *balloon) discard() uint32 {
 		for j < len(b.pages) && b.pages[j] == b.pages[j-1]+1 {
 			j++
 		}
-		start, end := uint64(b.pages[i])*balloonPage, uint64(b.pages[j-1]+1)*balloonPage
+		// The numbers are the guest's: any 32 bits.
+		start, end := uint64(b.pages[i])*balloonPage, (uint64(b.pages[j-1])+1)*balloonPage
 		if end <= uint64(len(b.mem)) {
 			host.Discard(b.mem[start:end])
 		}

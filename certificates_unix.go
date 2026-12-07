@@ -46,7 +46,7 @@ func hostCertificates() ([]*x509.Certificate, error) {
 		}
 	}
 	dirs := certDirectories
-	if d, ok := os.LookupEnv("SSL_CERT_DIR"); ok {
+	if d := os.Getenv("SSL_CERT_DIR"); d != "" {
 		dirs = strings.Split(d, ":")
 	}
 	for _, d := range dirs {

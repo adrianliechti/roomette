@@ -32,6 +32,9 @@ func TestProxies(t *testing.T) {
 	if got := guestProxy("http://user:secret@[::1]:3128/"); got != "http://user:secret@"+HostIP+":3128/" {
 		t.Errorf("guestProxy: %q", got)
 	}
+	if got := guestProxy("http://LocalHost.:3128"); got != "http://"+HostIP+":3128" {
+		t.Errorf("guestProxy: %q", got)
+	}
 	if got := guestProxy("http://proxy.corp.example:8080"); got != "http://proxy.corp.example:8080" {
 		t.Errorf("guestProxy: %q", got)
 	}

@@ -29,10 +29,19 @@ var Bundle []byte
 //go:embed bundle/roomette32.wasm
 var Bundle32 []byte
 
+// A Config is a guest for Run: its kernel, and what it has of devices,
+// memory and CPUs. Only Kernel is needed.
 type Config struct {
-	Kernel    []byte
+	// Kernel is the kernel to boot: Bundle, Bundle32 or another build
+	// of it (KernelBytes).
+	Kernel []byte
+	// InitFiles are files for the kernel's initramfs, each executable, by
+	// their paths in it. A name that ends in a slash is a directory. One
+	// named init is the guest's first program in place of the kernel's
+	// own; those below kw/layer/ are laid over a distribution's root.
 	InitFiles map[string][]byte
-	Disks     []Disk
+	// Disks are the guest's block devices: /dev/vda, /dev/vdb and so on.
+	Disks []Disk
 	// Console receives the guest's console, hvc0: the kernel's messages
 	// and what the guest's programs write to it.
 	Console io.Writer
@@ -41,7 +50,9 @@ type Config struct {
 	// or Run returns; a read that is under way then is lost, and Run does
 	// not wait for it. Console is not read from, even where it could be.
 	ConsoleInput io.Reader
-	Network      *Network
+	// Network, from NewNetwork, is the guest's eth0. Without it the guest
+	// has no network.
+	Network *Network
 	// Certificates, PEM, are certificate authorities for the guest to
 	// trust besides its distribution's, such as HostCertificates(). Before
 	// the distribution's init starts, the boot layer's rc adds them to its
