@@ -752,6 +752,7 @@ type stubs struct {
 	task    int   // a new task starts here
 	copy    int   // memory.copy
 	fill    int   // memory.fill
+	fault   int   // a memory fault of the code continues here (fault.go)
 	imports []int // one for each imported function
 }
 
@@ -818,6 +819,14 @@ func (m *machine) preamble(imports int) (s stubs) {
 	m.ctx(false, tmpReg, ctxExitArg, I64)
 	m.ctx(false, tmpReg2, ctxExit, I64)
 	m.emit(0x14000000 | uint32(exit-m.pos())&0x3ffffff)
+
+	// The handler of the signal leaves where the fault was in X16, and the
+	// instruction that made it in X17.
+	s.fault = m.pos()
+	m.ctx(false, tmpReg, ctxFaultAddr, I64)
+	m.ctx(false, tmpReg2, ctxFaultPC, I64)
+	m.emit(0xd2800010 | trapFault<<5) // mov x16, #trapFault
+	m.emit(0x14000000 | uint32(m.trapAt-m.pos())&0x3ffffff)
 
 	// A task begins: the function in the context, called with the
 	// arguments there.
