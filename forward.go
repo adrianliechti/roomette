@@ -24,11 +24,11 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
-// What the guest sends to an address outside its network becomes this
+// What a guest sends to an address outside its network becomes this
 // process's own traffic, from the host: a TCP connection is a connection of
 // the host, a datagram is one of a UDP socket of the host for as long as
 // the two sides exchange them, and an IPv4 ping is the host's ping. What
-// the guest sends to the host's addresses goes to the host's loopback.
+// a guest sends to the host's addresses goes to the host's loopback.
 const (
 	// forwardTimeout is how long a connection to the host's network may
 	// take to open.
@@ -54,9 +54,9 @@ var copyBuffers = sync.Pool{New: func() any { b := make([]byte, copyBuffer); ret
 // takes it, so that the guest reaches a service whether it listens on
 // 127.0.0.1 or on ::1. One to an address that is not the guest's to reach
 // is refused.
-func (n *Network) forwardTCP(loopback map[tcpip.Address][]string) *tcp.Forwarder {
+func (l *lan) forwardTCP(loopback map[tcpip.Address][]string) *tcp.Forwarder {
 	const inFlight = 128 // connections that the guest has opening at once
-	return tcp.NewForwarder(n.stack, 0, inFlight, func(r *tcp.ForwarderRequest) {
+	return tcp.NewForwarder(l.stack, 0, inFlight, func(r *tcp.ForwarderRequest) {
 		id := r.ID()
 		to := loopback[id.LocalAddress]
 		if to == nil {
@@ -65,6 +65,11 @@ func (n *Network) forwardTCP(loopback map[tcpip.Address][]string) *tcp.Forwarder
 				return
 			}
 			to = []string{id.LocalAddress.String()}
+		} else if l.mirrored(id.RemoteAddress, false, id.LocalPort) {
+			// The port on the host's loopback is the guest's own
+			// (Config.Loopback), and nothing in the guest has it now.
+			r.Complete(true)
+			return
 		}
 		var outbound net.Conn
 		var err error
@@ -84,7 +89,7 @@ func (n *Network) forwardTCP(loopback map[tcpip.Address][]string) *tcp.Forwarder
 			outbound.Close()
 			return
 		}
-		n.relay(gonet.NewTCPConn(&wq, ep), outbound)
+		relay(l.ctx, gonet.NewTCPConn(&wq, ep), outbound)
 	})
 }
 
@@ -96,12 +101,14 @@ func (n *Network) forwardTCP(loopback map[tcpip.Address][]string) *tcp.Forwarder
 // address that is not the guest's to reach, or to which the host has no
 // way, such as an IPv6 address on a host without IPv6, is refused; one to
 // a group (multicast or broadcast) is dropped.
-func (n *Network) forwardUDP(loopback map[tcpip.Address]tcpip.Address) func(stack.TransportEndpointID, *stack.PacketBuffer) bool {
-	f := udp.NewForwarder(n.stack, func(r *udp.ForwarderRequest) bool {
+func (l *lan) forwardUDP(loopback map[tcpip.Address]tcpip.Address) func(stack.TransportEndpointID, *stack.PacketBuffer) bool {
+	f := udp.NewForwarder(l.stack, func(r *udp.ForwarderRequest) bool {
 		id := r.ID()
 		to, ok := loopback[id.LocalAddress]
 		if !ok {
 			to = id.LocalAddress
+		} else if l.mirrored(id.RemoteAddress, true, id.LocalPort) {
+			return false // the guest's own port, as for TCP
 		}
 		host, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: to.AsSlice(), Port: int(id.LocalPort)})
 		if err != nil {
@@ -113,7 +120,7 @@ func (n *Network) forwardUDP(loopback map[tcpip.Address]tcpip.Address) func(stac
 			host.Close()
 			return true
 		}
-		go n.relayDatagrams(gonet.NewUDPConn(&wq, ep), host)
+		go l.relayDatagrams(gonet.NewUDPConn(&wq, ep), host, func() { l.portUnreachable(id) })
 		return true
 	})
 	return func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
@@ -130,11 +137,11 @@ func (n *Network) forwardUDP(loopback map[tcpip.Address]tcpip.Address) func(stac
 
 // relayDatagrams moves datagrams between the guest's end of a flow and the
 // host's socket until neither has sent one for udpIdle, or the host's side
-// is refused.
-func (n *Network) relayDatagrams(guest, host net.Conn) {
+// is refused, which refused tells the guest.
+func (l *lan) relayDatagrams(guest, host net.Conn, refused func()) {
 	var last atomic.Int64
 	last.Store(time.Now().UnixNano())
-	stop := context.AfterFunc(n.ctx, func() { guest.Close(); host.Close() })
+	stop := context.AfterFunc(l.ctx, func() { guest.Close(); host.Close() })
 	defer stop()
 	defer guest.Close()
 	defer host.Close()
@@ -147,6 +154,9 @@ func (n *Network) relayDatagrams(guest, host net.Conn) {
 				var timeout net.Error
 				if errors.As(err, &timeout) && timeout.Timeout() && time.Since(time.Unix(0, last.Load())) < udpIdle {
 					continue // the other way had a datagram meanwhile
+				}
+				if src == host && datagramRefused(err) {
+					refused()
 				}
 				return
 			}
@@ -165,6 +175,52 @@ func (n *Network) relayDatagrams(guest, host net.Conn) {
 	<-done
 }
 
+// portUnreachable tells the guest that nothing took a datagram of a flow:
+// the answer of a host with no socket at the port (ICMP's destination
+// unreachable, port unreachable), from the address that the guest sent to.
+// A program of the guest with a socket connected there has its next call
+// refused, rather than wait for an answer that does not come. The message
+// quotes the datagram's headers, which is how the guest's kernel finds the
+// socket: these are made from the flow's addresses and ports.
+func (l *lan) portUnreachable(id stack.TransportEndpointID) {
+	guest, host := id.RemoteAddress, id.LocalAddress
+	datagram := make([]byte, header.UDPMinimumSize)
+	header.UDP(datagram).Encode(&header.UDPFields{SrcPort: id.RemotePort, DstPort: id.LocalPort, Length: header.UDPMinimumSize})
+	var b []byte
+	network, transport := ipv4stack.ProtocolNumber, header.ICMPv4ProtocolNumber
+	if guest.Len() == header.IPv4AddressSize {
+		b = make([]byte, header.ICMPv4MinimumSize+header.IPv4MinimumSize, header.ICMPv4MinimumSize+header.IPv4MinimumSize+len(datagram))
+		ip := header.IPv4(b[header.ICMPv4MinimumSize:])
+		ip.Encode(&header.IPv4Fields{TotalLength: uint16(header.IPv4MinimumSize + len(datagram)), TTL: 64,
+			Protocol: uint8(header.UDPProtocolNumber), SrcAddr: guest, DstAddr: host})
+		ip.SetChecksum(^ip.CalculateChecksum())
+		b = append(b, datagram...)
+		h := header.ICMPv4(b)
+		h.SetType(header.ICMPv4DstUnreachable)
+		h.SetCode(header.ICMPv4PortUnreachable)
+		h.SetChecksum(^checksum.Checksum(b, 0))
+	} else {
+		network, transport = header.IPv6ProtocolNumber, header.ICMPv6ProtocolNumber
+		b = make([]byte, header.ICMPv6DstUnreachableMinimumSize+header.IPv6MinimumSize, header.ICMPv6DstUnreachableMinimumSize+header.IPv6MinimumSize+len(datagram))
+		header.IPv6(b[header.ICMPv6DstUnreachableMinimumSize:]).Encode(&header.IPv6Fields{PayloadLength: uint16(len(datagram)),
+			TransportProtocol: header.UDPProtocolNumber, HopLimit: 64, SrcAddr: guest, DstAddr: host})
+		b = append(b, datagram...)
+		h := header.ICMPv6(b)
+		h.SetType(header.ICMPv6DstUnreachable)
+		h.SetCode(header.ICMPv6PortUnreachable)
+		h.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{Header: h, Src: host, Dst: guest}))
+	}
+	r, err := l.stack.FindRoute(netNIC, host, guest, network, false)
+	if err != nil {
+		return
+	}
+	defer r.Release()
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{ReserveHeaderBytes: int(r.MaxHeaderLength()), Payload: buffer.MakeWithData(b)})
+	defer pkt.DecRef()
+	pkt.TransportProtocolNumber = transport
+	r.WritePacket(stack.NetworkHeaderParams{Protocol: transport, TTL: 64}, pkt)
+}
+
 // forwardPing answers the guest's IPv4 pings to addresses outside its
 // network with the host's: the host pings the address, or its own loopback
 // for the host's address, with a socket that needs no privileges, and the
@@ -173,7 +229,7 @@ func (n *Network) relayDatagrams(guest, host net.Conn) {
 // (Linux's net.ipv4.ping_group_range), leaves the guest without an answer,
 // as does a ping to an address that is not the guest's to reach. The
 // gateway answers pings to its own address itself.
-func (n *Network) forwardPing(loopback map[tcpip.Address]tcpip.Address) func(stack.TransportEndpointID, *stack.PacketBuffer) bool {
+func (l *lan) forwardPing(loopback map[tcpip.Address]tcpip.Address) func(stack.TransportEndpointID, *stack.PacketBuffer) bool {
 	slots := make(chan struct{}, pingsInFlight)
 	return func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
 		to, ok := loopback[id.LocalAddress]
@@ -197,8 +253,8 @@ func (n *Network) forwardPing(loopback map[tcpip.Address]tcpip.Address) func(sta
 		from, guest := id.LocalAddress, id.RemoteAddress
 		go func() {
 			defer func() { <-slots }()
-			if reply, ok := ping(n.ctx, to, seq, data); ok {
-				n.echoReply(from, guest, ident, seq, reply)
+			if reply, ok := ping(l.ctx, to, seq, data); ok {
+				l.echoReply(from, guest, ident, seq, reply)
 			}
 		}()
 		return true
@@ -244,8 +300,8 @@ func ping(ctx context.Context, to tcpip.Address, seq uint16, data []byte) ([]byt
 
 // echoReply sends the guest the answer to its ping, from the address that
 // it pinged.
-func (n *Network) echoReply(from, to tcpip.Address, ident, seq uint16, data []byte) {
-	r, err := n.stack.FindRoute(netNIC, from, to, ipv4stack.ProtocolNumber, false)
+func (l *lan) echoReply(from, to tcpip.Address, ident, seq uint16, data []byte) {
+	r, err := l.stack.FindRoute(netNIC, from, to, ipv4stack.ProtocolNumber, false)
 	if err != nil {
 		return
 	}
@@ -263,11 +319,12 @@ func (n *Network) echoReply(from, to tcpip.Address, ident, seq uint16, data []by
 	r.WritePacket(stack.NetworkHeaderParams{Protocol: header.ICMPv4ProtocolNumber, TTL: 64}, pkt)
 }
 
-// relay moves a stream each way between a connection of the guest and one
+// relay moves a stream each way between a connection of a guest and one
 // of the host until both ends are done, passing on the end of each way
-// (CloseWrite) as it comes. The network's end ends both.
-func (n *Network) relay(a, b net.Conn) {
-	stop := context.AfterFunc(n.ctx, func() { a.Close(); b.Close() })
+// (CloseWrite) as it comes. The end of ctx, the network's or the guest's
+// part in it, ends both.
+func relay(ctx context.Context, a, b net.Conn) {
+	stop := context.AfterFunc(ctx, func() { a.Close(); b.Close() })
 	defer stop()
 	done := make(chan struct{})
 	go func() {
@@ -297,7 +354,6 @@ func pipe(dst, src net.Conn) {
 // publishTCP serves a listener of the host: each connection to it is one to
 // a port of the guest.
 func (n *Network) publishTCP(ln net.Listener, port uint16) {
-	addr, _, _ := address(GuestIP)
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -308,13 +364,13 @@ func (n *Network) publishTCP(ln net.Listener, port uint16) {
 		}
 		go func() {
 			ctx, cancel := context.WithTimeout(n.ctx, forwardTimeout)
-			guest, err := gonet.DialContextTCP(ctx, n.stack, tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, ipv4stack.ProtocolNumber)
+			guest, err := gonet.DialContextTCP(ctx, n.lan.stack, tcpip.FullAddress{NIC: netNIC, Addr: n.at, Port: port}, ipv4stack.ProtocolNumber)
 			cancel()
 			if err != nil {
 				c.Close()
 				return
 			}
-			n.relay(c, guest)
+			relay(n.ctx, c, guest)
 		}()
 	}
 }
@@ -324,7 +380,6 @@ func (n *Network) publishTCP(ln net.Listener, port uint16) {
 // which ends after udpIdle without a datagram either way, or when the
 // guest refuses one.
 func (n *Network) publishUDP(c net.PacketConn, port uint16) {
-	addr, _, _ := address(GuestIP)
 	var mu sync.Mutex
 	flows := map[string]net.Conn{}
 	buf := make([]byte, 65535)
@@ -345,7 +400,7 @@ func (n *Network) publishUDP(c net.PacketConn, port uint16) {
 		mu.Lock()
 		flow := flows[key]
 		if flow == nil {
-			guest, err := gonet.DialUDP(n.stack, nil, &tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: port}, ipv4stack.ProtocolNumber)
+			guest, err := gonet.DialUDP(n.lan.stack, nil, &tcpip.FullAddress{NIC: netNIC, Addr: n.at, Port: port}, ipv4stack.ProtocolNumber)
 			if err != nil {
 				mu.Unlock()
 				continue

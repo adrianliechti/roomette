@@ -28,15 +28,18 @@
  *                         serve PORT: run PROGRAM for each stream that the
  *                         host opens, with the stream as its input and its
  *                         output, as inetd does.
- *   kwbox vsock forward [-d] PORT
- *                         serve PORT as the way to the guest's TCP services:
- *                         a stream begins with a line that is a TCP port in
- *                         decimal, and goes on as a connection to that port
- *                         of 127.0.0.1, with each direction's end passed on.
- *                         A port that nothing listens on ends the stream.
  *
  * With -d the command returns once the port is open, and the service runs
  * on in the background: what follows it in a script may tell the host.
+ *
+ * and the guest's loopback, shared with the host's (loopback.c):
+ *
+ *   kwbox loopback        what the guest sends to 127.0.0.1 or ::1 at a port
+ *                         that nothing in the guest takes goes to the host's
+ *                         loopback, and the host has the ports that the
+ *                         guest's programs take on its own. The boot layer's
+ *                         rc runs it when the host asks for it
+ *                         (kw.loopback on the kernel's command line).
  */
 
 typedef unsigned char u8;
@@ -409,35 +412,8 @@ static void copy(i64 from, i64 to)
 	sys(SYS_shutdown, to, SHUT_WR, 0, 0);
 }
 
-/* A stream that the host opened to a TCP port of the guest's loopback. */
-static void forward(i64 stream)
-{
-	struct sockaddr_in to = {AF_INET, 0, {127, 0, 0, 1}, {0}};
-	char line[8];
-	u32 n = 0, port;
-	i64 tcp;
-
-	/* The line is short, and the bytes after it are the service's. */
-	do {
-		if (n == sizeof(line) || sys(SYS_read, stream, (i64)(line + n), 1, 0) != 1)
-			return;
-	} while (line[n++] != '\n');
-	if (!number(line, '\n', &port) || !port || port > 65535)
-		return;
-	to.port = (unsigned short)(port >> 8 | port << 8);
-	tcp = sys(SYS_socket, AF_INET, SOCK_STREAM, 0, 0);
-	if (tcp < 0 || sys(SYS_connect, tcp, (i64)&to, sizeof(to), 0) < 0)
-		return;
-	/* A process for each direction: neither waits for the other. */
-	if (child() == 0) {
-		copy(tcp, stream);
-		return;
-	}
-	copy(stream, tcp);
-}
-
-/* vsock listen [-d] PORT -- PROGRAM..., and vsock forward [-d] PORT */
-static int vsock_serve(char **argv, int tcp)
+/* vsock listen [-d] PORT -- PROGRAM... */
+static int vsock_serve(char **argv)
 {
 	int detach = 0;
 	u32 port;
@@ -448,8 +424,8 @@ static int vsock_serve(char **argv, int tcp)
 	if (!*argv || !number(*argv, 0, &port))
 		return fail("no port", -22);
 	argv++;
-	if (tcp ? *argv != 0 : !*argv || !same(*argv, "--") || !argv[1])
-		return fail(tcp ? "too many arguments" : "no program after --", -22);
+	if (!*argv || !same(*argv, "--") || !argv[1])
+		return fail("no program after --", -22);
 	ln = vsock_listen(port);
 	if (ln < 0)
 		return fail(argv[-1], ln);
@@ -470,10 +446,6 @@ static int vsock_serve(char **argv, int tcp)
 		}
 		if (child() == 0) {
 			sys(SYS_close, ln, 0, 0, 0);
-			if (tcp) {
-				forward(fd);
-				return 0;
-			}
 			reap(0);
 			sys(SYS_dup3, fd, 0, 0, 0);
 			sys(SYS_dup3, fd, 1, 0, 0);
@@ -485,15 +457,15 @@ static int vsock_serve(char **argv, int tcp)
 	}
 }
 
+#include "loopback.c"
+
 static int vsock(int argc, char **argv)
 {
 	command = "vsock";
 	if (argc >= 1 && same(argv[0], "open"))
 		return vsock_open(argv + 1);
 	if (argc >= 1 && same(argv[0], "listen"))
-		return vsock_serve(argv + 1, 0);
-	if (argc >= 1 && same(argv[0], "forward"))
-		return vsock_serve(argv + 1, 1);
+		return vsock_serve(argv + 1);
 	return -1;
 }
 
@@ -503,7 +475,7 @@ static int kwbox(int argc, char **argv)
 		"usage: kwbox growfs DEV DIR",
 		"       kwbox vsock open FD[,FD...]=PORT... -- PROGRAM [ARGUMENT...]",
 		"       kwbox vsock listen [-d] PORT -- PROGRAM [ARGUMENT...]",
-		"       kwbox vsock forward [-d] PORT",
+		"       kwbox loopback",
 	};
 	u32 i;
 	int r;
@@ -516,6 +488,8 @@ static int kwbox(int argc, char **argv)
 			sys(SYS_ppoll, 0, 0, 0, 0);
 	if (argc >= 2 && same(argv[1], "vsock") && (r = vsock(argc - 2, argv + 2)) >= 0)
 		return r;
+	if (argc == 2 && same(argv[1], "loopback"))
+		return loopback();
 	for (i = 0; i < sizeof(usage) / sizeof(usage[0]); i++) {
 		struct line l;
 		l.n = 0;

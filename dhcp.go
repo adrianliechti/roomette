@@ -1,7 +1,6 @@
 package roomette
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -10,10 +9,10 @@ import (
 )
 
 // The gateway answers DHCPv4 (RFC 2131) for a guest whose init asks for its
-// address rather than taking it from the kernel's command line. There is
-// one lease, the guest's address for the guest's Ethernet address, and the
-// answer has what the command line has: the mask, the gateway as router
-// and name server, and the MTU.
+// address rather than taking it from the kernel's command line. Each guest
+// of the network has one lease, its address for its Ethernet address, and
+// the answer has what the command line has: the mask, the gateway as
+// router and name server, and the MTU.
 const (
 	dhcpServerPort = 67
 	dhcpClientPort = 68
@@ -50,10 +49,11 @@ const (
 	dhcpMaxMessageBytes = 576
 )
 
-// A dhcpServer is the gateway's DHCP service, for the one guest.
+// A dhcpServer is the gateway's DHCP service.
 type dhcpServer struct {
-	mac     [6]byte    // the guest's
-	ip      netip.Addr // the guest's address
+	// lease is the address of the guest with an Ethernet address, if the
+	// network has one.
+	lease   func(mac [6]byte) (netip.Addr, bool)
 	gateway netip.Addr // the gateway's, its router, name server and the server's identifier
 	mask    netip.Addr
 	mtu     uint16
@@ -73,18 +73,23 @@ func (d *dhcpServer) serve(ctx context.Context, c net.PacketConn) {
 		}
 		if reply := d.answer(buf[:n]); reply != nil {
 			// The guest has no address while it asks: the answer goes to
-			// everyone on the link, as the client may ask for anyway.
+			// everyone on the link, as the client may ask for anyway,
+			// and the guest that asked knows it for its own.
 			c.WriteTo(reply, broadcast)
 		}
 	}
 }
 
 // answer is the reply to a request, or nil for one that the gateway does
-// not answer: not a request, from another Ethernet address, or one that
-// needs no answer, such as the release of the lease.
+// not answer: not a request, from an Ethernet address that is no guest's,
+// or one that needs no answer, such as the release of the lease.
 func (d *dhcpServer) answer(req []byte) []byte {
 	if len(req) < dhcpFixed+4 || req[0] != dhcpBootRequest || req[1] != 1 || req[2] != 6 ||
-		binary.BigEndian.Uint32(req[dhcpFixed:]) != dhcpCookie || !bytes.Equal(req[28:34], d.mac[:]) {
+		binary.BigEndian.Uint32(req[dhcpFixed:]) != dhcpCookie {
+		return nil
+	}
+	ip, ok := d.lease([6]byte(req[28:34]))
+	if !ok {
 		return nil
 	}
 	opts := dhcpOptions(req[dhcpFixed+4:])
@@ -92,7 +97,7 @@ func (d *dhcpServer) answer(req []byte) []byte {
 	if !ok || len(kind) != 1 {
 		return nil
 	}
-	reply, your := dhcpOffer, d.ip
+	reply, your := dhcpOffer, ip
 	switch kind[0] {
 	case dhcpDiscover:
 	case dhcpRequest:
@@ -103,7 +108,7 @@ func (d *dhcpServer) answer(req []byte) []byte {
 		if r := opts[dhcpOptRequestedIP]; len(r) == 4 {
 			requested = netip.AddrFrom4([4]byte(r))
 		}
-		if requested != d.ip {
+		if requested != ip {
 			reply, your = dhcpNak, netip.IPv4Unspecified()
 		}
 	case dhcpInform:

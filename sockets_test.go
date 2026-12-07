@@ -116,16 +116,6 @@ func guestSockets(t *testing.T, cpus int) {
 		reply, err := io.ReadAll(g)
 		g.Close()
 		results <- fmt.Sprintf("service: %s %v", strings.TrimSpace(string(reply)), err)
-		f, err := sockets.Dial(ctx, 5001)
-		if err != nil {
-			results <- err.Error()
-			return
-		}
-		fmt.Fprint(f, "7000\nover TCP\n")
-		f.CloseWrite()
-		reply, err = io.ReadAll(f)
-		f.Close()
-		results <- fmt.Sprintf("forward: %s %v", strings.TrimSpace(string(reply)), err)
 	}()
 	var output bytes.Buffer
 	init := fmt.Sprintf(`#!/bin/busybox sh
@@ -139,13 +129,8 @@ kwbox vsock open 3=1024 -- busybox sh -c 'echo hello >&3; busybox head -n1 <&3'
 kwbox vsock open 1=1025 -- busybox dd if=/dev/zero bs=1M count=%d
 kwbox vsock open 0,1=%d -- busybox sh -c 'busybox wc -c'
 kwbox vsock listen -d 5000 -- busybox sh -c 'read line; echo "guest got $line"'
-kwbox vsock forward -d 5001
-busybox nc -l -p 7000 -s 127.0.0.1 -e busybox sh -c 'read line; echo "TCP got $line"' &
-# Until it listens: port 7000, which is 1B58.
-until busybox grep -q ':1B58 .* 0A ' /proc/net/tcp; do busybox sleep 0.02; done
 kwbox vsock open 1=1026 -- busybox true
 kwbox vsock open 0=9 -- busybox true 2>&1 || echo no-listener
-wait
 kwbox vsock open 0=1027 -- busybox cat
 exec busybox poweroff -f
 `, size>>20, source.Port())
@@ -154,7 +139,7 @@ exec busybox poweroff -f
 		t.Fatalf("%v\n%s", err, output.String())
 	}
 	got := map[string]bool{}
-	for range 5 {
+	for range 4 {
 		select {
 		case r := <-results:
 			got[r] = true
@@ -167,7 +152,6 @@ exec busybox poweroff -f
 		fmt.Sprintf("sink: %d <nil>", size),
 		fmt.Sprintf("source: %d <nil>", size),
 		"service: guest got ping <nil>",
-		"forward: TCP got over TCP <nil>",
 	} {
 		if !got[want] {
 			t.Errorf("no %q among %v", want, got)

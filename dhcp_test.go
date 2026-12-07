@@ -21,8 +21,11 @@ func dhcpMessage(mac net.HardwareAddr, kind byte, opts ...byte) []byte {
 
 func TestDHCP(t *testing.T) {
 	guest, _ := net.ParseMAC(netGuestMAC)
-	d := &dhcpServer{ip: netip.MustParseAddr(GuestIP), gateway: netip.MustParseAddr(GatewayIP), mask: netip.MustParseAddr(netMask), mtu: netMTU}
-	copy(d.mac[:], guest)
+	// Two guests, each with the lease of its own Ethernet address.
+	second := net.HardwareAddr{0x5a, 0x94, 0xef, 0xe4, 0x0d, 1}
+	leases := map[[6]byte]netip.Addr{[6]byte(guest): netip.MustParseAddr(GuestIP), [6]byte(second): netip.MustParseAddr("192.168.127.3")}
+	d := &dhcpServer{lease: func(mac [6]byte) (netip.Addr, bool) { ip, ok := leases[mac]; return ip, ok },
+		gateway: netip.MustParseAddr(GatewayIP), mask: netip.MustParseAddr(netMask), mtu: netMTU}
 	answer := func(req []byte) (byte, netip.Addr, map[byte][]byte) {
 		t.Helper()
 		r := d.answer(req)
@@ -38,7 +41,7 @@ func TestDHCP(t *testing.T) {
 	gw := netip.MustParseAddr(GatewayIP).As4()
 
 	kind, ip, opts := answer(dhcpMessage(guest, dhcpDiscover))
-	if kind != dhcpOffer || ip != d.ip {
+	if kind != dhcpOffer || ip != leases[[6]byte(guest)] {
 		t.Fatalf("discover: %d %v", kind, ip)
 	}
 	if string(opts[dhcpOptRouter]) != string(gw[:]) || string(opts[dhcpOptDNS]) != string(gw[:]) ||
@@ -47,12 +50,18 @@ func TestDHCP(t *testing.T) {
 		t.Errorf("offer's options: %v", opts)
 	}
 	ask := netip.MustParseAddr(GuestIP).As4()
-	if kind, ip, _ := answer(dhcpMessage(guest, dhcpRequest, append([]byte{dhcpOptRequestedIP, 4}, ask[:]...)...)); kind != dhcpAck || ip != d.ip {
+	if kind, ip, _ := answer(dhcpMessage(guest, dhcpRequest, append([]byte{dhcpOptRequestedIP, 4}, ask[:]...)...)); kind != dhcpAck || ip != leases[[6]byte(guest)] {
 		t.Errorf("request: %d %v", kind, ip)
 	}
 	other := netip.MustParseAddr("192.168.127.9").As4()
 	if kind, _, _ := answer(dhcpMessage(guest, dhcpRequest, append([]byte{dhcpOptRequestedIP, 4}, other[:]...)...)); kind != dhcpNak {
 		t.Errorf("a request for another address: %d", kind)
+	}
+	if kind, ip, _ := answer(dhcpMessage(second, dhcpDiscover)); kind != dhcpOffer || ip != leases[[6]byte(second)] {
+		t.Errorf("the second guest's discover: %d %v", kind, ip)
+	}
+	if kind, _, _ := answer(dhcpMessage(second, dhcpRequest, append([]byte{dhcpOptRequestedIP, 4}, ask[:]...)...)); kind != dhcpNak {
+		t.Errorf("the second guest's request for the first's address: %d", kind)
 	}
 	if kind, _, _ := answer(dhcpMessage(net.HardwareAddr{2, 0, 0, 0, 0, 1}, dhcpDiscover)); kind != 0 {
 		t.Errorf("another Ethernet address was answered: %d", kind)

@@ -102,22 +102,48 @@ func TestDNS(t *testing.T) {
 	for i := 0; i < 60; i++ {
 		r.ips["many.example."] = append(r.ips["many.example."], netip.AddrFrom4([4]byte{198, 51, 100, byte(i)}))
 	}
-	d := newDNSServer(r, map[string]netip.Addr{"gateway": netip.MustParseAddr(GatewayIP), "host": netip.MustParseAddr(HostIP)})
+	d := newDNSServer(r)
 
-	// The gateway's own names, in both of its domains, and nothing else
-	// there.
-	for _, name := range []string{"host.containers.internal.", "HOST.docker.internal."} {
-		m := query(t, d, name, dnsmessage.TypeA, 0, true)
-		if m.RCode != dnsmessage.RCodeSuccess || len(m.Answers) != 1 || !m.Authoritative ||
-			m.Answers[0].Body.(*dnsmessage.AResource).A != netip.MustParseAddr(HostIP).As4() {
-			t.Errorf("%s: %v %+v", name, m.RCode, m.Answers)
-		}
+	// The names of the network's guests, which the host is not asked
+	// for: each has its guest's two addresses, and a name that two
+	// guests have those of both. Names are found whatever their case.
+	db, db6 := netip.MustParseAddr("192.168.127.3"), netip.MustParseAddr("fd4f:8024:e668::3")
+	web, web6 := netip.MustParseAddr("192.168.127.4"), netip.MustParseAddr("fd4f:8024:e668::4")
+	d.add("db.", db, db6)
+	d.add("backend.internal.", db, db6)
+	d.add("backend.internal.", web, web6)
+	r.ips["db."] = []netip.Addr{netip.MustParseAddr("203.0.113.1")}
+	if m := query(t, d, "DB.", dnsmessage.TypeA, 0, true); m.RCode != dnsmessage.RCodeSuccess || len(m.Answers) != 1 || !m.Authoritative ||
+		m.Answers[0].Body.(*dnsmessage.AResource).A != db.As4() {
+		t.Errorf("a guest's name: %v %+v", m.RCode, m.Answers)
 	}
-	if m := query(t, d, "nobody.containers.internal.", dnsmessage.TypeA, 0, true); m.RCode != dnsmessage.RCodeNameError {
-		t.Errorf("an unknown name of the gateway's domain: %v", m.RCode)
+	if m := query(t, d, "db.", dnsmessage.TypeAAAA, 0, true); len(m.Answers) != 1 || m.Answers[0].Body.(*dnsmessage.AAAAResource).AAAA != db6.As16() {
+		t.Errorf("a guest's name over IPv6: %+v", m.Answers)
 	}
-	if m := query(t, d, "host.containers.internal.", dnsmessage.TypeAAAA, 0, true); m.RCode != dnsmessage.RCodeSuccess || len(m.Answers) != 0 {
-		t.Errorf("the host's name over IPv6: %v %+v", m.RCode, m.Answers)
+	if m := query(t, d, "db.", dnsmessage.TypeMX, 0, true); m.RCode != dnsmessage.RCodeSuccess || len(m.Answers) != 0 {
+		t.Errorf("MX of a guest's name: %v %+v", m.RCode, m.Answers)
+	}
+	if m := query(t, d, "backend.internal.", dnsmessage.TypeA, 0, true); len(m.Answers) != 2 ||
+		m.Answers[0].Body.(*dnsmessage.AResource).A != db.As4() || m.Answers[1].Body.(*dnsmessage.AResource).A != web.As4() {
+		t.Errorf("a name of two guests: %+v", m.Answers)
+	}
+	if m := query(t, d, "3.127.168.192.in-addr.arpa.", dnsmessage.TypePTR, 0, true); len(m.Answers) != 1 ||
+		m.Answers[0].Body.(*dnsmessage.PTRResource).PTR.String() != "db." {
+		t.Errorf("PTR of a guest: %+v", m.Answers)
+	}
+	// A guest that left has its names no more: the name of two is the
+	// other's, and the name of one is the host's to resolve again.
+	d.remove("db.", db)
+	d.remove("backend.internal.", db)
+	if m := query(t, d, "backend.internal.", dnsmessage.TypeA, 0, true); len(m.Answers) != 1 || m.Answers[0].Body.(*dnsmessage.AResource).A != web.As4() {
+		t.Errorf("a name of two guests, after one left: %+v", m.Answers)
+	}
+	if m := query(t, d, "db.", dnsmessage.TypeA, 0, true); len(m.Answers) != 1 || m.Authoritative ||
+		m.Answers[0].Body.(*dnsmessage.AResource).A != netip.MustParseAddr("203.0.113.1").As4() {
+		t.Errorf("a name whose guest left: %+v", m.Answers)
+	}
+	if m := query(t, d, "3.127.168.192.in-addr.arpa.", dnsmessage.TypePTR, 0, true); len(m.Answers) != 0 {
+		t.Errorf("PTR of a guest that left: %+v", m.Answers)
 	}
 
 	// A name with addresses of one family has no records of the other,
@@ -148,11 +174,7 @@ func TestDNS(t *testing.T) {
 		t.Errorf("TXT: %+v", m.Answers)
 	}
 
-	// Reverse lookups: the host's own names, and the host's resolver's.
-	if m := query(t, d, "254.127.168.192.in-addr.arpa.", dnsmessage.TypePTR, 0, true); len(m.Answers) != 1 ||
-		m.Answers[0].Body.(*dnsmessage.PTRResource).PTR.String() != "host.containers.internal." {
-		t.Errorf("PTR of the host: %+v", m.Answers)
-	}
+	// Reverse lookups, by the host's resolver.
 	if m := query(t, d, "10.2.0.192.in-addr.arpa.", dnsmessage.TypePTR, 0, true); len(m.Answers) != 1 ||
 		m.Answers[0].Body.(*dnsmessage.PTRResource).PTR.String() != "v4only.example." {
 		t.Errorf("PTR: %+v", m.Answers)

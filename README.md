@@ -65,6 +65,7 @@ hello from Linux 7.3.8+ aarch64
 | `Disks` | Files attached as block devices `/dev/vda`, `/dev/vdb` and so on. |
 | `Network` | An optional private network from `NewNetwork`: the guest's `eth0`. |
 | `Certificates` | Optional. Certificate authorities (`[]*x509.Certificate`) for the guest to trust besides its distribution's. `HostCertificates()` gives those that the host trusts, such as a company's root for a proxy that inspects TLS. See [Proxies and certificates](#proxies-and-certificates). |
+| `Loopback` | Shares the host's `localhost` with the guest's, in both directions, for TCP and UDP. Needs `Network`. See [Shared localhost](#shared-localhost). |
 | `Sockets` | The guest's `AF_VSOCK` sockets, from `vsock.New`: streams between guest programs and this process with no network between them. See [Sockets](#sockets). |
 | `Shares` | File systems of the host, such as a directory, that the guest mounts with `mount -t virtiofs`. See [Shared directories](#shared-directories). |
 | `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 128 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory, on Linux in huge pages of 2 MiB where the system has them free (which makes a guest that fills its memory a fifth faster), and those that it frees go back to the host within seconds. When the host's own memory runs short, it takes back what else the guest can spare, mostly its page cache, and the guest takes memory again as it needs it: below a tenth of the system's memory free on Linux, counting the limit of the process's cgroup and the page cache that the system can drop, the system's warning on macOS, and below a tenth of physical memory on Windows. The kernel touches about 1.5 % of them when it boots, for its record of every page: 2 GiB and a second for a guest of 128 GiB. |
@@ -133,24 +134,61 @@ x86-64-v4 is offered only there because only there it costs nothing. Translated 
 
 ## Networking
 
-`NewNetwork` gives the guest a user-mode network with DHCP, DNS and outbound access through the host, over IPv4 and IPv6. The guest is `192.168.127.2` (`GuestIP`) and `fd4f:8024:e668::2` (`GuestIPv6`), and the host side is the gateway `192.168.127.1` (`GatewayIP`) and `fd4f:8024:e668::1` (`GatewayIPv6`). The IPv6 network is a unique local one (RFC 4193) of its own.
+`NewNetwork` gives the guest a user-mode network with DHCP, DNS and outbound access through the host, over IPv4 and IPv6. The guest is `192.168.127.2` (`GuestIP`) and `fd4f:8024:e668::2` (`GuestIPv6`), and the host side is the gateway `192.168.127.1` (`GatewayIP`) and `fd4f:8024:e668::1` (`GatewayIPv6`). The IPv6 network is a unique local one (RFC 4193) of its own. A network can have more guests, which reach each other and not the host's ports: see [Several guests on one network](#several-guests-on-one-network). A guest can also share the host's `localhost`: see [Shared localhost](#shared-localhost).
 
 The guest's addresses, its routes and its name server are on the kernel's command line, and the boot layer's `/usr/lib/kw/rc` sets them in a few milliseconds: there is no DHCP at a start. IPv4's are in the kernel's own form (`ip=ADDRESS::GATEWAY:NETMASK:HOSTNAME:DEVICE:off:DNS`), IPv6's in that of dracut and systemd's network generator (`ip=[ADDRESS]::[GATEWAY]:64:HOSTNAME:DEVICE:off`). A guest with an init of its own sets them itself, or asks for IPv4's: the network answers DHCP with the same address. It sends no IPv6 router advertisements. The gateway answers DNS at both of its addresses; the guest's `/etc/resolv.conf` names the IPv4 one.
 
-- `Listen(port)` opens a TCP listener on the gateway that only this guest can reach, and `ListenPacket(port)` a UDP socket (`net.PacketConn`), whose `WriteTo` reaches the guest's programs too.
+- `Listen(port)` opens a TCP listener on the gateway that only the network's guests can reach, and `ListenPacket(port)` a UDP socket (`net.PacketConn`), whose `WriteTo` reaches the guest's programs too.
 - `ListenAt("192.0.2.1", 80)` and `ListenPacketAt("192.0.2.1", 53)` open one at any address outside the guest's subnet, which the guest reaches through the gateway, or at `GatewayIPv6`. Several addresses can serve the same port.
 - `Publish("tcp", "127.0.0.1:8080", 80)` forwards a host TCP or UDP address to a guest port.
 - `Dial(ctx, 80)` connects to a guest's TCP port from this process, without opening a host port, and `DialUDP(53)` to a UDP port.
-- The guest reaches the host's loopback at `192.168.127.254` (`HostIP`) and `fd4f:8024:e668::fe` (`HostIPv6`). Its DNS resolves `host.containers.internal` and `host.docker.internal` to the IPv4 address. Anything listening on the host's loopback is therefore reachable from the guest: a TCP connection to either address reaches a service on `127.0.0.1` or on `::1`, whichever takes it, so it works on a host without IPv6 too. UDP goes to the loopback of the same family.
+- The guest reaches the host's loopback at `192.168.127.254` (`HostIP`) and `fd4f:8024:e668::fe` (`HostIPv6`). Anything listening on the host's loopback is therefore reachable from the guest: a TCP connection to either address reaches a service on `127.0.0.1` or on `::1`, whichever takes it, so it works on a host without IPv6 too. UDP goes to the loopback of the same family. The addresses have no name in the gateway's DNS: an embedder that wants one puts it in the guest's hosts file, as Docker's `--add-host host.docker.internal:host-gateway` does.
 - The guest's connections and datagrams to other addresses are the host's, over IPv4 or IPv6 as the guest chose; a host without IPv6 refuses those at once, datagrams too. A port of the gateway that nothing listens on is refused, as by a host, and the guest's network is its own: no address in it is passed to the host's network. Link-local, loopback, multicast and broadcast addresses and the addresses of a cloud's metadata service are not the guest's to reach either: a connection or a datagram to one is refused, and one to a group dropped. A ping over IPv4 to an address outside the guest's network is the host's, with a socket that needs no privileges: on Windows, and on a Linux host whose `net.ipv4.ping_group_range` leaves this process out, it goes unanswered. Pings over IPv6 reach the gateway's and the host's addresses only.
 
-The network is a TCP/IP stack in this process, gVisor's, and the guest's Ethernet device is its only link: a packet goes from the guest's memory into the stack and back with nothing between. The device is standard virtio-net. Neither side verifies checksums, which a packet that never leaves the process's memory does not need, and neither computes those of TCP's large segments, which are as long as the window allows in both directions instead of the MTU. The gateway computes the checksums of the other packets that it sends: the guest's kernel takes no UDP datagram over IPv6 without one. The services on the link are Roomette's own: the gateway's DNS answers for its own names and asks the host's resolver for the rest, so the guest resolves names as the host's programs do, with the host's hosts file, its VPN's servers and its rules for which server answers which domain; DHCP has the one lease; and the forwarding makes the guest's connections, datagrams and pings the host's. On a 4-core x86-64 host a guest with one CPU downloads at about 1.2 GiB/s and uploads at about 550 MiB/s, from and to a server on the host's loopback as well as a listener on the gateway, over IPv4 and IPv6 alike.
+The network is a TCP/IP stack in this process, gVisor's, on one link with the guest's Ethernet device: a packet goes from the guest's memory into the stack and back with nothing between. The device is standard virtio-net. Neither side verifies checksums, which a packet that never leaves the process's memory does not need, and neither computes those of TCP's large segments, which are as long as the window allows in both directions instead of the MTU. The gateway computes the checksums of the other packets that it sends: the guest's kernel takes no UDP datagram over IPv6 without one. The services on the link are Roomette's own: the gateway's DNS answers for the names of the network's guests and asks the host's resolver for the rest, so the guest resolves names as the host's programs do, with the host's hosts file, its VPN's servers and its rules for which server answers which domain; DHCP has a lease for each guest; and the forwarding makes the guest's connections, datagrams and pings the host's. On a 4-core x86-64 host a guest with one CPU downloads at about 1.2 GiB/s and uploads at about 550 MiB/s, from and to a server on the host's loopback as well as a listener on the gateway, over IPv4 and IPv6 alike.
+
+### Shared localhost
+
+`Config.Loopback` makes the guest's `localhost` and the host's one, in both directions, for TCP and UDP, over `127.0.0.1` and `::1`. What a program of the guest listens on is on the host's `localhost` at the same port, and what a program of the host listens on is on the guest's. It is what a container with the host's network has (`--network host`), for a guest that is a machine of its own.
+
+```go
+network, _ := roomette.NewNetwork(ctx)
+roomette.Run(ctx, roomette.Config{Kernel: roomette.Bundle, Network: network, Loopback: true /* ... */})
+```
+
+- A port belongs to the side that listens on it. Where both do, each side reaches its own.
+- From the guest: a connection or a datagram to `127.0.0.1` or `::1`, at a port that nothing in the guest is bound to, goes to the host's loopback, whichever of the host's two addresses takes it. A port that neither side has is refused at once, UDP too. The program sees the loopback address that it used as its peer.
+- From the host: Roomette listens on the host's `127.0.0.1` and `::1` at every port that a program of the guest listens on, at the guest's loopback or at all of its addresses, and at every bound UDP port below 32768, which are the ones that a program chose. A port appears and goes within a second of the program's. The guest's program sees a peer on its own loopback. A port that the host already has stays the host's.
+- A network namespace of the guest's own, such as a container on Docker's bridge inside the guest, keeps a loopback of its own. A container that runs in the guest's namespace shares the host's with it.
+
+In the guest it is `kwbox loopback`, which the boot layer's `/usr/lib/kw/rc` starts: programs of the kernel's own packet filter machine (BPF), attached to the root control group, send the guest's connections on their way, and a report over vsock tells the host which ports the guest has. It needs `Config.Network` and the bundled kernel, and uses vsock ports of Roomette's own: `Config.Sockets` may be nil.
+
+### Several guests on one network
+
+`Join` adds a guest to a network. The guests are on one Ethernet: they reach each other at their addresses, over anything that IP carries, and by the names that they joined with, which the gateway's DNS answers with their addresses. The host does not reach them, but through the ports that are published for one.
+
+```go
+network, _ := roomette.NewNetwork(ctx)           // the network, and its first guest
+db, _ := network.Join("db")                      // 192.168.127.3, fd4f:8024:e668::3
+web, _ := network.Join("web", "frontend.local")  // 192.168.127.4, fd4f:8024:e668::4
+web.Publish("tcp", "127.0.0.1:8080", 80)
+
+go roomette.Run(ctx, roomette.Config{Kernel: roomette.Bundle, Network: db /* ... */})
+roomette.Run(ctx, roomette.Config{Kernel: roomette.Bundle, Network: web /* ... */}) // reaches http://db:5432
+```
+
+- Each `Network` is the network as one guest has it: `IP` and `IPv6` are that guest's addresses, and `Publish`, `Dial` and `DialUDP` reach that guest. `Listen` and `ListenAt` serve every guest of the network.
+- A name that several guests joined with has the addresses of all of them. A guest's name wins over the same name on the host's network.
+- `Close` takes a guest off the network: its published ports close, and its names and addresses are free for the next that joins. The `Close` of the network that `NewNetwork` returned ends it for all. A guest can run again on its `Network` after it stopped, with the same addresses.
+- A network has up to 252 guests. Every guest still reaches the host's loopback at `HostIP`, and the host's network through the gateway.
+
+Packets between two guests go from one guest's memory to the other's, with the checksums and the large TCP segments left as the sender's kernel made them.
 
 ### Proxies and certificates
 
 A guest behind a company's proxy needs the host's proxy servers and the certificate authority that the proxy signs with when it inspects TLS.
 
-- `Proxies(os.Environ())` gives the host's proxy servers as environment variables for the guest's programs: `http_proxy`, `https_proxy`, `ftp_proxy`, `all_proxy` and `no_proxy`, in lower and upper case. They are the environment's, or where it sets none, the proxy servers of macOS's or Windows' network settings; an automatic configuration (PAC) is not read. A proxy on the host's loopback, such as one that signs in to the company's, is reached at `HostIP`. `no_proxy` adds `localhost` and the guest's, the gateway's and the host's addresses and names to the host's list.
+- `Proxies(os.Environ())` gives the host's proxy servers as environment variables for the guest's programs: `http_proxy`, `https_proxy`, `ftp_proxy`, `all_proxy` and `no_proxy`, in lower and upper case. They are the environment's, or where it sets none, the proxy servers of macOS's or Windows' network settings; an automatic configuration (PAC) is not read. A proxy on the host's loopback, such as one that signs in to the company's, is reached at `HostIP`. `no_proxy` adds `localhost`, the first guest's, the gateway's and the host's addresses, and the names that a container's hosts file commonly gives the host, to the host's list.
 - `HostCertificates()` gives the certificate authorities that the host trusts for TLS servers: on Linux and the BSDs the files that Go's `crypto/x509` reads, so `SSL_CERT_FILE` and `SSL_CERT_DIR` where they are set; on macOS the system's roots and the authorities in the System and login keychains that the system trusts; on Windows the `ROOT` stores of the user and the machine, with group policy's and the enterprise's, less what a `Disallowed` store holds. Expired ones are left out.
 - `Config.Certificates` puts certificates into the guest's trust store. Before the distribution's init starts, the boot layer's `/usr/lib/kw/rc` copies them where the distribution keeps those that an administrator adds, as `roomette-*.crt`, and runs `update-ca-certificates` (Debian, Ubuntu, Alpine, openSUSE) or `update-ca-trust` (Fedora, RHEL, Arch). A distribution without either program gets them at the end of its bundle instead, such as Alpine's `ca-certificates-bundle`, between two lines of their own: what else the bundle has stays as it is. It happens only when they changed since the last start of a root whose changes the data disk keeps, and is undone when the host gives none. Programs that bring a bundle of their own, such as Node.js, do not read the distribution's.
 
@@ -178,7 +216,6 @@ The device is standard virtio-vsock, which the kernel's own driver serves, so an
 | --- | --- |
 | `kwbox vsock open FD[,FD...]=PORT... -- PROGRAM [ARG...]` | Connects file descriptors to ports of the host, then runs the program: `kwbox vsock open 0,1=1024 2=1025 -- sh` is a shell whose input and output are one stream and whose errors are another. |
 | `kwbox vsock listen [-d] PORT -- PROGRAM [ARG...]` | Runs the program for each stream that the host opens to the port, with the stream as its input and output. |
-| `kwbox vsock forward [-d] PORT` | Relays each stream to a TCP port of the guest's loopback, which the stream names in its first line: the host writes `8080\n` and then talks to the guest's port 8080. |
 
 With `-d` the command returns once the port listens and serves in the background.
 
