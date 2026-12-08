@@ -111,15 +111,24 @@ export interface DiskInfo {
   free?: number;
 }
 
-/** A stream to a port of the guest. */
+/** A stream between the page and a program of the guest. Each side waits
+ * for the other: the guest's program sends on as readable is read, and a
+ * write to writable takes as long as the guest needs to have room. */
 export interface Connection {
   /** What the guest sends. It fails if the guest refuses or resets the
-   * stream. */
+   * stream, or is over. */
   readable: ReadableStream<Uint8Array>;
   /** What the page sends. Closing it ends the page's direction: the
    * guest's program reads the end, and may go on writing. */
-  writable: WritableStream<Uint8Array | string>;
+  writable: WritableStream<Uint8Array | ArrayBuffer | string>;
   /** Ends both directions. */
+  close(): void;
+}
+
+/** A port of the page that the guest's programs open streams to. */
+export interface Listener {
+  /** The page takes no more streams: the guest's next is refused. Those
+   * that are open stay. */
   close(): void;
 }
 
@@ -177,6 +186,13 @@ export class Machine extends EventTarget {
    * to a port that a program of the guest listens on with an AF_VSOCK
    * socket. */
   connect(port: number, options?: { vsock?: boolean }): Connection;
+  /**
+   * Takes the streams that the guest's programs open to a port of the
+   * page: an AF_VSOCK stream to that port of the host (CID 2), as kwbox
+   * vsock open PORT opens one. Until the page listens, the guest's
+   * program is refused.
+   */
+  listen(port: number, accept: (stream: Connection) => void): Listener;
   /**
    * Has a service worker serve the guest's TCP ports as addresses of the
    * page's origin. serviceWorker is sw.js of the SDK or a script that

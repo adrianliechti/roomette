@@ -30,7 +30,8 @@
 // the worker that runs the guest, whose virtio-vsock device takes it to
 // kwbox loopback in the guest, which connects it to the port of the
 // guest's 127.0.0.1, as for the Go host's shared localhost
-// (Config.Loopback). WebSockets and cookies do not go that way.
+// (Config.Loopback). A page of the guest's has WebSockets too, from a
+// script that the service worker puts into it; cookies do not go that way.
 //
 // With -dist DIR it serves nothing and writes the page and all it loads to
 // DIR, for any server of static files; the SDK alone is DIR/roomette.

@@ -54,6 +54,7 @@ A `Machine` has:
 | `"output"` event | What the console printed, a `Uint8Array` in `event.data`. Output from before the first listener is kept for it, so a page that awaits `boot` and then listens sees the kernel's messages. |
 | `ports`, `"ports"` event | The TCP ports that the guest's programs listen on. |
 | `connect(port)` | A stream to a TCP port of the guest: `{ readable, writable, close }`. |
+| `listen(port, accept)` | Takes the streams that the guest's programs open to a port of the page. |
 | `serve()` | The guest's TCP ports as addresses of the page's origin. See [Ports](#ports). |
 | `disks`, `usage()` | The guest's disks, and what each takes of the browser's storage now. |
 | `exited`, `"exit"` event | The guest's exit code: 0 when it powers off, 1 when it halts, 2 when it restarts, 253 when its kernel panics. `exited` resolves with `null` if the guest was terminated or stopped by an error, which the `"error"` event has. |
@@ -119,6 +120,20 @@ console.log(await new Response(readable).text());
 kwbox vsock listen -d 7000 -- /bin/sh -c 'read -r name; echo "hello $name"'
 ```
 
+`listen(port, accept)` is the other way round: a port of the page's that the guest's programs open streams to, as an `AF_VSOCK` stream to that port of the host (CID 2). It is how a guest without a network reaches something outside itself, through whatever the page relays its streams to:
+
+```js
+vm.listen(5000, async ({ readable, writable }) => {
+  await readable.pipeTo(somewhere.writable);   // what the guest's program sends
+});
+```
+
+```sh
+kwbox vsock open 0,1=5000 -- /bin/sh -c 'echo "hello from the guest"'
+```
+
+Each side of a stream waits for the other: the guest's program sends on as `readable` is read, and a write to `writable` takes as long as the guest needs to have room for it, so a stream that is piped keeps no more in the page than a buffer's worth.
+
 `serve()` makes the guest's ports addresses that a frame, a window or `fetch` can open: `port/8080/` of the service worker's scope is port 8080 of the guest.
 
 ```js
@@ -133,11 +148,15 @@ A service worker controls the addresses below its own, so the page has a script 
 importScripts("roomette/sw.js");
 ```
 
-The service worker sends each request as HTTP/1.1 over a stream of `connect`, one for each request, to the page that serves a guest. A page of the guest's that asks for root-relative addresses (`/app.js`) gets them from its port too. WebSockets do not go that way, because a service worker does not see them, and neither do cookies.
+The service worker sends each request as HTTP/1.1 over a stream of `connect`, one for each request, to the page that serves a guest. A page of the guest's that asks for root-relative addresses (`/app.js`) gets them from its port too, and a redirect to another port of the guest's `localhost` goes to that port's address.
+
+A service worker does not see WebSockets, so a page of the guest's has them another way: the service worker puts a script first into each HTML page that it serves for a window or a frame (`port/ws.js` of its scope), whose `WebSocket` opens an address of the guest's (the page's own host, or a port of `localhost`) as a stream to that port and speaks the protocol over it itself. The guest's server sees a client of its own `localhost`, as for the requests. A `WebSocket` to any other address is the browser's own.
+
+What does not go: cookies, which a service worker can neither read nor set, the WebSockets of a page's workers, and a page whose content security policy admits no script of its origin (one with a nonce is given the nonce).
 
 ## What a guest in a page does not have
 
-- A network: there is no `eth0`. The guest reaches nothing outside itself, and the page reaches the guest's ports as above.
+- A network: there is no `eth0`. The guest reaches nothing outside itself but what the page relays for it (`listen`), and the page reaches the guest's ports as above.
 - More than one CPU, shared directories, and the balloon that gives memory back to the host.
 - A terminal: the SDK gives the console's bytes and takes what is typed. A page shows them with a terminal emulator such as xterm.js; the example's draws plain text only.
 
@@ -147,4 +166,12 @@ The service worker sends each request as HTTP/1.1 over a stream of `connect`, on
 cd browser && node --test                       # the disks' store, against a file in memory
 go run ./examples/browser &
 node examples/browser/e2e.cjs                   # the example and the SDK in headless Chromium (Playwright)
+```
+
+The WebSockets of a guest's pages are checked with a server of the guest's, which the example puts into its initramfs:
+
+```sh
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /tmp/guest/wsecho ./examples/browser/wsecho
+go run ./examples/browser -files /tmp/guest &
+node examples/browser/e2e.cjs
 ```
