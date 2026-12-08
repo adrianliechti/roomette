@@ -754,6 +754,11 @@ func stp(load bool, float bool, r1, r2, base reg, off int32) uint32 {
 // program may not use it. Tests clear it for the fill without it.
 var zeroBlock = host.ZeroBlock()
 
+// What the benchmarks of memory.copy change, to time what the routine
+// does not do: copyBackward goes backward whenever either direction is
+// right, and copyBy16 leaves the steps of 64 bytes out.
+var copyBackward, copyBy16 bool
+
 // stubs says where each of them begins.
 type stubs struct {
 	resume  int   // the host enters here
@@ -883,11 +888,24 @@ func (m *machine) preamble(imports int) (s stubs) {
 	m.emit(0x8b1a0021) // add x1, x1, x26
 	// Forward unless the target begins inside the source: forward is the
 	// direction that the processor fetches ahead in.
-	m.emit(0xcb010010) // sub x16, x0, x1
-	m.emit(0xeb02021f) // cmp x16, x2
-	backward := m.jcc(ccLO)
-	m.emit(0xf101005f) // cmp x2, #64
-	short := m.jcc(ccLO)
+	var backward int
+	if copyBackward {
+		m.emit(0xcb000030) // sub x16, x1, x0
+		m.emit(0xeb02021f) // cmp x16, x2
+		backward = m.jcc(ccHS)
+	} else {
+		m.emit(0xcb010010) // sub x16, x0, x1
+		m.emit(0xeb02021f) // cmp x16, x2
+		backward = m.jcc(ccLO)
+	}
+	by64 := func() int {
+		if copyBy16 {
+			return m.jcc(always)
+		}
+		m.emit(0xf101005f) // cmp x2, #64
+		return m.jcc(ccLO)
+	}
+	short := by64()
 	loop := m.pos()
 	// Both pairs are loaded before either is stored: the target may
 	// begin less than 64 bytes below the source.
@@ -925,8 +943,7 @@ func (m *machine) preamble(imports int) (s stubs) {
 	m.bind(fix{backward, -1}, m.pos())
 	m.emit(0x8b020000) // add x0, x0, x2
 	m.emit(0x8b020021) // add x1, x1, x2
-	m.emit(0xf101005f) // cmp x2, #64
-	short = m.jcc(ccLO)
+	short = by64()
 	loop = m.pos()
 	m.emit(0xad7f0420) // ldp q0, q1, [x1, #-32]
 	m.emit(0xadfe0c22) // ldp q2, q3, [x1, #-64]!
