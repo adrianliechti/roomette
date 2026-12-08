@@ -69,7 +69,7 @@ const (
 
 // DefaultMax is how many bytes a directory keeps unless it is told
 // otherwise.
-const DefaultMax = 1 << 30
+const DefaultMax = 2 << 30 // 2 GiB
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 

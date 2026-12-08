@@ -29,8 +29,8 @@ type Cache struct {
 	max int64
 }
 
-// DefaultCacheMax is how many bytes a cache keeps unless NewCache is told
-// otherwise: when it holds more, what was used longest ago goes.
+// DefaultCacheMax, 2 GiB, is how many bytes a cache keeps unless NewCache
+// is told otherwise: when it holds more, what was used longest ago goes.
 const DefaultCacheMax = cache.DefaultMax
 
 // NewCache returns the cache in directory dir, which Run makes if there is
