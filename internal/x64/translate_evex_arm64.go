@@ -150,11 +150,14 @@ func (t *translator) memChunks(load bool, rs []uint32) {
 	op := uint32(0xad000000) // STP Q
 	if load {
 		op = 0xad400000
+		defer t.loadFence()
+	} else if len(rs) > 1 {
+		t.storeFence()
 	}
 	switch len(rs) {
 	case 1:
 		if load {
-			t.loadqx(rs[0], t.page, hOff)
+			t.asm.loadqx(rs[0], t.page, hOff)
 		} else {
 			t.storeqx(rs[0], t.page, hOff)
 		}
@@ -204,8 +207,7 @@ func (t *translator) evexSource(i *x.Inst, a x.Arg, size int, base uint32, align
 	var v evexVec
 	if i.Broadcast {
 		t.lookup(va, i.MemBytes, false, false)
-		t.rrr(opADD, true, hC, t.page, hOff)
-		t.emit(0x4d40c000 | uint32(bits.TrailingZeros(uint(i.MemBytes)))<<10 | hC<<5 | base) // LD1R
+		t.ld1r(uint32(bits.TrailingZeros(uint(i.MemBytes))), base)
 		v.mem = [4]uint32{base, base, base, base}
 	} else {
 		t.lookup(va, size, false, align)
@@ -1055,8 +1057,7 @@ func (t *translator) evexBroadcast(i *x.Inst) bool {
 			t.memChunks(true, []uint32{r, r + 1})
 			rs = [4]uint32{r, r + 1, r, r + 1}
 		default:
-			t.rrr(opADD, true, hC, t.page, hOff)
-			t.emit(0x4d40c000 | size<<10 | hC<<5 | r) // LD1R
+			t.ld1r(size, r)
 		}
 	default:
 		return false

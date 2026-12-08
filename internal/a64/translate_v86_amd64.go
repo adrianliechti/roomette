@@ -55,6 +55,13 @@ func (t *translator) v86(inst uint32) (ok, end, done bool) {
 				t.late = append(t.late, late{kind: lateStep, at: t.jcc(ccNE), k: t.n, pc: t.pc})
 			}
 			ok = t.memV86(w, m, lates)
+			if ok && t.e.shared && inst>>22&3 == 0 {
+				// STLUR among several CPUs: as STLR, in memory before
+				// a load that acquires after it reads. LDAPUR is a
+				// plain load, as on this host every load acquires.
+				t.flags = false
+				t.raw(0xf0, 0x83, 0x0c, 0x24, 0x00) // lock or dword [rsp], 0
+			}
 		}
 	case inst == 0xd500401f: // cfinv: the host's carry is its inverse
 		if ok = isa&isaFlagM != 0; ok {

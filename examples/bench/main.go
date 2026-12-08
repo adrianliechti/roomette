@@ -8,6 +8,7 @@
 //	go run ./examples/bench cpu                  # only the workloads of one group
 //	go run ./examples/bench loop sha256          # or those of these names
 //	go run ./examples/bench -sync ordered disk   # with another Disk.Sync mode
+//	go run ./examples/bench -overlay disk        # with the disks overlays of the files
 //	go run ./examples/bench -busybox bb-amd64 cpu  # with another busybox
 //	go run ./examples/bench -memory 512 cpu      # with 512 MiB of guest memory
 //	go run ./examples/bench -kernel bundle/roomette32.wasm  # with another kernel
@@ -18,7 +19,8 @@
 // -busybox they run on a static busybox from the host instead, shell
 // included: one for x86-64 times the bundle's other guest CPU.
 //
-// The disk workloads use two temporary files below os.TempDir. The memory
+// The disk workloads use two temporary files below os.TempDir; with
+// -overlay the guest writes to deltas over them instead. The memory
 // workloads need more than 2 GiB of guest memory (-memory, 3 GiB if not
 // given): the copy in tmpfs, which gets half of it, holds two files of
 // 512 MiB. So do the reclaim workloads, which fill a gibibyte of the
@@ -196,6 +198,7 @@ func main() {
 	path := flag.String("kernel", "", "a kernel bundle to boot, instead of the embedded one")
 	cpus := flag.Int("cpus", 1, fmt.Sprintf("guest CPUs, from 1 to %d", roomette.MaxCPUs))
 	simd := flag.String("simd", "", "a directory of the programs that simd/build.sh makes, for the simd group")
+	overlay := flag.Bool("overlay", false, "make the disks overlays of their files, with deltas of their own")
 	flag.Parse()
 	mode, ok := modes[*name]
 	if !ok {
@@ -205,12 +208,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := run(flag.Args(), kernel, mode, *busybox, *simd, *memory<<20, *cpus); err != nil {
+	if err := run(flag.Args(), kernel, mode, *busybox, *simd, *memory<<20, *cpus, *overlay); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox, simd string, memory int64, cpus int) error {
+func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox, simd string, memory int64, cpus int, overlay bool) error {
 	files := map[string][]byte{}
 	shell := "/bin/busybox"
 	if busybox != "" {
@@ -299,6 +302,21 @@ func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox, simd s
 	}
 	defer data.File.Close()
 	data.Sync = mode
+	if overlay {
+		for i, d := range []*roomette.Disk{&raw, &data} {
+			delta, err := os.Create(filepath.Join(dir, fmt.Sprintf("delta%d", i)))
+			if err != nil {
+				return err
+			}
+			defer delta.Close()
+			base := roomette.OverlayBase{Image: d.File, Size: d.Size, ID: d.File.Name()}
+			o, err := roomette.NewOverlay(delta, base, d.Size)
+			if err != nil {
+				return err
+			}
+			*d = roomette.Disk{Overlay: o, Sync: mode}
+		}
+	}
 
 	files["init"] = []byte(strings.NewReplacer(vars...).Replace(script.String()))
 	input, answer := io.Pipe()

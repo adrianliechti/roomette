@@ -78,17 +78,6 @@ func (t *translator) clearUpper(n uint32) {
 	t.upper(false, vY7, n)
 }
 
-// pairq loads or stores two vectors at the host's address of the bytes
-// that lookup found.
-func (t *translator) pairq(load bool, v1, v2 uint32) {
-	t.rrr(opADD, true, hC, t.page, hOff)
-	op := uint32(0xad000000)
-	if load {
-		op = 0xad400000
-	}
-	t.emit(op | v2<<10 | hC<<5 | v1)
-}
-
 // vexOperand makes vector operand a, of size bytes if it is memory, ready
 // to be read: it returns the registers that have its lower half and, for
 // an instruction of 256 bits, its upper half, loaded into lo and hi where
@@ -867,7 +856,9 @@ func (t *translator) vexShiftCount(i *x.Inst, op x.Op) bool {
 // their bytes in one page, or the interpreter makes them: then no byte
 // that the mask leaves out can fault. A load takes all of them and keeps
 // what the mask says; a store writes back what is there but where the mask
-// says, which no other task can see in between on one processor.
+// says, which no other task can see in between on one processor. Among
+// several CPUs another one may store there meanwhile, and the interpreter
+// makes the store.
 func (t *translator) vexMasked(i *x.Inst) bool {
 	a := i.Args
 	size := uint32(2)
@@ -878,6 +869,9 @@ func (t *translator) vexMasked(i *x.Inst) bool {
 	n := i.MemBytes
 	wide := n == 32
 	m, store := a[0].(x.Mem)
+	if store && t.e.c.shared {
+		return false
+	}
 	if !store {
 		m = a[2].(x.Mem)
 	}
@@ -1078,11 +1072,12 @@ func (t *translator) vexMinPos(i *x.Inst) bool {
 
 // maskStoreBytes translates both encodings of MASKMOVDQU. Once the table
 // has all sixteen bytes in one writable page, BIT merges the selected
-// source bytes with the bytes already at the destination.
+// source bytes with the bytes already at the destination: on one CPU,
+// which is the only one that stores there meanwhile (vexMasked).
 func (t *translator) maskStoreBytes(i *x.Inst) bool {
 	v, _, ok := vecOf(i.Args[0])
 	mk, _, ok2 := vecOf(i.Args[1])
-	if !ok || !ok2 {
+	if !ok || !ok2 || t.e.c.shared {
 		return false
 	}
 	va, ok := t.address(maskStoreAddress(i), hA)
@@ -1320,8 +1315,7 @@ func (t *translator) vexBroadcast(i *x.Inst) bool {
 		if size == 4 {
 			t.loadqx(vY0, t.page, hOff)
 		} else {
-			t.rrr(opADD, true, hC, t.page, hOff)
-			t.emit(0x4d40c000 | size<<10 | hC<<5 | vY0) // LD1R
+			t.ld1r(size, vY0)
 		}
 	}
 	t.frame()

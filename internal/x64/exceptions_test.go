@@ -393,7 +393,7 @@ func benchmarkSSE(b *testing.B, single bool, values [16]float64) {
 	defer c.Close()
 	copy(m.page[0][:], code)
 	r.rip, r.mxcsr = 0, masked
-	for i := range r.zmm {
+	for i := range values {
 		for j := 0; j < 16; j += 8 {
 			if single {
 				f := math.Float32bits(float32(values[i]))

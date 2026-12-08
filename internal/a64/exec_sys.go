@@ -1,5 +1,7 @@
 package a64
 
+import "github.com/adrianliechti/roomette/internal/host"
+
 // branchSystem runs the branches, the exception-generating instructions
 // and the system instructions.
 func (s *Interpreter) branchSystem(i uint32) bool {
@@ -95,7 +97,11 @@ func (s *Interpreter) system(i uint32) bool {
 		switch op2 {
 		case 2: // CLREX
 			s.ClearReservation()
-		case 4, 5, 6: // DSB, DMB, ISB: nothing to wait for on one CPU
+		case 4, 5: // DSB, DMB: nothing to wait for on one CPU
+			if s.shared {
+				host.Fence()
+			}
+		case 6: // ISB
 		case 7: // SB
 			return crm == 0 && s.has(isaSB)
 		default:

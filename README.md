@@ -69,7 +69,7 @@ hello from Linux 7.3.8+ aarch64
 | `Sockets` | The guest's `AF_VSOCK` sockets, from `vsock.New`: streams between guest programs and this process with no network between them. See [Sockets](#sockets). |
 | `Shares` | File systems of the host, such as a directory, that the guest mounts with `mount -t virtiofs`. See [Shared directories](#shared-directories). |
 | `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 128 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory, on Linux in huge pages of 2 MiB where the system has them free (which makes a guest that fills its memory a fifth faster), and those that it frees go back to the host within seconds. When the host's own memory runs short, it takes back what else the guest can spare, mostly its page cache, and the guest takes memory again as it needs it: below a tenth of the system's memory free on Linux, counting the limit of the process's cgroup and the page cache that the system can drop, the system's warning on macOS, and below a tenth of physical memory on Windows. The kernel touches about 1.6 % of them when it boots, for its record of every page: 2 GiB and a second for a guest of 128 GiB. |
-| `CPUs` | How many CPUs the guest has, from 1 to 16. 0 means 1. Each one is a thread of the host, and guest programs run on all of them at once. See [the limitations](#limitations) for what takes turns instead. |
+| `CPUs` | How many CPUs the guest has, from 1 to 16. 0 means 1. Each one is a thread of the host, and guest programs run on all of them at once: x86-64 programs on ARM64 hosts too, in x86-64's order of memory accesses (`ROOMETTE_X64_ORDER`). See [the limitations](#limitations) for what takes turns instead. |
 
 There are three places to hook into the boot:
 
@@ -290,7 +290,23 @@ The Debian example uses the `debian.erofs.zst` image that [mola](https://github.
 
 The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskTemplate(kernel)` extracts it, and `Seed` makes a file that disk: a sparse file of 4 GiB, or as long as the file was if that is longer, which on Windows `Seed` marks sparse. With that disk attached, changes to the Debian root survive a reboot. Only one guest may use a data disk at a time.
 
-`Disk.Sync` selects what a guest flush, such as `fsync`, does to the backing file. Data the guest wrote survives the guest and the process in every mode.
+An overlay is a writable disk over a read-only image: it reads as the image until the guest writes, and what the guest writes goes to a file of its own, the delta. Guests that start from the same disk each get an overlay of one image, which none of them changes, instead of a copy of it:
+
+```go
+image, err := os.Open("root.img") // or a zdisk.Image
+delta, err := os.Create("changes")
+base := roomette.OverlayBase{Image: image, Size: imageSize, ID: digest}
+overlay, err := roomette.NewOverlay(delta, base, 64<<30) // a disk of 64 GiB
+disk := roomette.Disk{Overlay: overlay}
+```
+
+`OpenOverlay(delta, base)` opens a delta again, with what the guests wrote to it, over the image it was made over: it compares the image's size, the ID and a checksum of 16 of its blocks with those it was made with, and returns `ErrOverlayBase` for another image. A disk that is larger than its image reads as zeros past the image's end, and a file system there can grow into it.
+
+The delta is a sparse file: a header, a map with a bit for each block of 4 KiB, and the blocks that the guest wrote, each where it is on the disk. It takes space only for those blocks, a block that the guest writes again is written in place, and a discard frees the block and marks it, so that it reads as zeros and not as the image. There is no table of where blocks are, as in qcow2: the host's file system keeps it, as it does for a data disk. The first write of part of a block also reads the rest of the block from the image. Requests for different blocks are served at the same time, from every queue. The map takes 32 KiB of memory for each GiB of the disk, and a flush writes the blocks first and then the parts of the map that changed, so that with `SyncFull` and `SyncOrdered` each block reads after a power failure as the guest last flushed it or as it wrote it since. `Run` flushes an overlay when the guest stops; what the guest wrote since its last flush is lost if the process is killed while the guest runs. Only one guest may use a delta at a time, and the image must not change.
+
+In the disk workloads of the bench example, `go run ./examples/bench -overlay disk` beside `go run ./examples/bench disk`, overlays of the two files took as long as the files themselves, within the noise of a shared host, except for flushes that change the map: writing and flushing 200 small ext4 files one at a time took 0.31 s instead of 0.24 s.
+
+`Disk.Sync` selects what a guest flush, such as `fsync`, does to the backing file. Data the guest wrote to a file survives the guest and the process in every mode.
 
 | Mode | After a power failure or host crash |
 | --- | --- |
@@ -317,7 +333,7 @@ A disk is a standard virtio-blk device with a queue for each guest CPU. Each dis
 ### Where the code is
 
 ```
-roomette            Run and its configuration; the disks (blk.go), the network (net.go, with dns.go, dhcp.go and forward.go), the balloon, entropy (rng.go)
+roomette            Run and its configuration; the disks (blk.go, overlay.go), the network (net.go, with dns.go, dhcp.go and forward.go), the balloon, entropy (rng.go)
 vsock/              the guest's AF_VSOCK sockets: the virtio-vsock device, listeners and streams
 virtiofs/           shares: the virtio-fs device, its FUSE server, and a directory of the host
 zdisk/              a disk image kept compressed on the host; cmd/zdisk compresses one
@@ -357,6 +373,8 @@ Linux hands the user register frame, page tables and an instruction budget to th
 - Self-modifying and JIT-compiled code works. After the first store into a page with translated code, the guest writes freely; the next time code runs from that page, only the blocks whose bytes changed are retranslated. `ic ivau` and the kernel's own code writes trigger the same check.
 - A block of AArch64 code looks for a pending interrupt when it starts. A block of x86-64 code does so in a guest with several CPUs, whose CPUs interrupt each other; with one CPU, interrupts are raised between runs of translated code.
 - With several CPUs each has translators and code of its own, and all run at once. Guest atomic instructions, exclusive pairs and LOCK prefixes are the host's, and so are the barriers. Each page of guest memory has a word that says which CPUs run code from it unchecked and which store into it unseen, and no CPU waits for another. A store into a page whose code other CPUs run is the interpreter's, which tells them afterwards if it changed bytes that a CPU made code from: each then looks, before it starts another block, whether code of its own changed, and goes on as it was if none did. A CPU that keeps storing into such a page has its translated code store freely after a while, and the others then compare each block with the page every time before they run the block, until it stores through its translator again.
+- An ARM64 processor lets one core's loads and stores pass each other as other cores see them, but for barriers and the accesses that acquire or release. An x86-64 processor keeps them in order, but for a load that passes a store before it to another place (total store order), and x86-64 code that hands data to another thread with plain stores and loads counts on that: a spin lock that a MOV releases, a sequence lock, a lock-free queue. Translated x86-64 code on several CPUs of an ARM64 host keeps that order (`ROOMETTE_X64_ORDER=tso`, the default). A load of a general register is LDAPR, or LDAR on a processor without ARMv8.3's LRCPC, and a store is STLR. Those need an address aligned to the access's size, or with ARMv8.4's LSE2 one within 16 aligned bytes, so an access that is not is a plain one out of line, with a barrier after a load or before a store; the processor makes that atomic within 16 aligned bytes with LSE2, and x86-64 within a cache line. A load of a vector register is followed by `DMB ISHLD` and a store of one follows `DMB ISHST`, and repeated MOVS and STOS have `DMB ISH` before and after. LOCK-prefixed instructions and XCHG are ARMv8.1's atomics that both acquire and release, which are full barriers, as Linux counts on for its own; a LOCK CMPXCHG that fails has a `DMB ISH` after it, MFENCE is one, and LFENCE and SFENCE need nothing more. The interpreter fences each instruction that touches memory, and every entry into translated code and exit from it is a full barrier. It makes the code larger than `relaxed` does: 30 % for an x86-64 busybox's `sort`, `gzip` and `sha256sum` on two CPUs, from 49.1 to 63.8 bytes an instruction (`ROOMETTE_NATIVE_STATS=1`), and for the random programs of the differential tests 21 % for general registers and 12 % for AVX. What it costs in time depends on the processor; a guest with one CPU pays none of it.
+- AArch64 code keeps its own order on either host. On x86-64 its loads that acquire and stores that release are the host's plain ones, which x86-64 keeps in order, but among several CPUs STLR is an XCHG and STLUR a store and a locked OR, so that a load that acquires after one waits for it, and DMB and DSB are a locked OR. On ARM64 they are the host's own, but for LDAPUR and STLUR, which have barriers. The interpreters of both architectures fence the guest's barriers among several CPUs.
 
 **AArch64 on ARM64 hosts** copies most register-only instructions as written. The guest has eight more general registers than the host can spare, so x11–x18, the ones code uses least, live in memory. Flags, floating point and AdvSIMD run on the processor with the guest's FPCR; floating-point extensions up to ARMv8.7 are copied where the processor has them.
 
@@ -381,6 +399,7 @@ Both CPUs are checked against real hardware:
 - Random differential tests compare both translators with the interpreter, and random programs with the hardware.
 - `TestCPULevels` runs a program built for each CPU level and compares its output with what an AMD EPYC, an Intel Xeon and an Apple M4 printed.
 - `TestNative` compares an interpreted boot with a translated one.
+- Litmus tests check the order of memory accesses among CPUs that run at once: outcomes that the order forbids must never come out, and a test that sees one fails with what came out and how often. `TestLitmus` in `internal/x64` runs MP, LB, SB, IRIW, 2+2W, S and message passing through vectors and through REP STOSB and MOVSB as x86-64 code on 2 or 4 CPUs over one memory, translated and interpreted. `TestOrderedAccesses` and `TestOrderedEVEX` go through the code that random programs and the EVEX cases translate to, and check that every access to guest memory has its ordering. `TestGuestLitmus` runs [`testdata/litmus.c`](testdata/litmus.c), built for both architectures, with a sequence lock and a lock-free queue as well, on 2 and 4 guest CPUs. Only ARM64 hardware can show what a weaker order lets out: QEMU on an x86-64 host keeps x86-64's order (and does not keep an AArch64 STLR before a later LDAR, which fails the AArch64 build's `SB+STLR+LDAR` there). See [Development](#development) for how to run them.
 
 ## Environment variables
 
@@ -389,6 +408,7 @@ Both CPUs are checked against real hardware:
 | `ROOMETTE_NATIVE=0` | Run all guest user code in the Go interpreters. |
 | `ROOMETTE_X64_NATIVE=0` | Interpret x86-64 code while still translating AArch64 code. |
 | `ROOMETTE_X64_LEVEL=v3`, `v4` | Offer x86-64 guests x86-64-v3, or x86-64-v4 as well, whatever the host has. Unset, they get x86-64-v4 where the host's processor has AVX-512 and x86-64-v3 elsewhere. `Run` fails for another value. |
+| `ROOMETTE_X64_ORDER=tso`, `scalar`, `relaxed`, `turns` | How x86-64 code on several CPUs of an ARM64 host orders its memory accesses. `tso`, the default, keeps x86-64's order. `scalar` keeps it for general registers and leaves the loads and stores of vector registers and of repeated MOVS and STOS without barriers, as FEX-Emu does by default: a program whose threads hand each other data through vectors may then see it out of order. `relaxed` orders only LOCK-prefixed instructions, XCHG and the fences, which breaks programs that release a lock with a plain store, and is there to measure. `turns` has a guest's CPUs take turns at x86-64 code on any host, which orders everything. `Run` fails for another value. |
 | `ROOMETTE_NATIVE_CODE=<MiB>` | Code cache size. The defaults are 96 MiB for AArch64 guests, and for x86-64 guests 120 MiB on ARM64 hosts and 256 MiB on x86-64 hosts. The x86-64 cache is mapped when the first x86-64 program runs. |
 | `ROOMETTE_NATIVE_STATS=1` | Print what was translated and handed back, by instruction kind (`2`: by instruction), and time the run: translated code, translation, the kernel and each host call, with per-disk I/O. On macOS trust these over a CPU profile, which overcounts code that enters the kernel often. |
 | `ROOMETTE_PERF_MAP=1` | Name the code that the process makes in `/tmp/perf-<pid>.map`, for `perf report` and other profilers that read such maps (samply, for one): the kernel's functions as `kernel:<name>`, and each block of translated code as `arm64:<address>` or `x86-64:<address>`, by the guest's address of its first instruction. It slows translation down: a block is a line of the file. |
@@ -401,7 +421,7 @@ The kernel command line takes `kw.isa=` and `kw.x86isa=` to offer guests fewer f
 
 - macOS on ARM64 and Linux on x86-64 are tested. Linux on ARM64 passes its tests inside a guest, where it boots a guest of its own. The Windows builds and macOS on x86-64 compile but have never run.
 - On Windows all of a guest's memory counts against what the system can commit from the moment the guest starts, touched or not, so a guest cannot have more memory than the host has in RAM and page file together.
-- With one CPU, the default, all guest threads share it. With several (`Config.CPUs`), guest code runs on all of them at once, with three exceptions that take turns instead: x86-64 code on ARM64 hosts, whose processors order the memory accesses of several cores less strictly than x86-64 code may assume; a guest that runs on the interpreters alone (`ROOMETTE_NATIVE=0`); and a build with Go's race detector. Atomic operations on 16 bytes, or on operands that are misaligned or span two pages, stop the other CPUs for one instruction. On ARM64 hosts a guest with several CPUs runs LOCK-prefixed x86-64 instructions in the interpreter, except ADD, SUB, AND, OR, XOR, INC, DEC, NOT, XCHG, XADD, CMPXCHG, and BTS, BTR and BTC of a constant bit, on an operand aligned to its size, which translated code does with the host's atomic instructions (ARMv8.1 LSE). A thread that writes code into a page while threads on other CPUs run code from the same page, as a JIT compiler's may, stores through the interpreter, far slower than translated code does, and leaves the others alone unless it changes code of theirs. If it keeps storing, it stores freely after a while and their code from that page runs slower instead: each block is compared with the page before each run, and no block leads straight to another.
+- With one CPU, the default, all guest threads share it. With several (`Config.CPUs`), guest code runs on all of them at once, with two exceptions that take turns instead: a guest that runs on the interpreters alone (`ROOMETTE_NATIVE=0`), and a build with Go's race detector. x86-64 code on ARM64 hosts keeps x86-64's order of memory accesses there with barriers and ordered accesses, which a guest with one CPU does without; `ROOMETTE_X64_ORDER=turns` has it take turns as it did before. Its masked stores (VMASKMOV, VPMASKMOV, MASKMOVDQU, and AVX-512's with an opmask) are the interpreter's then, as translated code would write back the bytes that the mask leaves out over what another CPU stored there. Atomic operations on 16 bytes, or on operands that are misaligned or span two pages, stop the other CPUs for one instruction. On ARM64 hosts a guest with several CPUs runs LOCK-prefixed x86-64 instructions in the interpreter, except ADD, SUB, AND, OR, XOR, INC, DEC, NOT, XCHG, XADD, CMPXCHG, and BTS, BTR and BTC of a constant bit, on an operand aligned to its size, which translated code does with the host's atomic instructions (ARMv8.1 LSE). A thread that writes code into a page while threads on other CPUs run code from the same page, as a JIT compiler's may, stores through the interpreter, far slower than translated code does, and leaves the others alone unless it changes code of theirs. If it keeps storing, it stores freely after a while and their code from that page runs slower instead: each block is compared with the page before each run, and no block leads straight to another.
 - A Java virtual machine, which compiles while it runs, is the slowest workload: its interpreter goes through the block-entry cache for every bytecode. `-XX:TieredStopAtLevel=1` shortens its start.
 - x87, MMX, system calls and string instructions other than repeated MOVS and STOS run in the x86-64 interpreter. On x86-64 hosts so do AVX gathers and masked moves; on ARM64 hosts signed divisions whose dividend has an upper half, VCVTPS2PH, VDPPS, VDPPD, horizontal sums and the approximations.
 - A guest offered fewer features than the bundle has (`kw.x86isa`) runs its x86-64 code on the interpreter alone. With `kw.isa`, one that lacks a floating-point extension or one of the eight ARMv8.0 optional extensions runs its AArch64 code on the interpreter alone; the others can be turned off one by one.
@@ -443,12 +463,30 @@ WT_COVERAGE=1 go test -run WasmCoverage -v ./internal/a64/wasm ./internal/x64/wa
 go test -run '^$' -bench WasmTranslate ./internal/a64/wasm ./internal/x64/wasm
 ```
 
+The litmus tests are ordinary tests, and need an ARM64 host, Linux or an Apple silicon Mac, to mean much. `ROOMETTE_LITMUS` is how many rounds each test runs, 4,000 by default (500 with `-short`) and 3,000 in the guest; more makes a stress test. `TestLitmusRelaxed` runs the translator's tests with `ROOMETTE_X64_ORDER`'s `relaxed` and `scalar` and fails on nothing: on hardware it should log some forbidden outcomes, which shows that the tests can see them.
+
+```sh
+go test -run 'TestLitmus|TestOrdered|TestOrderCheck' -v ./internal/x64
+go test -run TestGuestLitmus -v .
+ROOMETTE_LITMUS=200000 go test -run 'TestLitmus$' -v ./internal/x64
+ROOMETTE_LITMUS=100000 go test -run TestGuestLitmus -v -timeout 2h .
+```
+
 To run an x86-64 program, for example the Go assembler built as a static x86-64-v2 executable:
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v2 go build -o /tmp/amd64-asm cmd/asm
 go run ./examples/amd64 /tmp/amd64-asm -V
 ```
+
+### Continuous integration
+
+GitHub Actions runs two workflows on four of GitHub's hosted runners: Linux on x86-64 (`ubuntu-24.04`) and on ARM64 (`ubuntu-24.04-arm`), Windows on x86-64 (`windows-2025`) and macOS on x86-64 (`macos-15-intel`). Neither runs for a change of Markdown or the license alone, and either can be run by hand.
+
+- [CI](.github/workflows/ci.yml), for pull requests each time they change and for pushes to main, vets and builds, boots an ARM64 guest and runs an x86-64 program in one, then runs `go test -short ./...` and `go test ./...` on each host. Its Compatibility job puts the hosts' results side by side, with what each failure printed, why tests were skipped and how long each package took, and compares them with the last run on main: a test that fails where it passed before is annotated on the run.
+- [Bench](.github/workflows/bench.yml), for pushes to main and for pull requests with the label `bench`, times the commit against the one before it on each host: the workloads of [examples/bench](examples/bench) in ARM64 guests, in x86-64 guests on Ubuntu's static busybox, with four CPUs and with the simd programs, and the Go benchmarks of `internal/kernel`, `internal/x64`, `internal/a64` and `zdisk`. Hosted runners differ from one another by more than most regressions, so both commits run in turns on the same runner, six times each, and benchstat compares them; the summary lists the changes of 10 % or more with p < 0.01, and slowdowns are annotated as warnings. `tools/ci/bench.sh BASE HEAD OUT [PROGRAMS]` does the same on any host with two checkouts, and `sh tools/ci/programs.sh PROGRAMS` builds the guest programs with Docker.
+
+[tools/ci](tools/ci/main.go) turns `go test -json` and the timings into the summaries.
 
 ## Acknowledgements
 

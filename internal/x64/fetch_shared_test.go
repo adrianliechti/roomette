@@ -14,8 +14,10 @@ import (
 // not leave it with an instruction that the bytes are not.
 func TestFetchWhileAnotherCPUStores(t *testing.T) {
 	c, m, r := testCPU(t)
-	copy(m.page[0][:], []byte{0xb8, 0, 0, 0, 0, 0xf4}) // mov eax, imm32; hlt
-	imm := (*uint32)(unsafe.Pointer(&m.page[0][1]))
+	// The constant aligned to four bytes: an ARM64 processor without
+	// FEAT_LSE2 takes an alignment fault for an atomic store that is not.
+	copy(m.page[0][3:], []byte{0xb8, 0, 0, 0, 0, 0xf4}) // mov eax, imm32; hlt
+	imm := (*uint32)(unsafe.Pointer(&m.page[0][4]))
 	var stop atomic.Bool
 	done := make(chan struct{})
 	go func() {
@@ -37,7 +39,7 @@ func TestFetchWhileAnotherCPUStores(t *testing.T) {
 	}()
 	for range 400000 {
 		before := atomic.LoadUint32(imm)
-		r.rip = 0
+		r.rip = 3
 		ev := run(c, 16)
 		if after := atomic.LoadUint32(imm); ev != gpf || before == after && r.gpr[0] != uint64(after) {
 			stop.Store(true)

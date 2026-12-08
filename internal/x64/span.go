@@ -51,6 +51,10 @@ func (e *engine) span(d *exitDesc) (next uint64, ok bool) {
 		return 0, false
 	}
 	first = first[va&0xfff:]
+	// One access as translated code would make it (order.go): after those
+	// before it and before those after it.
+	e.c.fence()
+	defer e.c.fence()
 	var buf [64]byte
 	b := buf[:n]
 	reg := int(f >> 8 & 31)
