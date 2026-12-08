@@ -5,11 +5,12 @@
 //
 // Each QUERY COMMAND pair is a case: the command, such as one of a program
 // that -files put in the initramfs, in the page of that query, such as
-// '?jit=0' or '?jit=timed'. Each query's page boots once, and every round
-// runs each case once, one at a time, so that the cases share the machine
-// alike. The time of a case is from typing its command to seeing what it
-// prints after it, so it includes the shell's. ROOMETTE_URL is the server's
-// address, http://127.0.0.1:8080/ if not set.
+// '?jit=0' or '?jit=timed' ('&data=0' leaves the page's disk out). Each
+// query's page boots once, and every round runs each case once, one at a
+// time, so that the cases share the machine alike. The time of a case is
+// from typing its command to seeing what it prints after it, so it
+// includes the shell's. ROOMETTE_URL is the server's address,
+// http://127.0.0.1:8080/ if not set.
 //
 // It prints what each command printed in the first round, each case's
 // least and median time, and then the translators' statistics of each page.
