@@ -99,8 +99,10 @@ type Config struct {
 	// More than one take a kernel that is built for several, as Bundle
 	// is. Each CPU is a thread of the host, and the kernel and the guest's
 	// programs run on all of them at once. The programs take turns
-	// instead where the host has no translator for them, and those for
-	// x86-64 do on an ARM64 host.
+	// instead where the host has no translator for them. Those for x86-64
+	// keep x86-64's order of memory accesses on an ARM64 host, whose
+	// processors keep less of it, with ordered accesses and barriers
+	// (ROOMETTE_X64_ORDER).
 	CPUs int
 }
 
