@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"sort"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -253,13 +252,6 @@ func (p *userProc) syscall() {
 		p.unknown[n]++
 		ret(enosys)
 	}
-}
-
-// threadTime is the processor time of the calling thread.
-func threadTime() time.Duration {
-	var ru syscall.Rusage
-	syscall.Getrusage(1, &ru) // RUSAGE_THREAD
-	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
 }
 
 // run runs the program until it exits, through the engine if translate,
