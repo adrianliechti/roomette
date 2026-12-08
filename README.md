@@ -447,6 +447,15 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v2 go build -o /tmp/amd64-asm cmd/
 go run ./examples/amd64 /tmp/amd64-asm -V
 ```
 
+### Continuous integration
+
+GitHub Actions runs two workflows on every push, and on pull requests from forks, on four of GitHub's hosted runners: Linux on x86-64 (`ubuntu-24.04`) and on ARM64 (`ubuntu-24.04-arm`), Windows on x86-64 (`windows-2025`) and macOS on x86-64 (`macos-15-intel`).
+
+- [CI](.github/workflows/ci.yml) vets and builds, boots an ARM64 guest and runs an x86-64 program in one, then runs `go test -short ./...` and `go test ./...` on each host. Its Compatibility job puts the hosts' results side by side, with what each failure printed, why tests were skipped and how long each package took, and compares them with the last run on main: a test that fails where it passed before is annotated on the run.
+- [Bench](.github/workflows/bench.yml) times the commit against the one before it on each host: the workloads of [examples/bench](examples/bench) in ARM64 guests, in x86-64 guests on Ubuntu's static busybox, with four CPUs and with the simd programs, and the Go benchmarks of `internal/kernel`, `internal/x64`, `internal/a64` and `zdisk`. Hosted runners differ from one another by more than most regressions, so both commits run in turns on the same runner, six times each, and benchstat compares them; the summary lists the changes of 10 % or more that are significant, and slowdowns are annotated as warnings. `tools/ci/bench.sh BASE HEAD OUT [PROGRAMS]` does the same on any host with two checkouts, and `sh tools/ci/programs.sh PROGRAMS` builds the guest programs with Docker.
+
+[tools/ci](tools/ci/main.go) turns `go test -json` and the timings into the summaries.
+
 ## Acknowledgements
 
 Roomette was inspired by [unkernel](https://github.com/pithings/unkernel), which showed that Linux could boot as WebAssembly and run unmodified ARM64 programs. Thank you to Pooya Parsa and the unkernel contributors. Roomette's Linux port grew from theirs: many of the patches in [tools/kernel/patches/linux](tools/kernel/patches/linux) come from unkernel and keep their authors' notices. Roomette's boot scripts and AArch64 interpreter began from unkernel's and have since been rewritten.
