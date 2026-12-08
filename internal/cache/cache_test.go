@@ -349,7 +349,10 @@ func exercise(root string, w int) error {
 		if b := d.Load("kernel", []byte{byte(k)}); b != nil && !whole(b, k) {
 			return fmt.Errorf("writer %d: key %d has %d bytes that are no writer's", w, k, len(b))
 		}
-		if err := d.Store("kernel", []byte{byte(k)}, payload(w, k)); err != nil {
+		// On Windows a file that another has open can be neither
+		// replaced nor removed: a Store fails then, and the entry stays
+		// another writer's whole.
+		if err := d.Store("kernel", []byte{byte(k)}, payload(w, k)); err != nil && runtime.GOOS != "windows" {
 			return fmt.Errorf("writer %d: %v", w, err)
 		}
 	}
