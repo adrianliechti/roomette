@@ -43,7 +43,7 @@ enum {
 #define SOCK_DGRAM 2
 #define SOCK_RAW 3
 #define SOL_SOCKET 1
-#define SO_MARK 36
+#define SO_PRIORITY 12
 #define NETLINK_SOCK_DIAG 4
 #define SOCK_DIAG_BY_FAMILY 20
 #define NLMSG_ERROR 2
@@ -65,10 +65,13 @@ enum {
  * loopbackReport and loopbackRelay of roomette's loopback.go. */
 #define LOOPBACK_REPORT 0x6b770001u
 #define LOOPBACK_RELAY 0x6b770002u
-/* The mark of the relays' sockets, which the kernel's programs leave alone
- * (MARK of loopback.bpf.c): a connection that the host brings here is not
- * sent back to the host when the guest's program is gone. */
-#define KWBOX_MARK 0x6b77626fu
+/* The priority of the relays' sockets, which the kernel's programs leave
+ * alone (PRIORITY of loopback.bpf.c): a connection that the host brings
+ * here is not sent back to the host when the guest's program is gone. A
+ * priority and not a mark (SO_MARK), which rule sets match: kube-proxy
+ * masquerades what has the bit 0x4000, which "kwbo" has, and then drops it
+ * as a stranger to the loopback. Nothing on the loopback reads a priority. */
+#define KWBOX_PRIORITY 0x6b77626fu
 /* The first of the ports that the kernel gives to sockets that ask for
  * none (net.ipv4.ip_local_port_range). */
 #define EPHEMERAL 32768
@@ -371,12 +374,12 @@ static i64 local(int type, int v6, u32 port)
 		u32 scope;
 	} to6 = {AF_INET6, (unsigned short)(port >> 8 | port << 8), 0, {[15] = 1}, 0};
 	struct sockaddr_in to4 = {AF_INET, (unsigned short)(port >> 8 | port << 8), {127, 0, 0, 1}, {0}};
-	u32 mark = KWBOX_MARK;
+	u32 priority = KWBOX_PRIORITY;
 	i64 fd = sys(SYS_socket, v6 ? AF_INET6 : AF_INET, type | SOCK_CLOEXEC, 0, 0), r;
 
 	if (fd < 0)
 		return fd;
-	r = sys5(SYS_setsockopt, fd, SOL_SOCKET, SO_MARK, (i64)&mark, sizeof(mark));
+	r = sys5(SYS_setsockopt, fd, SOL_SOCKET, SO_PRIORITY, (i64)&priority, sizeof(priority));
 	if (r == 0)
 		r = v6 ? sys(SYS_connect, fd, (i64)&to6, sizeof(to6), 0) : sys(SYS_connect, fd, (i64)&to4, sizeof(to4), 0);
 	if (r < 0) {
