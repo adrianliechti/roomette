@@ -1,6 +1,7 @@
 package virtiofs
 
 import (
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -61,5 +62,128 @@ func TestDirProtectedEntries(t *testing.T) {
 	}
 	if _, err := d.Stat("NTUSER.DAT"); err != nil {
 		t.Errorf("the file that another program holds: %v", err)
+	}
+}
+
+// NTFS keeps the owners and modes that the guest gives files, in the
+// extended attributes that WSL keeps them in: another Dir of the directory
+// has them. The host's files have the modes of a umask of 022.
+func TestDirModesKept(t *testing.T) {
+	d, path := newDir(t)
+	if err := os.WriteFile(filepath.Join(path, "host"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "read-only"), nil, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(path, "host-dir"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	f, err := d.Create("file", WriteOnly, 0o750, Owner{UID: 7, GID: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := d.Mkdir("dir", 0o700, Owner{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Mknod("fifo", ModeFIFO|0o600, 0, Owner{UID: 5, GID: 5}); err != nil {
+		t.Fatal(err)
+	}
+	setuid := uint32(0o4755)
+	if err := d.SetAttr("host", nil, SetAttr{Mode: &setuid}); err != nil {
+		t.Fatal(err)
+	}
+	// A file that becomes read-only, is given away while it is, and may
+	// be written again.
+	readOnly, uid, writable := uint32(0o440), uint32(9), uint32(0o640)
+	if err := d.SetAttr("file", nil, SetAttr{Mode: &readOnly}); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(filepath.Join(path, "file")); err != nil || fi.Mode().Perm()&0o200 != 0 {
+		t.Errorf("the host's file may be written: %v", err)
+	}
+	if a := stat(t, d, "file"); a.Mode&0o7777 != 0o440 {
+		t.Errorf("the read-only file's mode: %o", a.Mode&0o7777)
+	}
+	if err := d.SetAttr("file", nil, SetAttr{UID: &uid}); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.marks) != 1 {
+		// Only the FIFO's type is the Dir's to keep.
+		t.Errorf("what the host did not keep: %v", d.marks)
+	}
+	if err := d.SetAttr("file", nil, SetAttr{Mode: &writable}); err != nil {
+		t.Fatal(err)
+	}
+
+	next, err := NewDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	next.Owner = d.Owner
+	for name, want := range map[string]Attr{
+		"host":      {Mode: ModeRegular | 0o4755, UID: 1000, GID: 1000},
+		"read-only": {Mode: ModeRegular | 0o444, UID: 1000, GID: 1000},
+		"host-dir":  {Mode: ModeDir | 0o755, UID: 1000, GID: 1000},
+		"file":      {Mode: ModeRegular | 0o640, UID: 9, GID: 8},
+		"dir":       {Mode: ModeDir | 0o700},
+		// The FIFO is the host's empty file to another Dir, with the
+		// guest's owner and mode.
+		"fifo": {Mode: ModeRegular | 0o600, UID: 5, GID: 5},
+	} {
+		if a := stat(t, next, name); a.Mode != want.Mode || a.UID != want.UID || a.GID != want.GID {
+			t.Errorf("%s: %o %d:%d, not %o %d:%d", name, a.Mode, a.UID, a.GID, want.Mode, want.UID, want.GID)
+		}
+	}
+
+	// The attributes are WSL's: their names, and the numbers in
+	// little-endian order, the mode with its type.
+	got := rawEAs(t, filepath.Join(path, "file"))
+	for name, want := range map[string]uint32{"$LXUID": 9, "$LXGID": 8, "$LXMOD": ModeRegular | 0o640} {
+		if v := got[name]; len(v) != 4 || binary.LittleEndian.Uint32(v) != want {
+			t.Errorf("%s is %x, not %d", name, v, want)
+		}
+	}
+
+	// A link has its owner, kept where the host keeps it, and every bit.
+	if err := d.Symlink("file", "link", Owner{UID: 3, GID: 4}); err != nil {
+		t.Skip("no links on this host:", err)
+	}
+	if a := stat(t, d, "link"); a.Mode != ModeSymlink|0o777 || a.UID != 3 || a.GID != 4 {
+		t.Errorf("the link: %o %d:%d", a.Mode, a.UID, a.GID)
+	}
+	t.Logf("kept by the Dir and not the host, for the link: %v", d.marks["link"])
+}
+
+// rawEAs reads every extended attribute of a file, without what the Dir
+// does to read them.
+func rawEAs(t *testing.T, path string) map[string][]byte {
+	t.Helper()
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateFile(name, windows.FILE_READ_EA, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	buf := make([]byte, 4096)
+	var iosb windows.IO_STATUS_BLOCK
+	if err := windows.NtQueryEaFile(h, &iosb, &buf[0], uint32(len(buf)), false, nil, 0, nil, true); err != nil {
+		t.Fatalf("NtQueryEaFile: %v", err)
+	}
+	eas := map[string][]byte{}
+	for off := 0; ; {
+		n, v := int(buf[off+5]), int(binary.LittleEndian.Uint16(buf[off+6:]))
+		eas[string(buf[off+8:off+8+n])] = buf[off+8+n+1 : off+8+n+1+v]
+		next := int(binary.LittleEndian.Uint32(buf[off:]))
+		if next == 0 {
+			return eas
+		}
+		off += next
 	}
 }

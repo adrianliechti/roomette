@@ -39,7 +39,7 @@ if [ -z "$benchstat" ]; then
 		benchstat="go run golang.org/x/perf/cmd/benchstat@v0.0.0-20261117185222-4febdb082b2c"
 	fi
 fi
-packages="./internal/kernel ./internal/x64 ./internal/a64 ./zdisk"
+packages="./internal/kernel ./internal/x64 ./internal/a64 ./zdisk ./virtiofs"
 status=0
 
 # native is a path as the programs that bash starts take it: on Windows,

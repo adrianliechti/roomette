@@ -25,7 +25,7 @@ func badName(string) bool { return false }
 
 // hostAttr adds what the host says of a file beyond what Go's FileInfo
 // has.
-func hostAttr(fi fs.FileInfo, a *Attr) {
+func hostAttr(fi fs.FileInfo, a *Attr, _ keep) {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
 		return

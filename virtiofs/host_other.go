@@ -22,7 +22,7 @@ func badName(string) bool { return false }
 
 // hostAttr adds what the host says of a file beyond what Go's FileInfo
 // has: nothing that this package knows how to ask this host for.
-func hostAttr(fs.FileInfo, *Attr) {}
+func hostAttr(fs.FileInfo, *Attr, keep) {}
 
 // hostStatFS is a file system of a size that no program finds too small.
 func hostStatFS(string) (StatFS, error) {

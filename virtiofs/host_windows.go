@@ -28,11 +28,25 @@ const holdDirs = false
 func badName(name string) bool { return strings.ContainsAny(name, "\\:*?\"<>|") }
 
 // hostAttr adds what the host says of a file beyond what Go's FileInfo
-// has. Windows keeps of a file's mode whether it may be written, so a file
-// that may be read may be run: the guest's programs are files too.
-func hostAttr(fi fs.FileInfo, a *Attr) {
-	if a.Mode&ModeType != ModeSymlink {
-		a.Mode |= a.Mode & 0o444 >> 2
+// has, and its mode. Windows keeps of a file's mode whether it may be
+// written; the rest is the guest's mode that the host keeps (k), or for a
+// file without one 644 and for a directory 755, as a umask of 022 leaves
+// them. A file that may not be written has no write bits, whatever the
+// guest said, and a directory has them, which Windows lets be written into
+// read-only or not. A link has every bit, as on Linux.
+func hostAttr(fi fs.FileInfo, a *Attr, k keep) {
+	switch t := a.Mode & ModeType; {
+	case t == ModeSymlink:
+		a.Mode = t | 0o777
+	case k.has&keepMode != 0 && (k.mode&ModeType == ModeDir) == (t == ModeDir):
+		a.Mode = t | k.mode&0o7777
+	case t == ModeDir:
+		a.Mode = t | 0o755
+	default:
+		a.Mode = t | 0o644
+	}
+	if t := a.Mode & ModeType; t != ModeDir && t != ModeSymlink && fi.Mode()&0o200 == 0 {
+		a.Mode &^= 0o222
 	}
 	if st, ok := fi.Sys().(*syscall.Win32FileAttributeData); ok {
 		// Windows has no time of the last change to a file's attributes
