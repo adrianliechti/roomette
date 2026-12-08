@@ -90,7 +90,7 @@ Run one with `go run ./examples/hello`. Each takes `-memory`, the guest's memory
 | [share](examples/share) | A directory of the host, mounted in the guest. |
 | [debian](examples/debian) | Debian with a persistent disk, running a command with the host's proxy servers and certificate authorities. |
 | [bench](examples/bench) | Fixed CPU, process switch, memory and disk workloads, timed. |
-| [browser](examples/browser) | The base shell in a web page: the browser's WebAssembly engine runs the kernel and the guest's code (Chrome or Edge, for JSPI). |
+| [browser](examples/browser) | The base shell in a web page: the browser's WebAssembly engine runs the kernel and the guest's code (Chrome or Edge, for JSPI). A web server that the guest runs opens in a frame or a window of the browser, at `/port/8080/`. |
 
 ## Built on Roomette
 

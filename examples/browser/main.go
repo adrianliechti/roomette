@@ -15,6 +15,15 @@
 // base shell on the console, which the page shows and types into. With
 // -files DIR, the initramfs has the files of DIR besides, at its root,
 // such as programs to run (see bench.cjs).
+//
+// The guest's TCP ports are the browser's too: the page lists those that
+// the guest's programs listen on, and shows one in a frame, or a window of
+// its own, at /port/8080/ for port 8080. The page's service worker
+// (web/sw.js) serves those addresses: it sends each request, over HTTP/1.1,
+// as a stream to the worker that runs the guest, whose virtio-vsock device
+// takes it to kwbox loopback in the guest, which connects it to the port
+// of the guest's 127.0.0.1, as for the Go host's shared localhost
+// (Config.Loopback). WebSockets and cookies do not go that way.
 package main
 
 import (
@@ -67,6 +76,14 @@ func main() {
 		if q := r.URL.Query(); name == "" && *memory != 0 && !q.Has("mem") {
 			q.Set("mem", strconv.FormatInt(*memory, 10))
 			http.Redirect(w, r, "/?"+q.Encode(), http.StatusFound)
+			return
+		}
+		// The guest's ports are the service worker's (web/sw.js): an
+		// address of one reaches the server only where it does not run.
+		if strings.HasPrefix(name, "port/") {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `<!doctype html><p style="font:14px ui-monospace,monospace">The guest's ports are served by the page's service worker: open <a href="/">Roomette</a> first, and then this again.`)
 			return
 		}
 		if strings.HasSuffix(name, ".wasm") {

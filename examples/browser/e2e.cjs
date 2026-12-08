@@ -1,6 +1,7 @@
 // Boots the browser example in headless Chromium, runs a command in its
 // shell, reads the random numbers of its virtio-rng device, times a loop of
-// the shell's and one of an x86-64 program that it writes with printf, and
+// the shell's and one of an x86-64 program that it writes with printf,
+// shows the pages of a web server of the guest's in the page's frame, and
 // prints the console:
 //
 //	go run ./examples/browser -addr 127.0.0.1:8080 &
@@ -55,6 +56,33 @@ function x86Program(n, path) {
   return `printf '${octal}' > ${path} && chmod +x ${path} && ${path}`;
 }
 
+// webServer is a web server of the guest's, as lines for its shell: BusyBox
+// nc runs a script for each connection, which answers with a file of
+// /tmp/www. Its page has a root-relative stylesheet, a relative link and a
+// root-relative one, which the page's service worker brings to its port.
+const webServer = String.raw`mkdir -p /tmp/www
+cat > /tmp/www/index.html <<'EOF'
+<link rel="stylesheet" href="/style.css"><h1>hello from the guest</h1>
+<a id="relative" href="about.html">about</a> <a id="root" href="/about.html?from=root">about</a>
+EOF
+echo 'h1 { color: rgb(1, 2, 3); }' > /tmp/www/style.css
+echo '<h1>about the guest</h1>' > /tmp/www/about.html
+cat > /tmp/serve <<'EOF'
+#!/bin/sh
+read -r method path proto
+while IFS= read -r l; do case "$l" in ""|"$(printf '\r')") break;; esac; done
+f="/tmp/www$(echo "$path" | sed 's/?.*//')"
+[ -d "$f" ] && f="$f/index.html"
+case "$f" in *.css) t=text/css;; *) t=text/html;; esac
+if [ -f "$f" ]; then
+  printf 'HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n' "$t" "$(wc -c < "$f")"
+  cat "$f"
+else
+  printf 'HTTP/1.1 404 Not Found\r\nContent-Length: 10\r\n\r\nnot found\n'
+fi
+EOF
+chmod +x /tmp/serve; nc -lk -p 8080 -e /tmp/serve &`;
+
 (async () => {
   const url = process.argv[2] || "http://127.0.0.1:8080/";
   const browser = await chromium.launch();
@@ -79,6 +107,27 @@ function x86Program(n, path) {
     await page.evaluate((cmd) => window.roomette.send(cmd + " && echo x86=done\r"), x86Program(3000000, "/tmp/x86"));
     await page.waitForFunction(() => window.roomette.text().includes("x86=done"), null, { timeout: 600000, polling: 100 });
     lap("an x86-64 program's loop of 3000000");
+    await page.evaluate((lines) => window.roomette.send(lines.replace(/\n/g, "\r") + "\r"), webServer);
+    await page.waitForFunction(() => window.roomette.ports().includes(8080), null, { timeout: 120000, polling: 200 });
+    lap("port 8080 of the guest, listening");
+    await page.evaluate(() => window.roomette.open(8080));
+    const frame = page.frameLocator("#frame");
+    await frame.locator("h1", { hasText: "hello from the guest" }).waitFor({ timeout: 120000 });
+    const color = await frame.locator("h1").evaluate((h) => getComputedStyle(h).color);
+    if (color !== "rgb(1, 2, 3)") throw new Error(`the guest's root-relative stylesheet: color ${color}`);
+    lap("the guest's page and its stylesheet in the frame");
+    await frame.locator("#relative").click();
+    await frame.locator("h1", { hasText: "about the guest" }).waitFor({ timeout: 120000 });
+    await frame.locator("body").evaluate(() => history.back());
+    await frame.locator("#root").click();
+    await frame.locator("h1", { hasText: "about the guest" }).waitFor({ timeout: 120000 });
+    const at = await page.locator("#frame").evaluate((f) => f.contentWindow.location.pathname + f.contentWindow.location.search);
+    if (at !== "/port/8080/about.html?from=root") throw new Error(`the guest's root-relative link went to ${at}`);
+    lap("the guest's relative and root-relative links");
+    const missing = await page.locator("#frame").evaluate((f) => f.contentWindow.fetch("/nothing").then((r) => r.status));
+    const closed = await page.locator("#frame").evaluate((f) => f.contentWindow.fetch("/port/8081/").then((r) => r.status));
+    if (missing !== 404 || closed !== 502) throw new Error(`a missing page: ${missing}, a closed port: ${closed}`);
+    lap("a missing page (404) and a closed port (502)");
     await page.evaluate(() => window.roomette.stats());
     await page.waitForTimeout(500);
   } finally {
