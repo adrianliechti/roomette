@@ -1,10 +1,14 @@
 package roomette
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/adrianliechti/roomette/internal/cache"
@@ -130,4 +134,38 @@ func (k *cacheKind) Load(key []byte) []byte { return k.c.dir.Load(k.kind, key) }
 
 func (k *cacheKind) Store(key []byte, data ...[]byte) {
 	k.c.pending.Go(func() { k.c.dir.Store(k.kind, key, data...) })
+}
+
+// bundleSum is the hash of kernel from sums (bundleSums), if kernel is
+// Bundle or Bundle32 itself, not a copy, and sums has it for a file of its
+// size. Otherwise Run hashes the kernel when it starts, as it does a
+// bundle that was built by hand, without tools/bundlesum.
+//
+// The hash may be out of date if the bundle was built again with the same
+// size, but the build ID of the executable, which the cache's names have
+// too, changes with the bytes that it embeds: an executable finds only the
+// code that it compiled from its own Bundle.
+func bundleSum(sums string, kernel []byte) (sum [sha256.Size]byte, ok bool) {
+	var name string
+	for _, b := range []struct {
+		name  string
+		bytes []byte
+	}{{"roomette.wasm", Bundle}, {"roomette32.wasm", Bundle32}} {
+		if len(kernel) != 0 && len(kernel) == len(b.bytes) && &kernel[0] == &b.bytes[0] {
+			name = b.name
+		}
+	}
+	if name == "" {
+		return sum, false
+	}
+	for line := range strings.Lines(sums) {
+		f := strings.Fields(line)
+		if len(f) != 3 || f[0] != name || f[1] != strconv.Itoa(len(kernel)) {
+			continue
+		}
+		if h, err := hex.DecodeString(f[2]); err == nil && len(h) == len(sum) {
+			return [sha256.Size]byte(h), true
+		}
+	}
+	return sum, false
 }

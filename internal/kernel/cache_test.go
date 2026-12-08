@@ -109,6 +109,35 @@ func TestKernelCodeCache(t *testing.T) {
 	}
 }
 
+// A module's sum is Sum of its bytes, unless the program knew it before.
+func TestKnowSum(t *testing.T) {
+	raw := tmod{funcs: []tfunc{{name: "a"}}}.bytes()
+	m, err := Decode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum, ok := m.sum(); !ok || sum != Sum(raw) {
+		t.Fatal("the sum of a decoded module is not Sum of its bytes")
+	}
+	m.KnowSum([32]byte{1})
+	if sum, _ := m.sum(); sum != Sum(raw) {
+		t.Error("KnowSum changed a sum that the module had")
+	}
+	known, _ := Decode(raw)
+	known.KnowSum([32]byte{1})
+	if sum, ok := known.sum(); !ok || sum != [32]byte{1} {
+		t.Error("KnowSum: the module does not have the sum")
+	}
+	if !bytes.Equal(codeKey(m, pageSize, false, nil), codeKey(m, pageSize, false, nil)) || bytes.Equal(codeKey(m, pageSize, false, nil), codeKey(known, pageSize, false, nil)) {
+		t.Error("the code's key is not of the sum")
+	}
+	none := &Module{}
+	none.KnowSum([32]byte{1})
+	if _, ok := none.sum(); ok {
+		t.Error("a module that Decode did not make has a sum")
+	}
+}
+
 // Data that is not code for the module is no code.
 func TestKernelCodeCacheData(t *testing.T) {
 	m, err := Decode(tmod{funcs: []tfunc{{name: "a"}, {name: "b"}}}.bytes())

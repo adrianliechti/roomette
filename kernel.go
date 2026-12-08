@@ -32,6 +32,14 @@ var Bundle []byte
 //go:embed bundle/roomette32.wasm
 var Bundle32 []byte
 
+// bundleSums has, for Bundle and Bundle32, the hash that the code cache
+// keeps their compiled code by (kernel.Sum), computed when the bundle was
+// built: a line each of the file's name, its size and its hash.
+//
+//go:generate go run ./tools/bundlesum bundle/roomette.sum bundle/roomette.wasm bundle/roomette32.wasm
+//go:embed bundle/roomette.sum
+var bundleSums string
+
 // A Config is a guest for Run: its kernel, and what it has of devices,
 // memory and CPUs. Only Kernel is needed.
 type Config struct {

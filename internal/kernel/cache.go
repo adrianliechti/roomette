@@ -150,32 +150,45 @@ func decodeCode(b []byte, m *Module) *moduleCode {
 	return cc
 }
 
-// sumPiece is how many bytes of a module one goroutine hashes for sum.
+// sumPiece is how many bytes of a module one goroutine hashes for Sum.
 const sumPiece = 1 << 20
 
-// sum is a hash of the bytes that the module was decoded from: SHA-256 of
-// their length and of the SHA-256 of each piece of sumPiece bytes, which
-// the host's processors hash at once. A module that Decode did not make
-// has none.
+// Sum is the hash of a module's bytes that the cache keeps its code by:
+// SHA-256 of their length and of the SHA-256 of each piece of sumPiece
+// bytes, which the host's processors hash at once.
+func Sum(b []byte) [sha256.Size]byte {
+	pieces := make([][sha256.Size]byte, (len(b)+sumPiece-1)/sumPiece)
+	var wg sync.WaitGroup
+	for i := range pieces {
+		wg.Go(func() {
+			pieces[i] = sha256.Sum256(b[i*sumPiece : min(len(b), (i+1)*sumPiece)])
+		})
+	}
+	wg.Wait()
+	h := sha256.New()
+	h.Write(binary.LittleEndian.AppendUint64(nil, uint64(len(b))))
+	for _, p := range pieces {
+		h.Write(p[:])
+	}
+	return [sha256.Size]byte(h.Sum(nil))
+}
+
+// KnowSum gives the module the Sum of the bytes it was decoded from, which
+// the program had at hand (a bundle's, computed when it was built), so that
+// it is not computed again. It does nothing once the module has its sum.
+func (m *Module) KnowSum(sum [sha256.Size]byte) {
+	m.sumOnce.Do(func() {
+		m.hash, m.hashed = sum, m.raw != nil
+	})
+}
+
+// sum is the module's Sum, which a module that Decode did not make has
+// none of.
 func (m *Module) sum() ([sha256.Size]byte, bool) {
 	m.sumOnce.Do(func() {
-		if m.raw == nil {
-			return
+		if m.raw != nil {
+			m.hash, m.hashed = Sum(m.raw), true
 		}
-		pieces := make([][sha256.Size]byte, (len(m.raw)+sumPiece-1)/sumPiece)
-		var wg sync.WaitGroup
-		for i := range pieces {
-			wg.Go(func() {
-				pieces[i] = sha256.Sum256(m.raw[i*sumPiece : min(len(m.raw), (i+1)*sumPiece)])
-			})
-		}
-		wg.Wait()
-		h := sha256.New()
-		h.Write(binary.LittleEndian.AppendUint64(nil, uint64(len(m.raw))))
-		for _, p := range pieces {
-			h.Write(p[:])
-		}
-		m.hash, m.hashed = [sha256.Size]byte(h.Sum(nil)), true
 	})
 	return m.hash, m.hashed
 }

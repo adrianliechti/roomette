@@ -251,6 +251,9 @@ func Run(parent context.Context, c Config) error {
 	if err != nil {
 		return fmt.Errorf("roomette: %w", err)
 	}
+	if sum, ok := bundleSum(bundleSums, c.Kernel); ok {
+		mod.KnowSum(sum)
+	}
 	if limit := mod.MaxMemory(); uint64(size) > limit {
 		return fmt.Errorf("roomette: memory of %d MiB: this kernel reaches %d MiB", size>>20, limit>>20)
 	}

@@ -5,10 +5,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/adrianliechti/roomette/internal/kernel"
 )
 
 // The tests' guests share a cache of their own, which goes when they end,
@@ -135,5 +138,32 @@ func TestKernelCodeCache(t *testing.T) {
 	boot(NewCache("", 0), 1)
 	if len(entries()) != 0 {
 		t.Error("a cache without a directory kept code")
+	}
+}
+
+// bundle/roomette.sum has the sums of the bundle as it is, which Run takes
+// for Bundle and Bundle32 themselves, not for copies of them nor for
+// kernels of other sizes.
+func TestBundleSum(t *testing.T) {
+	for _, b := range [][]byte{Bundle, Bundle32} {
+		sum, ok := bundleSum(bundleSums, b)
+		if !ok {
+			t.Skip("bundle/roomette.sum is not of this bundle, which Run hashes when it starts then: go generate . writes it")
+		}
+		if sum != kernel.Sum(b) {
+			t.Error("bundle/roomette.sum is out of date: go generate . writes it")
+		}
+		if _, ok := bundleSum(bundleSums, bytes.Clone(b)); ok {
+			t.Error("a copy of the bundle has its sum")
+		}
+		if _, ok := bundleSum(strings.ReplaceAll(bundleSums, " "+strconv.Itoa(len(b))+" ", " 1 "), b); ok {
+			t.Error("the sum of a bundle of another size")
+		}
+		if _, ok := bundleSum("", b); ok {
+			t.Error("a sum without a line for the bundle")
+		}
+	}
+	if _, ok := bundleSum(bundleSums, nil); ok {
+		t.Error("a sum for no kernel")
 	}
 }
