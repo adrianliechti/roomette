@@ -499,7 +499,7 @@ func (m *machine) step() bool {
 	return true
 }
 
-func (m *machine) jitPage() *page { return m.e.pages[m.phys(jitVA)>>12] }
+func (m *machine) jitPage() *view { return m.e.views[m.phys(jitVA)>>12] }
 
 // A store into a page with translated code costs the blocks whose code it
 // changed, and no others.
@@ -518,7 +518,7 @@ func TestStoreIntoCode(t *testing.T) {
 	m.start(codeVA)
 	m.want("x0", m.reg(0), 1)
 	m.want("x1", m.reg(1), 2)
-	f, g := m.jitPage().block(0), m.jitPage().block(0x100)
+	f, g := m.jitPage().pg.block(0), m.jitPage().pg.block(0x100)
 	if f == nil || g == nil || f.entry == 0 || g.entry == 0 {
 		t.Fatal("the two functions have no blocks")
 	}
@@ -535,10 +535,10 @@ func TestStoreIntoCode(t *testing.T) {
 	m.want("x0 after the store", m.reg(0), 1)
 	m.want("x1 after the store", m.reg(1), 7)
 	pg := m.jitPage()
-	if pg.block(0) != f {
+	if pg.pg.block(0) != f {
 		t.Error("the block that the store did not touch was made again")
 	}
-	if b := pg.block(0x100); b == nil || b == g || b.entry == 0 {
+	if b := pg.pg.block(0x100); b == nil || b == g || b.entry == 0 {
 		t.Error("the block that the store changed is the old one, or none")
 	}
 	if pg.loose || len(pg.writable) != 0 {
@@ -551,7 +551,7 @@ func TestStoreIntoCode(t *testing.T) {
 	if m.e.Stats.Loosened == loosened {
 		t.Error("a store into a page that code ran from again went unseen")
 	}
-	if pg.block(0) != f {
+	if pg.pg.block(0) != f {
 		t.Error("a store of what was there already cost a block")
 	}
 }
@@ -604,7 +604,7 @@ func TestChainIntoReplaced(t *testing.T) {
 		m.start(jitVA)
 		m.start(jitVA)
 		m.want("x1", m.reg(1), 2)
-		a := m.jitPage().block(0)
+		a := m.jitPage().pg.block(0)
 		m.code(codeVA, cat32(
 			[]uint32{movX9Jit},
 			movW11(0xd2800121), // mov x1, #9
@@ -615,7 +615,7 @@ func TestChainIntoReplaced(t *testing.T) {
 		m.start(codeVA)
 		m.want("x0", m.reg(0), 1)
 		m.want("x1 from the code that replaced c", m.reg(1), 9)
-		if m.jitPage().block(0) != a {
+		if m.jitPage().pg.block(0) != a {
 			t.Error("the block that branches was made again")
 		}
 		if m.e.Stats.Unlinks == 0 {
@@ -640,18 +640,18 @@ func TestCacheInstructions(t *testing.T) {
 		svc)
 	m.start(codeVA)
 	m.want("x0", m.reg(0), 1)
-	f := m.jitPage().block(0)
+	f := m.jitPage().pg.block(0)
 	if m.e.Stats.Why != [4]uint64{} {
 		t.Errorf("the reference was asked: %v", m.e.Stats.Why)
 	}
 	m.start(codeVA)
-	if m.jitPage().block(0) != f {
+	if m.jitPage().pg.block(0) != f {
 		t.Error("IC IVAU of code that did not change cost its block")
 	}
 	m.code(jitVA, 0xd2800060) // mov x0, #3, as the kernel would write it
 	m.start(codeVA)
 	m.want("x0 after IC IVAU", m.reg(0), 3)
-	if m.jitPage().block(0) == f {
+	if m.jitPage().pg.block(0) == f {
 		t.Error("the block of the code that changed is still there")
 	}
 
@@ -774,13 +774,13 @@ func TestCodeThatAnotherCPUStoresInto(t *testing.T) {
 	if pg == nil || !pg.loose || asked == 0 {
 		t.Fatalf("the page of the code: %+v, asked %d times", pg, asked)
 	}
-	f := pg.block(0)
+	f := pg.pg.block(0)
 	if f == nil || f.entry == 0 || cached() {
 		t.Fatalf("block %+v, in the jump cache: %v", f, cached())
 	}
 	// The same code again is the same block.
 	m.want("x0 again", call(), 1)
-	if pg.block(0) != f || m.e.Stats.Why[0] != 0 {
+	if pg.pg.block(0) != f || m.e.Stats.Why[0] != 0 {
 		t.Errorf("the block was made again, or the reference was asked: %v", m.e.Stats.Why)
 	}
 	// The other CPU stores, and says nothing.
@@ -813,15 +813,15 @@ func TestChangedBesideCode(t *testing.T) {
 	m.code(jitVA, 0xd2800020, ret) // f: mov x0, #1
 	m.want("x0", call(), 1)
 	pg := m.jitPage()
-	f := pg.block(0)
+	f := pg.pg.block(0)
 	page := m.ram[m.phys(jitVA):][:1<<12]
 	if !m.e.Changed(page) {
 		t.Error("a page that did not change is not kept")
 	}
 	// New code beside f.
 	m.code(jitVA+0x100, 0xd2800041, ret)
-	if !m.e.Changed(page) || pg.loose || pg.block(0) != f || !bytes.Equal(pg.was, page) {
-		t.Errorf("new code beside the engine's: loose %v, the block is the same: %v", pg.loose, pg.block(0) == f)
+	if !m.e.Changed(page) || pg.loose || pg.pg.block(0) != f || !bytes.Equal(pg.pg.was, page) {
+		t.Errorf("new code beside the engine's: loose %v, the block is the same: %v", pg.loose, pg.pg.block(0) == f)
 	}
 	stepped := m.e.Stats.Sums
 	m.want("x0 after code was written beside it", call(), 1)
@@ -834,7 +834,7 @@ func TestChangedBesideCode(t *testing.T) {
 		t.Errorf("code of the engine's changed: loose %v", pg.loose)
 	}
 	m.want("x0 after its code changed", call(), 9)
-	if pg.block(0) == f {
+	if pg.pg.block(0) == f {
 		t.Error("the block of the code that changed is still there")
 	}
 }
