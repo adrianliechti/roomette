@@ -1,5 +1,6 @@
 // The page: a plain terminal for the console of the guest that the worker
-// runs (worker.js). ?mem=MiB sets its memory and ?cmdline= its kernel
+// runs (worker.js), and the guest's TCP ports in a frame or a window of
+// their own (sw.js). ?mem=MiB sets its memory and ?cmdline= its kernel
 // command line.
 const screen = document.getElementById("screen");
 const status = document.getElementById("status");
@@ -20,8 +21,59 @@ function show(s) {
   }
   if (text.length > 200000) text = text.slice(-150000);
   screen.textContent = text;
-  window.scrollTo(0, document.body.scrollHeight);
+  screen.scrollTop = screen.scrollHeight;
 }
+
+// The guest's ports: the service worker serves /port/N/ from port N of the
+// guest, over a stream that it asks this page for and that the worker
+// connects. The page lists the ports that the guest's programs listen on.
+const portList = document.getElementById("ports");
+const view = document.getElementById("view");
+const frame = document.getElementById("frame");
+let guestPorts = [];
+const served = "serviceWorker" in navigator
+  ? navigator.serviceWorker.register("sw.js").then(() => navigator.serviceWorker.ready)
+  : Promise.reject(new Error("this browser has no service workers here"));
+served.catch((err) => console.error("the guest's ports: " + err.message));
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.onmessage = (e) => {
+    if (e.data && e.data.type === "connect") worker.postMessage({ type: "connect", port: e.data.port }, [e.ports[0]]);
+  };
+}
+
+function showPorts(tcp) {
+  guestPorts = [...tcp].sort((a, b) => a - b);
+  portList.replaceChildren(...guestPorts.map((port) => {
+    const b = document.createElement("button");
+    b.textContent = port;
+    b.title = `Open localhost:${port} of the guest`;
+    b.onclick = () => openPort(port);
+    return b;
+  }));
+}
+
+// openPort shows port of the guest in the frame.
+async function openPort(port) {
+  try {
+    await served;
+  } catch (err) {
+    status.textContent = "Error: " + err.message;
+    return;
+  }
+  const at = `/port/${port}/`;
+  document.getElementById("address").textContent = `localhost:${port} of the guest, at ${at}`;
+  document.getElementById("window").href = at;
+  frame.src = at;
+  view.hidden = false;
+  // The terminal is narrower now: its end in sight again.
+  screen.scrollTop = screen.scrollHeight;
+}
+document.getElementById("reload").onclick = () => frame.contentWindow.location.reload();
+document.getElementById("close").onclick = () => {
+  view.hidden = true;
+  frame.src = "about:blank";
+  screen.scrollTop = screen.scrollHeight;
+};
 
 worker.onmessage = (e) => {
   const m = e.data;
@@ -30,6 +82,7 @@ worker.onmessage = (e) => {
     show(decoder.decode(m.data, { stream: true }));
   } else if (m.type === "exit") status.textContent = `The guest powered off (${m.code}).`;
   else if (m.type === "stats") console.log("translator: " + m.data);
+  else if (m.type === "ports") showPorts(m.tcp);
   else if (m.type === "error") {
     status.textContent = "Error: " + m.message.split("\n")[0];
     console.error(m.message);
@@ -65,5 +118,10 @@ worker.postMessage({
 });
 
 // For scripts that drive the page: roomette.send("ls\r"), roomette.text(),
-// and roomette.stats() to log what the translator did.
-window.roomette = { send, text: () => text, stats: () => worker.postMessage({ type: "stats" }) };
+// roomette.stats() to log what the translator did, roomette.ports() for
+// the TCP ports that the guest listens on and roomette.open(8080) to show
+// one in the frame.
+window.roomette = {
+  send, text: () => text, stats: () => worker.postMessage({ type: "stats" }),
+  ports: () => guestPorts, open: openPort,
+};

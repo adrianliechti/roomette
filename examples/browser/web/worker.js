@@ -19,6 +19,13 @@
 // then {type: "input", data} with what is typed; the worker sends {type:
 // "output", data} with what the console prints, and {type: "exit", code}.
 //
+// The guest's TCP ports are the page's too: {type: "connect", port} with
+// a MessagePort is a stream to that port of the guest's loopback (connect,
+// below), and the worker sends {type: "ports", tcp} with the ports that
+// the guest's programs listen on whenever they change. A virtio-vsock
+// device carries both, to and from kwbox loopback in the guest, which the
+// Go host's shared localhost (Config.Loopback) uses too.
+//
 // The initramfs is the kernel's, and files.cpio after it: what the server
 // adds (its -files), if anything.
 
@@ -128,9 +135,355 @@ class Queue {
   }
 }
 
+// The guest's sockets (virtio-vsock, virtio 1.2, 5.10): streams between
+// this worker and the guest's programs, as the Go host's vsock package has
+// them. The host is CID 2 and the guest CID 3. A packet begins with a
+// header of 44 bytes; the guest sends through the second queue, and the
+// host through buffers that the guest keeps ready on the first.
+const VSOCK_HOST = 2n;
+const VSOCK_GUEST = 3n;
+const VSOCK_HEADER = 44;
+const OP_REQUEST = 1, OP_RESPONSE = 2, OP_RESET = 3, OP_SHUTDOWN = 4, OP_DATA = 5, OP_CREDIT_UPDATE = 6, OP_CREDIT_REQUEST = 7;
+const SHUT_RECEIVE = 1, SHUT_SEND = 2;
+// How much the guest may send that the host has not taken (buf_alloc).
+// The host takes everything as it comes, so this only paces the guest.
+const VSOCK_BUFFER = 1 << 20;
+// The ports of kwbox loopback (loopbackReport and loopbackRelay of
+// roomette's loopback.go): the host's, where the guest reports its ports,
+// and the guest's, where a stream that begins "t4 8080\n" is connected to
+// port 8080 of the guest's loopback.
+const LOOPBACK_REPORT = 0x6b770001;
+const LOOPBACK_RELAY = 0x6b770002;
+
+// A stream: write and close for the host's end, and ondata, onend and
+// onerror for what the guest does with its own.
+class Stream {
+  constructor(sockets, local, peer) {
+    Object.assign(this, {
+      sockets, local, peer,
+      out: [], // what the host wrote that has not gone yet
+      sent: 0, fwd: 0, told: 0, peerAlloc: 0, peerFwd: 0, peerShut: 0,
+      open: false, dialing: false, closing: false, gone: false, ended: false,
+      asked: false, crediting: false, queued: false,
+      ondata: () => {}, onend: () => {}, onerror: () => {},
+    });
+  }
+  write(chunk) {
+    if (this.gone || this.closing || this.peerShut & SHUT_RECEIVE || !chunk.length) return;
+    this.out.push(chunk);
+    this.sockets.ready(this);
+  }
+  // Ends both directions, once what was written went.
+  close() {
+    if (this.gone || this.closing) return;
+    this.closing = true;
+    if (this.open) this.sockets.ready(this);
+    else if (this.dialing) this.sockets.reset(this);
+  }
+  credit() {
+    const used = (this.sent - this.peerFwd) >>> 0;
+    return used < this.peerAlloc ? this.peerAlloc - used : 0;
+  }
+  end() {
+    if (!this.ended) {
+      this.ended = true;
+      this.onend();
+    }
+  }
+}
+
+class Sockets {
+  constructor(device, interrupt) {
+    Object.assign(this, { device, interrupt, conns: new Map(), listeners: new Map(), ctl: [], streams: [], next: 1 << 30 });
+  }
+  key(local, peer) {
+    return local + ":" + peer;
+  }
+  // A stream to a port of the guest. Whatever is written before the
+  // guest answers goes once it has.
+  dial(port) {
+    const c = new Stream(this, this.next, port);
+    this.next = this.next + 1 >= 2 ** 32 - 1 ? 1 << 30 : this.next + 1;
+    c.dialing = true;
+    this.conns.set(this.key(c.local, c.peer), c);
+    this.control(c, OP_REQUEST);
+    return c;
+  }
+  // Takes the streams that the guest opens to a port of the host.
+  listen(port, accept) {
+    this.listeners.set(port, accept);
+  }
+  // A packet without data for the guest.
+  control(c, op, flags = 0) {
+    this.ctl.push({ c, op, flags });
+    this.pump();
+  }
+  reset(c) {
+    this.drop(c);
+    this.control(c, OP_RESET);
+  }
+  drop(c) {
+    c.gone = true;
+    this.conns.delete(this.key(c.local, c.peer));
+  }
+  // A stream with something to send waits for its turn, once.
+  ready(c) {
+    this.enqueue(c);
+    this.pump();
+  }
+  enqueue(c) {
+    if (!c.queued) {
+      c.queued = true;
+      this.streams.push(c);
+    }
+  }
+  // The driver added buffers to a queue: the guest sent packets, or has
+  // room for the host's.
+  kick(q) {
+    if (q === 1) this.receive();
+    this.pump();
+  }
+  stop() {
+    for (const c of this.conns.values()) {
+      c.gone = true;
+      c.onerror("the guest's sockets were reset");
+    }
+    this.conns.clear();
+    this.ctl = [];
+    this.streams = [];
+  }
+  receive() {
+    const tx = this.device.live && this.device.queues[1];
+    let taken = false, chain;
+    while (tx && (chain = tx.pop())) {
+      const size = chain.out.reduce((n, b) => n + b.length, 0);
+      const packet = new Uint8Array(size);
+      let at = 0;
+      for (const b of chain.out) packet.set(b, (at += b.length) - b.length);
+      this.packet(packet);
+      tx.push(chain.head, 0);
+      taken = true;
+    }
+    if (taken && !tx.quiet()) this.interrupt(this.device);
+  }
+  packet(b) {
+    if (b.length < VSOCK_HEADER) return;
+    const d = new DataView(b.buffer, b.byteOffset, b.length);
+    const h = {
+      srcCID: d.getBigUint64(0, true), dstCID: d.getBigUint64(8, true),
+      srcPort: d.getUint32(16, true), dstPort: d.getUint32(20, true),
+      len: d.getUint32(24, true), type: d.getUint16(28, true), op: d.getUint16(30, true),
+      flags: d.getUint32(32, true), bufAlloc: d.getUint32(36, true), fwdCnt: d.getUint32(40, true),
+    };
+    if (h.len > b.length - VSOCK_HEADER) return;
+    // The address of a packet without a stream, for its reset.
+    const stranger = { local: h.dstPort, peer: h.srcPort, fwd: 0, gone: true };
+    if (h.dstCID !== VSOCK_HOST || h.type !== 1) {
+      if (h.op !== OP_RESET) this.control(stranger, OP_RESET);
+      return;
+    }
+    let c = this.conns.get(this.key(h.dstPort, h.srcPort));
+    if (!c) {
+      const accept = this.listeners.get(h.dstPort);
+      if (h.op !== OP_REQUEST || !accept) {
+        if (h.op !== OP_RESET) this.control(stranger, OP_RESET);
+        return;
+      }
+      c = new Stream(this, h.dstPort, h.srcPort);
+      c.open = true;
+      c.peerAlloc = h.bufAlloc;
+      c.peerFwd = h.fwdCnt;
+      this.conns.set(this.key(c.local, c.peer), c);
+      this.control(c, OP_RESPONSE);
+      accept(c);
+      return;
+    }
+    c.peerAlloc = h.bufAlloc;
+    c.peerFwd = h.fwdCnt;
+    switch (h.op) {
+      case OP_RESPONSE:
+        if (!c.dialing || c.open) return this.fail(c, "the guest answered twice");
+        c.open = true;
+        break;
+      case OP_DATA:
+        if (!c.open) return this.fail(c, "the guest sent data before it answered");
+        c.fwd = (c.fwd + h.len) >>> 0;
+        if (h.len) c.ondata(b.slice(VSOCK_HEADER, VSOCK_HEADER + h.len));
+        // The guest hears of the room in every packet that the host sends
+        // it, and in one of its own once it could be short.
+        if (!c.crediting && !c.gone && ((c.fwd - c.told) >>> 0) >= VSOCK_BUFFER / 4) {
+          c.crediting = true;
+          this.control(c, OP_CREDIT_UPDATE);
+        }
+        break;
+      case OP_CREDIT_UPDATE:
+        break;
+      case OP_CREDIT_REQUEST:
+        this.control(c, OP_CREDIT_UPDATE);
+        break;
+      case OP_SHUTDOWN:
+        c.peerShut |= h.flags & (SHUT_RECEIVE | SHUT_SEND);
+        if (c.peerShut & SHUT_RECEIVE) c.out = [];
+        if (c.peerShut & SHUT_SEND) c.end();
+        // The guest closed the stream and waits to hear that the host knows.
+        if (c.peerShut === (SHUT_RECEIVE | SHUT_SEND)) this.reset(c);
+        break;
+      case OP_RESET:
+        this.drop(c);
+        if (c.dialing && !c.open) c.onerror("refused");
+        else if (c.closing || c.ended) c.end();
+        else c.onerror("reset");
+        break;
+      default:
+        return this.fail(c, "unknown operation " + h.op);
+    }
+    // A writer that waited for the guest, or for room, has its turn again.
+    if (!c.gone && (c.out.length || c.closing)) this.ready(c);
+  }
+  fail(c, why) {
+    this.reset(c);
+    c.onerror(why);
+  }
+  // Fills the guest's receive buffers: the packets without data first,
+  // then the streams' data in turn, a buffer each. The used ring has them
+  // in the order they are made, so one pump runs at a time; what is queued
+  // while it runs, it sends too.
+  pump() {
+    const rx = this.device.live && this.device.queues[0];
+    if (!rx || this.pumping) return;
+    this.pumping = true;
+    try {
+      this.fill(rx);
+    } finally {
+      this.pumping = false;
+    }
+  }
+  fill(rx) {
+    let filled = false;
+    for (;;) {
+      // What goes next, before a buffer is taken for it.
+      let c = null;
+      if (!this.ctl.length) {
+        while (this.streams.length) {
+          const s = this.streams[0];
+          if (!s.gone && s.open && ((s.out.length && s.credit() > 0) || (!s.out.length && s.closing))) {
+            c = s;
+            break;
+          }
+          this.streams.shift();
+          s.queued = false;
+          // No room at the guest's end: it says when its reader made some,
+          // and asking once is for a guest that does not.
+          if (!s.gone && s.open && s.out.length && !s.asked) {
+            s.asked = true;
+            this.ctl.push({ c: s, op: OP_CREDIT_REQUEST, flags: 0 });
+          }
+        }
+        if (!c && !this.ctl.length) break;
+      }
+      const chain = rx.pop();
+      if (!chain) break;
+      const room = chain.in.reduce((n, b) => n + b.length, 0);
+      if (room < VSOCK_HEADER) {
+        rx.push(chain.head, 0);
+        continue;
+      }
+      let packet;
+      if (this.ctl.length) {
+        const p = this.ctl.shift();
+        packet = this.header(p.c, p.op, p.flags, 0);
+      } else {
+        this.streams.shift();
+        c.queued = false;
+        if (c.out.length) {
+          const n = Math.min(room - VSOCK_HEADER, c.credit(), c.out.reduce((k, b) => k + b.length, 0));
+          packet = new Uint8Array(VSOCK_HEADER + n);
+          packet.set(this.header(c, OP_DATA, 0, n));
+          for (let at = VSOCK_HEADER; at < packet.length;) {
+            const take = c.out[0].subarray(0, packet.length - at);
+            packet.set(take, at);
+            at += take.length;
+            if (take.length === c.out[0].length) c.out.shift();
+            else c.out[0] = c.out[0].subarray(take.length);
+          }
+          c.sent = (c.sent + n) >>> 0;
+          c.asked = false;
+          // The other streams have their turn before the rest goes. Not
+          // pump again from here: the packets go in the order they are
+          // made.
+          if (c.out.length || c.closing) this.enqueue(c);
+        } else {
+          // Closed, after all that was written: the guest answers with a
+          // reset, for a stream that is no longer here.
+          packet = this.header(c, OP_SHUTDOWN, SHUT_RECEIVE | SHUT_SEND, 0);
+          this.drop(c);
+        }
+      }
+      let at = 0;
+      for (const b of chain.in) {
+        if (at >= packet.length) break;
+        const take = packet.subarray(at, at + b.length);
+        b.set(take);
+        at += take.length;
+      }
+      rx.push(chain.head, packet.length);
+      filled = true;
+    }
+    if (filled && !rx.quiet()) this.interrupt(this.device);
+  }
+  // A packet's header, with what every packet of the stream has: its ends,
+  // and how much the host took of the guest's data.
+  header(c, op, flags, len) {
+    const h = new Uint8Array(VSOCK_HEADER);
+    const d = new DataView(h.buffer);
+    d.setBigUint64(0, VSOCK_HOST, true);
+    d.setBigUint64(8, VSOCK_GUEST, true);
+    d.setUint32(16, c.local, true);
+    d.setUint32(20, c.peer, true);
+    d.setUint32(24, len, true);
+    d.setUint16(28, 1, true); // a stream
+    d.setUint16(30, op, true);
+    d.setUint32(32, flags, true);
+    d.setUint32(36, VSOCK_BUFFER, true);
+    d.setUint32(40, c.fwd, true);
+    c.told = c.fwd;
+    if (op === OP_CREDIT_UPDATE) c.crediting = false;
+    return h;
+  }
+}
+
+// The guest's sockets once the kernel runs, and the TCP ports that its
+// programs listen on, as kwbox loopback reports them.
+let sockets = null;
+
+// connect relays a MessagePort to a TCP port of the guest's loopback:
+// {type: "data", data} both ways, {type: "close"} from the port's end and
+// {type: "end"} or {type: "error", message} from the guest's.
+function connect(port, channel) {
+  if (!sockets) {
+    channel.postMessage({ type: "error", message: "the guest is not running" });
+    return;
+  }
+  const c = sockets.dial(LOOPBACK_RELAY);
+  c.write(new TextEncoder().encode(`t4 ${port}\n`));
+  c.ondata = (d) => channel.postMessage({ type: "data", data: d }, [d.buffer]);
+  c.onend = () => channel.postMessage({ type: "end" });
+  c.onerror = (why) => channel.postMessage({ type: "error", message: why === "refused"
+    ? "the guest does not relay ports yet (kwbox loopback)" : why });
+  channel.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === "data") c.write(new Uint8Array(m.data));
+    else if (m.type === "close") {
+      c.close();
+      channel.close();
+    }
+  };
+}
+
 onmessage = async (e) => {
   const msg = e.data;
   if (msg.type === "input") addInput(new TextEncoder().encode(msg.data));
+  if (msg.type === "connect") connect(msg.port, e.ports[0]);
   if (msg.type === "stats") postMessage({ type: "stats", data: globalThis.roometteStats?.() ?? "none" });
   if (msg.type === "start") {
     try {
@@ -164,6 +517,9 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
   }
   // The kernel's own command line, unless the page has another.
   cmdline ||= new TextDecoder().decode(WebAssembly.Module.customSections(kernel, "roomette.cmdline")[0]);
+  // The guest's rc starts kwbox loopback, which connects the streams of
+  // connect to the ports of the guest's loopback.
+  if (!/(^| )kw\.loopback=/.test(cmdline)) cmdline += " kw.loopback=1";
   const pages = memoryMiB * 16; // of 64 KiB
   memory = new WebAssembly.Memory({ initial: pages, maximum: pages });
   view = new Uint8Array(memory.buffer);
@@ -460,11 +816,41 @@ async function boot({ memoryMiB = 256, cmdline, jit = true, hot = 0, spec = -1, 
       if (filled && !q.quiet()) interrupt(this);
     },
   };
-  const devices = [consoleDevice, entropyDevice];
-  // What a driver has not set up: the state of a device after a reset.
-  const reset = (dev) => Object.assign(dev, {
-    queues: [], setup: [], live: false, pending: 0, status: 0, accepted: 0n, deviceSel: 0, driverSel: 0, queueSel: 0,
+  // The guest's sockets (virtio-vsock): its context ID in the
+  // configuration, and queues for what the host sends, what the guest
+  // sends and events, of which there are none.
+  const socketDevice = {
+    id: 19,
+    features: 0n,
+    config: new Uint8Array([Number(VSOCK_GUEST), 0, 0, 0, 0, 0, 0, 0]),
+    sizes: [128, 128, 16],
+    kick(q) {
+      sockets.kick(q);
+    },
+  };
+  sockets = new Sockets(socketDevice, (dev) => interrupt(dev));
+  // kwbox loopback reports the guest's ports here, a line with all of them
+  // whenever they change: "t22 t8080 u53". The page offers the TCP ones.
+  sockets.listen(LOOPBACK_REPORT, (c) => {
+    const lines = new TextDecoder();
+    let text = "";
+    const ports = (tcp) => postMessage({ type: "ports", tcp });
+    c.ondata = (d) => {
+      text += lines.decode(d, { stream: true });
+      const all = text.split("\n");
+      text = all.pop();
+      if (all.length) ports(all.pop().split(" ").filter((f) => /^t\d+$/.test(f)).map((f) => Number(f.slice(1))));
+    };
+    c.onend = c.onerror = () => ports([]);
   });
+  const devices = [consoleDevice, entropyDevice, socketDevice];
+  // What a driver has not set up: the state of a device after a reset.
+  const reset = (dev) => {
+    if (dev === socketDevice && dev.live) sockets.stop();
+    Object.assign(dev, {
+      queues: [], setup: [], live: false, pending: 0, status: 0, accepted: 0n, deviceSel: 0, driverSel: 0, queueSel: 0,
+    });
+  };
   devices.forEach(reset);
   // The device whose registers have the address, and the offset in them.
   const register = (addr) => {
