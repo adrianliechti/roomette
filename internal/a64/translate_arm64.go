@@ -111,7 +111,7 @@ func (t *translator) probe() {
 
 // jump continues at a guest pc that is known now.
 func (t *translator) jump(target uint64) {
-	if target == t.start && t.sv.on && !t.page.loose {
+	if target == t.start && t.sv.on && t.e.linking {
 		// Round again: the scratch registers stay as they are.
 		t.b(t.sv.body)
 		return
@@ -124,7 +124,7 @@ func (t *translator) jump(target uint64) {
 		t.probe()
 		return
 	}
-	if b := t.page.block(target & 0xfff); b != nil && b.entry != 0 && !t.page.loose {
+	if b := t.page.block(target & 0xfff); b != nil && b.entry != 0 && t.e.linking {
 		// Straight there, like a branch that link redirects later: it
 		// has a way back to the engine too, for when the page's code
 		// may have changed.

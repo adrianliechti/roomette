@@ -425,10 +425,14 @@ func runLitmus(t *testing.T, l litmus, rounds int, native bool) (hist [256]uint3
 		ends[k] = a.org + uint64(len(a.b)) - 1
 	}
 	cpus := make([]*CPU, l.threads)
+	// As the CPUs of a guest do, they run the code that any of them
+	// translated.
+	code := NewCode(true)
 	for k := range cpus {
 		c := New(make([]byte, 4096), m)
 		c.Share()
 		if native {
+			c.ShareCode(code)
 			c.EnableNative()
 			if c.eng == nil || !c.eng.ready() {
 				t.Skip("executable memory unavailable")

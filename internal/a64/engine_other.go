@@ -11,12 +11,9 @@ type Engine struct {
 	pageTables
 	ramBase uintptr
 	st      *state
-	pages   map[uint64]*page
 	isa     uint64
 	foreign func(page []byte) bool
 }
-
-type page struct{}
 
 type state struct{ pre [32]uint64 }
 
@@ -32,7 +29,8 @@ func Available() bool { return false }
 func (e *Engine) reset()                  {}
 func (e *Engine) Share()                  {}
 func (e *Engine) Flush(start, end uint64) {}
-func (e *Engine) loosen(*page)            {}
+func (e *Engine) stored(ppn uint64)       {}
+func (e *Engine) setISA(isa uint64)       {}
 func (e *Engine) icache(va uint64)        {}
 
 func (e *Engine) FlushSpace(pgd, start, end uint64) {}

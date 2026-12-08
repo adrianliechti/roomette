@@ -478,7 +478,7 @@ func Run(parent context.Context, c Config) error {
 	// The guest's first program: its console's input may go to it now.
 	firstUser := sync.OnceFunc(cons.begin)
 	newCPU := func(id int) (*vcpu, error) {
-		tier, err := newTier(mem, m.monotonic)
+		tier, err := newTier(mem, m.monotonic, others)
 		if err != nil {
 			return nil, fmt.Errorf("guest CPU: %w", err)
 		}

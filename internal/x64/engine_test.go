@@ -513,16 +513,16 @@ func TestEngineCodeThatAnotherCPUStoresInto(t *testing.T) {
 
 	copy(m.page[0][:], []byte{0xb8, 1, 0, 0, 0, 0xf4}) // mov eax, 1; hlt
 	call("the code", 1)
-	pg := c.eng.pages[key(m.page[0][:])]
+	pg := c.eng.views[key(m.page[0][:])]
 	if pg == nil || !pg.loose || asked == 0 {
 		t.Fatalf("the page of the code: %+v, asked %d times", pg, asked)
 	}
-	f := pg.block(0)
+	f := pg.pg.block(0)
 	if f == nil || f.entry == 0 || cached() {
 		t.Fatalf("block %+v, in the jump cache: %v", f, cached())
 	}
 	call("the same code", 1)
-	if pg.block(0) != f {
+	if pg.pg.block(0) != f {
 		t.Error("the block was made again")
 	}
 	// The other CPU stores, and says nothing.
@@ -560,15 +560,15 @@ func TestEngineChangedBesideCode(t *testing.T) {
 	page := m.page[0][:]
 	copy(page, []byte{0xb8, 1, 0, 0, 0, 0xf4}) // mov eax, 1; hlt
 	call("the code", 1)
-	pg := c.eng.pages[key(page)]
-	f := pg.block(0)
+	pg := c.eng.views[key(page)]
+	f := pg.pg.block(0)
 	if !c.Changed(page) {
 		t.Error("a page that did not change is not kept")
 	}
 	// New code beside it.
 	copy(page[0x100:], []byte{0xb8, 2, 0, 0, 0, 0xf4})
-	if !c.Changed(page) || pg.loose || pg.block(0) != f || !bytes.Equal(pg.was, page) {
-		t.Errorf("new code beside the translator's: loose %v, the block is the same: %v", pg.loose, pg.block(0) == f)
+	if !c.Changed(page) || pg.loose || pg.pg.block(0) != f || !bytes.Equal(pg.pg.was, page) {
+		t.Errorf("new code beside the translator's: loose %v, the block is the same: %v", pg.loose, pg.pg.block(0) == f)
 	}
 	compares := c.eng.stats.Compares
 	call("after code was written beside it", 1)
@@ -581,7 +581,7 @@ func TestEngineChangedBesideCode(t *testing.T) {
 		t.Errorf("code of the translator's changed: loose %v", pg.loose)
 	}
 	call("after its code changed", 9)
-	if pg.block(0) == f {
+	if pg.pg.block(0) == f {
 		t.Error("the block of the code that changed is still there")
 	}
 }

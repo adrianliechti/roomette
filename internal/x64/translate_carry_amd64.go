@@ -142,14 +142,14 @@ func (t *translator) carry() {
 // them, and else reports that it does not; to any other, by way of the
 // jump cache (carry).
 func (t *translator) carryTo(target int64) bool {
-	if target >= 0 && target < 1<<12 && !t.pg.loose {
+	if target >= 0 && target < 1<<12 && t.e.linking {
 		if b := t.pg.block(uint16(target)); b != nil && b.entry != 0 && b.tail == nil {
 			at := t.accepts(b, t.z.sig())
 			if at == 0 {
 				return false
 			}
 			t.pcConst(hA, target)
-			j := t.jmp()
+			j := t.chain()
 			le.PutUint32(t.b[j:], uint32(int64(at)-int64(t.base)-int64(j)-4))
 			t.addLate(late{kind: lateSelf, at: j, target: target, linked: true})
 			t.mapped = false

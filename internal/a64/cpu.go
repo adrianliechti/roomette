@@ -143,9 +143,7 @@ func (s *Interpreter) SetMirror(m *mmu.Mirror) { s.mem.Mirror = m }
 // at it again before they run code from it.
 func (s *Interpreter) stored(ppn uint64, page []byte) {
 	if s.fast != nil {
-		if pg := s.fast.pages[ppn]; pg != nil {
-			s.fast.loosen(pg)
-		}
+		s.fast.stored(ppn)
 	}
 	if s.foreign != nil {
 		s.foreign(page)
@@ -223,8 +221,7 @@ func (s *Interpreter) FlushSpace(pgd, start, end uint64) {
 func (s *Interpreter) SetISA(mask uint64) uint64 {
 	s.isa = isaConsistent(mask & SupportedISA)
 	if s.fast != nil {
-		s.fast.isa = s.isa
-		s.fast.reset()
+		s.fast.setISA(s.isa)
 	}
 	return s.isa
 }
