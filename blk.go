@@ -83,6 +83,17 @@ type disk struct {
 func prepareDisks(configured []Disk, cpus int) ([]*disk, error) {
 	disks := make([]*disk, len(configured))
 	for i, d := range configured {
+		if o := d.Overlay; o != nil {
+			if d.File != nil || d.Image != nil {
+				return nil, fmt.Errorf("disk %d: an overlay and a file or image", i)
+			}
+			if d.Size == 0 {
+				d.Size = o.Size()
+			}
+			if d.Size > o.Size() {
+				return nil, fmt.Errorf("disk %d: capacity %d beyond its overlay's %d", i, d.Size, o.Size())
+			}
+		}
 		if d.Size < 0 || d.Size > math.MaxInt64-511 {
 			return nil, fmt.Errorf("disk %d: invalid capacity %d", i, d.Size)
 		}
@@ -163,12 +174,16 @@ func (d *disk) Start(_ uint64, queues []*virtio.Queue, wake func()) {
 	}()
 }
 
-// Stop ends the worker once it has served what it was given.
+// Stop ends the worker once it has served what it was given. An overlay
+// is flushed then, so that what the guest wrote is found again.
 func (d *disk) Stop() {
 	if d.work != nil {
 		close(d.work)
 		d.worker.Wait()
 		d.work = nil
+	}
+	if d.Overlay != nil && d.unsynced.Swap(false) && d.Overlay.flush(d.Sync) != nil {
+		d.unsynced.Store(true)
 	}
 	d.mu.Lock()
 	d.done = nil
@@ -345,18 +360,26 @@ func (d *disk) serve(r *blkRequest) uint8 {
 	}
 	switch r.op {
 	case blkIn:
-		if d.Image != nil {
+		switch {
+		case d.Image != nil:
 			return blkStatus(readAll(d.Image, r.bufs, r.off))
+		case d.Overlay != nil:
+			return blkStatus(d.Overlay.readv(r.bufs, r.off))
 		}
 		return blkStatus(readv(d.File, r.bufs, r.off))
 	case blkOut:
-		err := writev(d.File, r.bufs, r.off)
+		var err error
+		if d.Overlay != nil {
+			err = d.Overlay.writev(r.bufs, r.off)
+		} else {
+			err = writev(d.File, r.bufs, r.off)
+		}
 		d.unsynced.Store(true)
 		return blkStatus(err)
 	case blkFlush:
 		// Writes that end from here on are the next flush's. A flush with
 		// nothing written since the last one has nothing to do.
-		if !d.readOnly() && d.unsynced.Swap(false) && syncFile(d.File, d.Sync) != nil {
+		if !d.readOnly() && d.unsynced.Swap(false) && d.sync() != nil {
 			d.unsynced.Store(true)
 			return blkIOError
 		}
@@ -367,16 +390,31 @@ func (d *disk) serve(r *blkRequest) uint8 {
 	case blkDiscard:
 		// What a discarded range reads as is the kernel's to forget: a
 		// file system that cannot free it keeps it as it was.
+		if d.Overlay != nil {
+			d.unsynced.Store(true)
+			return blkStatus(d.Overlay.zero(r.off, r.length, true))
+		}
 		if d.punch(r.off, r.length) == nil {
 			d.unsynced.Store(true)
 		}
 	case blkWriteZeroes:
 		d.unsynced.Store(true)
+		if d.Overlay != nil {
+			return blkStatus(d.Overlay.zero(r.off, r.length, false))
+		}
 		if d.punch(r.off, r.length) != nil && writeZeros(d.File, r.off, r.length) != nil {
 			return blkIOError
 		}
 	}
 	return blkOK
+}
+
+// sync is what a flush does.
+func (d *disk) sync() error {
+	if d.Overlay != nil {
+		return d.Overlay.flush(d.Sync)
+	}
+	return syncFile(d.File, d.Sync)
 }
 
 func blkStatus(err error) uint8 {

@@ -288,7 +288,23 @@ The Debian example uses the `debian.erofs.zst` image that [mola](https://github.
 
 The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskTemplate(kernel)` extracts it, and `Seed` makes a file that disk: a sparse file of 4 GiB, or as long as the file was if that is longer, which on Windows `Seed` marks sparse. With that disk attached, changes to the Debian root survive a reboot. Only one guest may use a data disk at a time.
 
-`Disk.Sync` selects what a guest flush, such as `fsync`, does to the backing file. Data the guest wrote survives the guest and the process in every mode.
+An overlay is a writable disk over a read-only image: it reads as the image until the guest writes, and what the guest writes goes to a file of its own, the delta. Guests that start from the same disk each get an overlay of one image, which none of them changes, instead of a copy of it:
+
+```go
+image, err := os.Open("root.img") // or a zdisk.Image
+delta, err := os.Create("changes")
+base := roomette.OverlayBase{Image: image, Size: imageSize, ID: digest}
+overlay, err := roomette.NewOverlay(delta, base, 64<<30) // a disk of 64 GiB
+disk := roomette.Disk{Overlay: overlay}
+```
+
+`OpenOverlay(delta, base)` opens a delta again, with what the guests wrote to it, over the image it was made over: it compares the image's size, the ID and a checksum of 16 of its blocks with those it was made with, and returns `ErrOverlayBase` for another image. A disk that is larger than its image reads as zeros past the image's end, and a file system there can grow into it.
+
+The delta is a sparse file: a header, a map with a bit for each block of 4 KiB, and the blocks that the guest wrote, each where it is on the disk. It takes space only for those blocks, a block that the guest writes again is written in place, and a discard frees the block and marks it, so that it reads as zeros and not as the image. There is no table of where blocks are, as in qcow2: the host's file system keeps it, as it does for a data disk. The first write of part of a block also reads the rest of the block from the image. Requests for different blocks are served at the same time, from every queue. The map takes 32 KiB of memory for each GiB of the disk, and a flush writes the blocks first and then the parts of the map that changed, so that with `SyncFull` and `SyncOrdered` each block reads after a power failure as the guest last flushed it or as it wrote it since. `Run` flushes an overlay when the guest stops; what the guest wrote since its last flush is lost if the process is killed while the guest runs. Only one guest may use a delta at a time, and the image must not change.
+
+In the disk workloads of the bench example, `go run ./examples/bench -overlay disk` beside `go run ./examples/bench disk`, overlays of the two files took as long as the files themselves, within the noise of a shared host, except for flushes that change the map: writing and flushing 200 small ext4 files one at a time took 0.31 s instead of 0.24 s.
+
+`Disk.Sync` selects what a guest flush, such as `fsync`, does to the backing file. Data the guest wrote to a file survives the guest and the process in every mode.
 
 | Mode | After a power failure or host crash |
 | --- | --- |
@@ -315,7 +331,7 @@ A disk is a standard virtio-blk device with a queue for each guest CPU. Each dis
 ### Where the code is
 
 ```
-roomette            Run and its configuration; the disks (blk.go), the network (net.go, with dns.go, dhcp.go and forward.go), the balloon, entropy (rng.go)
+roomette            Run and its configuration; the disks (blk.go, overlay.go), the network (net.go, with dns.go, dhcp.go and forward.go), the balloon, entropy (rng.go)
 vsock/              the guest's AF_VSOCK sockets: the virtio-vsock device, listeners and streams
 virtiofs/           shares: the virtio-fs device, its FUSE server, and a directory of the host
 zdisk/              a disk image kept compressed on the host; cmd/zdisk compresses one
