@@ -2263,6 +2263,18 @@ func (t *translator) probe() {
 	t.exit(exitDesc{kind: xJump, k: t.n})
 }
 
+// probeStub makes the code that exit d of a jump to a block of its own page
+// goes by way of the jump cache with (engine.probe), and returns where it
+// is.
+func (e *engine) probeStub(d *exitDesc) uintptr {
+	t := &translator{e: e, base: e.codeBase + uintptr(e.pos), n: d.k, carry: d.carry, grouped: noReg, page: hB,
+		order: e.c.order, rip: -1, known: -1}
+	t.pcConst(hA, d.pc)
+	t.probe()
+	e.exits.at(uint64(t.exits[0])).refund = d.refund
+	return e.install(t.bytes(nil))
+}
+
 // jump continues at a guest pc that is known now: target is from the start
 // of the block's page.
 func (t *translator) jump(target int64) {
@@ -2276,7 +2288,7 @@ func (t *translator) jump(target int64) {
 	}
 	// A block that ends in the page after is looked at before it
 	// runs (find), which a branch straight to it would pass by.
-	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 && b.tail == nil && !t.pg.loose {
+	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 && b.tail == nil && t.e.linking {
 		at := t.pos()
 		t.jumpAbs(b.direct)
 		t.late = append(t.late, late{kind: lateChain, at: at, target: target, linked: true})

@@ -102,7 +102,11 @@ type CPU struct {
 	closed  func()
 	settled func()
 	covers  func(page []byte, from, to int) // Covers
+	open    func(page []byte) bool          // Linkable
 	wrote   bool                            // the instruction that runs stored: settled is to hear
+	// code is the code that the translator runs with the other CPUs'
+	// (ShareCode), or nil for its own.
+	code *Code
 	// shared says that the guest has other CPUs, which run on its memory
 	// at the same time (Share), and lock is what an atomic instruction
 	// that runs then reads and writes of memory.
@@ -334,6 +338,22 @@ func (c *CPU) Watch(foreign func(page []byte) bool, noted func(page []byte) bool
 // translator made a block from, before the block runs: whoever stores into
 // the page says so only if it changed such bytes.
 func (c *CPU) Covers(f func(page []byte, from, to int)) { c.covers = f }
+
+// Linkable names the function that reports whether another CPU's
+// translated code may store into a page without this translator's hearing
+// of it. With code that several translators run, a jump of a block goes
+// straight to another block of its page only while none does: the CPUs
+// that do take the same jumps. One that begins to says so first (Opened).
+func (c *CPU) Linkable(open func(page []byte) bool) { c.open = open }
+
+// Opened tells the translator's code that the CPU's translated code is
+// about to store into a page without the others' hearing of it: jumps that
+// go straight to a block of the page go to the translators again.
+func (c *CPU) Opened(page []byte) {
+	if c.code != nil {
+		c.code.opened(page)
+	}
+}
 
 // Shut makes translated code store into a page through the translator
 // again: another one starts to keep code from it.

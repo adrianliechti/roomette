@@ -1,6 +1,7 @@
 package x64
 
 import (
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/adrianliechti/roomette/internal/host"
@@ -140,17 +141,25 @@ func lowZMM() bool {
 }
 
 // patch makes the jump at site go to target.
-func (e *engine) patch(site, target uintptr) {
+func (e *Code) patch(site, target uintptr) {
 	i := int(site - e.codeBase)
 	host.BeginWrite()
-	le.PutUint32(e.code[i+1:], uint32(int64(target)-int64(site)-5))
+	rel := uint32(int64(target) - int64(site) - 5)
+	if p := unsafe.Pointer(&e.code[i+1]); uintptr(p)%4 == 0 {
+		// In code that several engines run, the jump's displacement is
+		// aligned (translator.chain), and the other CPUs see it change
+		// at once.
+		atomic.StoreUint32((*uint32)(p), rel)
+	} else {
+		le.PutUint32(e.code[i+1:], rel)
+	}
 	host.EndWrite(unsafe.Pointer(&e.code[i]), 5)
 }
 
 // emitStubs makes the code that enters and leaves translated code. On the
 // way in the guest's registers come from the frame, but for the few that
 // translated code has in the state; on the way out they go back.
-func (e *engine) emitStubs() {
+func (e *Code) emitStubs() {
 	var a asm
 	a.mov(true, hSt, xr(hRDI))
 	a.mxcsr(3, slot(slotHostMX))
@@ -274,10 +283,13 @@ func (e *engine) emitStubs() {
 	e.entry = e.install(a.b)
 	e.exitCommon = e.entry + uintptr(exit)
 	if lowZMM() {
-		e.t.consts = e.install(zmmConsts())
+		e.consts = e.install(zmmConsts())
 	}
 	e.stubs = e.pos
 }
+
+// begin readies what the engine has of its own for its code.
+func (e *engine) begin() { e.t.consts = e.consts }
 
 // unstack is for a host whose translated code remembers a page that it may
 // write to besides what the table says: this one does not.

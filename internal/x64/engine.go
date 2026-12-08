@@ -8,7 +8,6 @@ import (
 	"math/bits"
 	"os"
 	"slices"
-	"strconv"
 	"time"
 	"unsafe"
 
@@ -89,39 +88,53 @@ type block struct {
 	// is good only where the guest has these bytes there.
 	tail []byte
 	page *page
+	// dropped says that the block is no longer one of its page's: what
+	// it was made from changed, or the code started again.
+	dropped bool
 }
 
 // A page is a physical page that blocks were made from, with the contents it
-// had then. It is tight or loose: nothing writes to a tight page without the
-// engine's hearing of it. A loose one may have other contents than its
-// blocks were made from, and nothing leads to its blocks but find, which
-// compares, drops the blocks that the difference touches and makes the page
-// tight again.
+// had then. It is the Code's: with several CPUs, what each of them made from
+// the page.
 type page struct {
 	mem    []byte
 	was    []byte
 	blocks []*block
-	seen   []uint64 // the guest pages that its blocks were found at
-	many   bool     // more than seen lists
-
-	loose    bool
-	writable []uint64 // a loose page: the guest pages with an entry to store through
-	links    []uint64 // the exits whose branches go straight to a block of the page
-	led      uint64   // the jump cache's generation that find last put the blocks in
+	links  []uint64 // the exits whose branches go straight to a block of the page
+	// gen counts the times that blocks of the page were dropped: an
+	// engine that found them before has to look again.
+	gen uint64
 
 	tails int     // its blocks that end in the page after
 	heads []*page // the pages with a block that ends in this one
 }
 
-func (pg *page) note(vpn uint64) {
-	if slices.Contains(pg.seen, vpn) {
+// A view is what an engine knows of a page that has code. It is tight or
+// loose: nothing writes to the page of a tight one without the engine's
+// hearing of it. A loose one's page may have other contents than its blocks
+// were made from, and nothing leads the engine to its blocks but find,
+// which compares, drops the blocks that the difference touches and makes
+// the view tight again.
+type view struct {
+	pg   *page
+	gen  uint64   // the page's when the engine last compared it with its blocks
+	seen []uint64 // the guest pages that its blocks were found at
+	many bool     // more than seen lists
+
+	loose    bool
+	writable []uint64 // a loose view: the guest pages with an entry to store through
+	led      uint64   // the jump cache's generation that find last put the blocks in
+}
+
+func (v *view) note(vpn uint64) {
+	if slices.Contains(v.seen, vpn) {
 		return
 	}
-	if len(pg.seen) == 8 {
-		pg.many = true
+	if len(v.seen) == 8 {
+		v.many = true
 		return
 	}
-	pg.seen = append(pg.seen, vpn)
+	v.seen = append(v.seen, vpn)
 }
 
 func (pg *page) at(off uint16) int {
@@ -170,26 +183,6 @@ type exitDesc struct {
 	valid uint8
 }
 
-// An exitTable holds the exits of every block. It grows by whole chunks, so
-// that nothing in it ever moves.
-type exitTable struct {
-	chunks [][]exitDesc
-	n      int
-}
-
-const exitChunk = 1 << 12
-
-func (t *exitTable) add(d exitDesc) int {
-	if t.n/exitChunk == len(t.chunks) {
-		t.chunks = append(t.chunks, make([]exitDesc, exitChunk))
-	}
-	t.chunks[t.n/exitChunk][t.n%exitChunk] = d
-	t.n++
-	return t.n - 1
-}
-
-func (t *exitTable) at(id uint64) *exitDesc { return &t.chunks[id/exitChunk][id%exitChunk] }
-
 // An xEntry says that guest page vpn is the physical page mem and may be
 // run: the mapping was read, and the page's blocks compared with its
 // contents, after everything the kernel flushed that covers the page.
@@ -233,28 +226,24 @@ type engine struct {
 	// The tables of the address space that runs (spaces.go), nil until
 	// the first x86-64 program runs (ready).
 	*tables
-	snap       []byte // a page as revalidate read it
-	tailWas    []byte // the tail of the instruction that decodeTail read, as it read it
-	code       []byte
-	codeBase   uintptr
-	pos, stubs int
-	entry      uintptr
-	exitCommon uintptr
-	fpOn       uintptr // an AArch64 host: the stub that puts the guest's FPCR in place
-	// An AArch64 host: the stubs that look the stack's page up in the
-	// table, to read and to write.
-	stackRead, stackWrite uintptr
-	// An AArch64 host: the stub that divides RDX:RAX by a number of 64
-	// bits (divide128).
-	div128 uintptr
+	snap    []byte // a page as revalidate read it
+	tailWas []byte // the tail of the instruction that decodeTail read, as it read it
+	// The code that the engine runs, its own or the guest's (Code), and
+	// what the engine knows of the pages that its blocks are of.
+	*Code
+	views map[uintptr]*view
+	seen  uint64 // Code.resets when the views and the tables were emptied
+	// linking says that the block that translate makes may jump
+	// straight to the other blocks of its page.
+	linking bool
+	// following is a page that blocks end in, which the engine is to
+	// follow once find lets go of the code's lock (follow).
+	following []byte
 
-	pages  map[uintptr]*page
-	exits  exitTable
-	resets uint64
-	bytes  []byte
-	words  []uint32 // an AArch64 host's code, before it is bytes
-	insts  []tinst
-	t      translator // the last block's, for what it allocated
+	bytes []byte
+	words []uint32 // an AArch64 host's code, before it is bytes
+	insts []tinst
+	t     translator // the last block's, for what it allocated
 
 	// The address spaces that ran before, whose tables the engine keeps,
 	// and how often code that their tables may lead to changed (unseen).
@@ -271,8 +260,6 @@ type engine struct {
 		index, vpn uint64
 		n          int
 	}
-	failed bool // the host gave no memory for code
-
 	stats Stats
 	timed bool
 }
@@ -288,31 +275,39 @@ func newEngine(c *CPU) *engine {
 // guest that has none pays nothing for the translator. It reports whether
 // the host gave the memory.
 func (e *engine) ready() bool {
-	if e.tables != nil || e.failed {
-		return e.tables != nil
+	if e.tables != nil {
+		return true
 	}
-	size := codeSize
-	if mib, err := strconv.Atoi(os.Getenv("ROOMETTE_NATIVE_CODE")); err == nil && mib >= 1 && mib <= 1024 {
-		size = min(mib<<20, maxCode)
+	if e.Code == nil {
+		if e.c.code != nil {
+			e.Code = e.c.code
+		} else {
+			e.Code = NewCode(false)
+		}
+		e.lock()
+		e.users++
+		e.unlock()
 	}
-	code, err := host.MapCode(size)
-	if err != nil {
-		e.failed = true
+	if !e.Code.ready() {
 		return false
 	}
-	e.tables, e.code, e.codeBase = newTables(), code, uintptr(unsafe.Pointer(&code[0]))
+	e.tables = newTables()
 	for i := range e.kept {
 		e.kept[i].pgd = noPage
 	}
 	e.base, e.pgd = noPage, noPage
-	e.emitStubs()
-	e.reset()
+	e.begin()
+	e.lock()
+	e.seen = e.resets
+	e.unlock()
+	e.views = map[uintptr]*view{}
+	e.forgetAll()
 	return true
 }
 
 func (e *engine) close() {
-	if e.code != nil {
-		host.UnmapCode(e.code)
+	if e.Code != nil {
+		e.Code.close()
 	}
 }
 
@@ -332,16 +327,6 @@ func (e *engine) space(base, pgd uint64) {
 	}
 }
 
-// install copies host code to the arena and returns its address.
-func (e *engine) install(b []byte) uintptr {
-	p := e.code[e.pos : e.pos+len(b)]
-	host.BeginWrite()
-	copy(p, b)
-	host.EndWrite(unsafe.Pointer(&p[0]), len(p))
-	e.pos += len(p)
-	return uintptr(unsafe.Pointer(&p[0]))
-}
-
 // Where the register frame has the general registers, the vector registers
 // and the opmask registers.
 const (
@@ -350,14 +335,21 @@ const (
 	frameK   = 2496
 )
 
-// reset forgets every block.
+// reset forgets every block: of the engine's own code, which no other
+// engine runs.
 func (e *engine) reset() {
-	e.pos = e.stubs
-	e.pages = map[uintptr]*page{}
-	e.exits.n = 0
-	e.resets++
-	e.stats.Resets++
-	e.forgetAll()
+	e.Code.reset()
+	e.check()
+}
+
+// check forgets what the engine knew of the code if it started again since.
+func (e *engine) check() {
+	if e.tables != nil && e.seen != e.resets {
+		e.stats.Resets += e.resets - e.seen
+		e.seen = e.resets
+		e.views = map[uintptr]*view{}
+		e.forgetAll()
+	}
 }
 
 func ranBit(vpn uint64) (word, bit uint64) {
@@ -512,23 +504,50 @@ func (e *engine) xput(vpn uint64, mem []byte) {
 
 // notePage starts to track a physical page as code. Guest stores must not
 // reach it unseen, so no write entry may stay. If another CPU's reach it
-// all the same, the page is loose from the start.
-func (e *engine) notePage(mem []byte) *page {
+// all the same, the view is loose from the start. The page's blocks may be
+// of other contents than it has now, if other engines made them before:
+// find compares them first.
+func (e *engine) notePage(mem []byte) *view {
 	// The others first, and then what the page has: they may store
 	// into it until they have heard.
-	pg := &page{mem: mem}
-	pg.loose = !e.keep(pg)
+	v := &view{}
+	v.loose = !e.keep(mem)
 	e.shut(mem)
-	pg.was = bytes.Clone(mem)
-	e.pages[key(mem)] = pg
+	e.lock()
+	v.pg = e.pageOf(mem)
+	// Nothing leads to the blocks from here yet, and the mapping is
+	// fresh: find compares them before they run.
+	v.gen = v.pg.gen
+	e.unlock()
+	e.views[key(mem)] = v
+	return v
+}
+
+// pageOf is the code's page of mem, which it starts to keep if it has none.
+// Its caller holds the code's lock.
+func (e *engine) pageOf(mem []byte) *page {
+	pg := e.pages[key(mem)]
+	if pg == nil {
+		pg = &page{mem: mem, was: bytes.Clone(mem)}
+		e.pages[key(mem)] = pg
+	}
 	return pg
 }
 
 // keep reports whether nothing stores into the page without the engine's
 // hearing of it, once whoever else did has heard: whether the page's
-// blocks may run as they are, if they are what the page has.
-func (e *engine) keep(pg *page) bool {
-	return e.c.noted == nil || e.c.noted(pg.mem)
+// blocks may run as they are, if they are what the page has. It may ask
+// the other CPUs, and so is not for under the code's lock.
+func (e *engine) keep(mem []byte) bool {
+	return e.c.noted == nil || e.c.noted(mem)
+}
+
+// linkable says whether a block may jump straight to another one of its
+// page: not if the engine may not hear of every store into the page, nor
+// while another CPU's translated code stores into it unheard, which would
+// take the jump too.
+func (e *engine) linkable(v *view) bool {
+	return !v.loose && (e.c.open == nil || !e.c.open(v.pg.mem))
 }
 
 // shut takes away what lets translated code store into a page without the
@@ -548,56 +567,59 @@ func (e *engine) shut(mem []byte) {
 
 // unseen takes the page out of what says where code is, at every guest page
 // that it was found at.
-func (e *engine) unseen(pg *page) {
+func (e *engine) unseen(v *view) {
 	e.changes++ // what the engine keeps of other address spaces may have it too
-	if pg.many {
+	if v.many {
 		e.forgetCode()
 	} else {
-		for _, vpn := range pg.seen {
+		for _, vpn := range v.seen {
 			e.unmap(vpn)
 		}
 	}
-	pg.seen, pg.many = pg.seen[:0], false
+	v.seen, v.many = v.seen[:0], false
 }
 
 // unlink makes the branches that go straight to a block of the page go to
-// the engine again.
+// the engine again. Its caller holds the code's lock.
 func (e *engine) unlink(pg *page) {
-	for _, id := range pg.links {
-		d := e.exits.at(id)
-		e.patch(d.site, d.stub)
-		e.stats.Unlinks++
-	}
-	pg.links = pg.links[:0]
+	e.stats.Unlinks += uint64(e.unlinkPage(pg))
 }
 
 // loosen is for a page whose contents may change, or may have changed,
-// without the engine's seeing how.
-func (e *engine) loosen(pg *page) {
-	if pg.loose {
+// without the engine's seeing how: nothing leads to its blocks any more but
+// find, on this CPU, nor a branch of another block on any.
+func (e *engine) loosen(v *view) {
+	if v.loose {
 		return
 	}
-	pg.loose = true
+	v.loose = true
 	e.stats.Loosened++
-	e.unlink(pg)
-	e.unseen(pg)
-	e.behead(pg)
+	e.lock()
+	e.unlink(v.pg)
+	e.behead(v.pg)
+	e.unlock()
+	e.unseen(v)
 }
 
 // behead is for a page whose first bytes may change: the blocks of other
-// pages that end in it are looked at before they run again.
+// pages that end in it are looked at before they run again. Its caller
+// holds the code's lock.
 func (e *engine) behead(pg *page) {
 	for _, h := range pg.heads {
 		e.unlink(h)
-		e.unseen(h)
+		if v := e.views[key(h.mem)]; v != nil {
+			e.unseen(v)
+		}
 	}
 }
 
 // depend records that block b ends with tail, the first bytes of the page
 // after the block's. That page is tracked like one with blocks of its own:
 // a store into it has to be seen. Where else the guest has the block's
-// page, another page may follow it, which the block does not end in: those
-// places are looked at again (find) before code runs from them.
+// page, another page may follow it, which the block does not end in: no
+// engine runs the block there before find looked (tailHolds, lead, probe).
+// Its caller holds the code's lock: this engine follows the page after once
+// it has let go (follow).
 func (e *engine) depend(b *block, tail []byte) {
 	// What the block was made from, not what the page has by now.
 	b.tail = bytes.Clone(e.tailWas)
@@ -605,40 +627,59 @@ func (e *engine) depend(b *block, tail []byte) {
 		e.c.covers(tail[:1<<12:1<<12], 0, len(tail))
 	}
 	b.page.tails++
-	e.unseen(b.page)
-	e.follow(b.page, tail[:1<<12:1<<12])
+	if v := e.views[key(b.page.mem)]; v != nil && !e.several {
+		// The engine's own code: where else the guest has the page, it
+		// looks again before code runs from there, and so a branch may
+		// go straight to the block (link).
+		e.unseen(v)
+	}
+	e.head(b.page, tail[:1<<12:1<<12])
 }
 
-// follow tracks the page after pg, which the guest has as after, for the
-// blocks of pg that end in it.
-func (e *engine) follow(pg *page, after []byte) {
-	p := e.pages[key(after)]
-	if p == nil {
-		p = e.notePage(after)
-	}
+// head records that blocks of pg end in after, and that the engine is to
+// follow that page (follow). Its caller holds the code's lock.
+func (e *engine) head(pg *page, after []byte) {
+	p := e.pageOf(after)
 	if !slices.Contains(p.heads, pg) {
 		p.heads = append(p.heads, pg)
 	}
-	e.settle(p)
+	if v := e.views[key(after)]; v == nil || v.loose {
+		e.following = after
+	}
 }
 
-// settle makes a loose page tight, so that the next store into it is seen,
-// if nothing else stores into it unheard.
-func (e *engine) settle(pg *page) {
-	if !pg.loose || !e.keep(pg) {
+// follow tracks the page that the last find found blocks to end in, as one
+// with blocks of its own: the engine hears of each store into it, if
+// nothing else stores into it unheard. It is for after find, which holds
+// the code's lock while it looks.
+func (e *engine) follow() {
+	after := e.following
+	if after == nil {
 		return
 	}
-	if !bytes.Equal(pg.mem, pg.was) {
-		e.revalidate(pg)
+	e.following = nil
+	v := e.views[key(after)]
+	if v == nil {
+		v = e.notePage(after)
 	}
-	e.tighten(pg)
+	if !v.loose || !e.keep(after) {
+		return
+	}
+	e.lock()
+	if !bytes.Equal(after, v.pg.was) {
+		e.revalidate(v)
+	}
+	e.unlock()
+	e.tighten(v)
 }
 
 // checkTails drops the blocks of pg that end in the page after, which the
 // guest has at next, unless that page starts with what they were made from.
 // It reports whether the blocks that are left may run as they are: not if
 // something stores into the page after without the engine's hearing of it.
-func (e *engine) checkTails(pg *page, next uint64) (kept bool) {
+// Its caller holds the code's lock.
+func (e *engine) checkTails(v *view, next uint64) (kept bool) {
+	pg := v.pg
 	var after []byte
 	if next>>47 == 0 {
 		after = e.c.mem.UserPage(next, 2)
@@ -650,6 +691,7 @@ func (e *engine) checkTails(pg *page, next uint64) (kept bool) {
 			blocks = append(blocks, b)
 			continue
 		}
+		b.dropped = true
 		pg.tails--
 		e.stats.Drops++
 		dropped = true
@@ -657,39 +699,43 @@ func (e *engine) checkTails(pg *page, next uint64) (kept bool) {
 	if dropped {
 		clear(pg.blocks[len(blocks):])
 		pg.blocks = blocks
+		pg.gen++
 		e.unlink(pg)
-		e.unseen(pg)
+		e.unseen(v)
+		v.gen = pg.gen
 	}
 	if after == nil || pg.tails == 0 {
 		return true
 	}
-	e.follow(pg, after)
-	return !e.pages[key(after)].loose
+	e.head(pg, after)
+	w := e.views[key(after)]
+	return w != nil && !w.loose
 }
 
 // tighten ends what loosen began: the guest stores into the page through
 // the engine again.
-func (e *engine) tighten(pg *page) {
-	for _, vpn := range pg.writable {
+func (e *engine) tighten(v *view) {
+	for _, vpn := range v.writable {
 		i := vpn & (tlbSize - 1)
 		if t := &e.st.tlb[i]; t.wtag == vpn<<12 {
 			t.wtag = emptyTag(i)
 		}
 	}
-	pg.writable, pg.loose = pg.writable[:0], false
+	v.writable, v.loose = v.writable[:0], false
 	e.unstack()
 }
 
 // revalidate is for a page that has other contents than its blocks were
 // made from: the blocks that the difference touches go and the others stay.
-func (e *engine) revalidate(pg *page) {
+// Its caller holds the code's lock.
+func (e *engine) revalidate(v *view) {
 	// Another CPU may store into the page while this looks: what the page
 	// has is read once, so that a block which stays is of what the page is
 	// then taken to have.
+	pg := v.pg
 	now := e.snapshot(pg)
 	e.stats.Changed++
 	e.unlink(pg)
-	e.unseen(pg)
 	kept := pg.blocks[:0]
 	for _, b := range pg.blocks {
 		from := int(b.off)
@@ -697,8 +743,12 @@ func (e *engine) revalidate(pg *page) {
 		if bytes.Equal(now[from:to], pg.was[from:to]) {
 			kept = append(kept, b)
 		} else {
+			b.dropped = true
 			e.stats.Drops++
 		}
+	}
+	if len(kept) != len(pg.blocks) {
+		pg.gen++
 	}
 	clear(pg.blocks[len(kept):])
 	pg.blocks = kept
@@ -709,39 +759,48 @@ func (e *engine) revalidate(pg *page) {
 		}
 	}
 	pg.was, e.snap = now, pg.was
+	e.unseen(v)
+	v.gen = pg.gen
 	e.behead(pg)
 }
 
 // stored is told of a store that did not go through the engine's table: the
 // interpreter's.
 func (e *engine) stored(mem []byte) bool {
-	pg := e.pages[key(mem)]
-	if pg != nil {
-		e.loosen(pg)
+	e.check()
+	v := e.views[key(mem)]
+	if v != nil {
+		e.loosen(v)
 	}
-	return pg != nil
+	return v != nil
 }
 
 // changed is told of stores into a page that did not go through the
 // engine, and that are over: another CPU's. It reports whether the engine
 // goes on running code from the page as it is, which it does if none of
 // its blocks is of bytes that changed, and none of another page's that
-// ends in this one.
+// ends in this one. It does not if another engine dropped blocks of the
+// page since this one last looked.
 func (e *engine) changed(mem []byte) bool {
-	pg := e.pages[key(mem)]
-	if pg == nil || pg.loose {
+	e.check()
+	v := e.views[key(mem)]
+	if v == nil || v.loose {
 		return false
 	}
-	if !bytes.Equal(pg.mem, pg.was) && !e.refresh(pg) {
-		e.loosen(pg)
-		return false
+	e.lock()
+	pg := v.pg
+	same := v.gen == pg.gen && (bytes.Equal(pg.mem, pg.was) || e.refresh(pg))
+	e.unlock()
+	if !same {
+		e.loosen(v)
 	}
-	return true
+	return same
 }
 
 // refresh takes what a page has now for what its blocks were made from, if
 // none of them is of bytes that changed, and none of another page's that
-// ends in this one. It reports whether it did.
+// ends in this one. It reports whether it did. Its caller holds the code's
+// lock.
 func (e *engine) refresh(pg *page) bool {
 	now := e.snapshot(pg)
 	if len(pg.heads) != 0 && !bytes.Equal(now[:16], pg.was[:16]) {
@@ -830,7 +889,7 @@ func (e *engine) decodeAt(code []byte) (*x.Inst, bool) {
 // hear of.
 func (e *engine) find(pc uint64) (b *block, once bool) {
 	e.stats.Finds++
-	if len(e.code)-e.pos < 64<<10 {
+	if !e.several && e.room() < blockRoom {
 		e.reset()
 	}
 	// fresh says that the mapping is read now, so that the page's blocks
@@ -846,58 +905,81 @@ func (e *engine) find(pc uint64) (b *block, once bool) {
 	if mem == nil {
 		return nil, false
 	}
-	pg := e.pages[key(mem)]
-	if pg == nil {
-		pg = e.notePage(mem)
+	v := e.views[key(mem)]
+	if v == nil {
+		v = e.notePage(mem)
 	}
+	// Whether the view may be tight again, if it is loose: what the
+	// owner says of that it may ask the other CPUs, who take the lock.
+	keep := !v.loose || e.keep(mem)
+	e.lock()
+	b, once = e.findIn(pc, v, fresh, keep)
+	e.unlock()
+	e.follow()
+	return b, once
+}
+
+// findIn is find in the view v of the page of pc, under the code's lock.
+func (e *engine) findIn(pc uint64, v *view, fresh, keep bool) (b *block, once bool) {
+	vpn, pg := pc>>12, v.pg
 	// A block is made from what the page was last found to have, so the
 	// page is looked at before a new one is made: the kernel may have put
 	// the code there, and says so only where it changed code.
 	// If only other bytes than those of its blocks changed, that is all.
 	b = pg.block(uint16(pc & 0xfff))
-	if fresh || pg.loose || b == nil && !bytes.Equal(pg.mem, pg.was) && !e.refresh(pg) {
+	next := pc&^0xfff + 1<<12
+	if fresh || v.loose || v.gen != pg.gen || b == nil && !bytes.Equal(pg.mem, pg.was) && !e.refresh(pg) || b != nil && !e.tailHolds(b, next) {
 		e.stats.Compares++
-		if pg.loose && !e.keep(pg) {
-			return e.findLoose(pc, pg), true
+		if v.loose && !keep {
+			return e.findLoose(pc, v), true
 		}
 		// The kernel may have given the page other contents since, or
-		// the guest, if the page is loose.
+		// the guest, if the view is loose. Another engine may have
+		// dropped blocks that this one found before.
 		if !bytes.Equal(pg.mem, pg.was) {
-			e.revalidate(pg)
+			e.revalidate(v)
 		}
-		if pg.loose {
-			e.tighten(pg)
+		if v.gen != pg.gen {
+			e.unseen(v)
+			v.gen = pg.gen
 		}
-		if pg.tails > 0 && !e.checkTails(pg, pc&^0xfff+1<<12) {
-			return e.findLoose(pc, pg), true
+		if v.loose {
+			e.tighten(v)
+		}
+		if pg.tails > 0 && !e.checkTails(v, next) {
+			return e.findLoose(pc, v), true
 		}
 		// Whatever says from here on that the page's code is at vpn
 		// goes when the page's contents may change.
-		e.xput(vpn, mem)
-		pg.note(vpn)
-		e.lead(pg, pc)
+		e.xput(vpn, pg.mem)
+		v.note(vpn)
+		e.lead(v, pc)
 		b = pg.block(uint16(pc & 0xfff))
-	} else if pg.led != e.jcGen {
+	} else if v.led != e.jcGen {
 		// The jump cache was emptied since, and the executable pages
 		// were not (a switch to an address space that the engine kept).
-		e.lead(pg, pc)
+		e.lead(v, pc)
 	}
 	if b == nil {
+		if !e.roomy() {
+			return nil, false
+		}
+		e.linking = e.linkable(v)
 		b = e.make(pc, pg)
 		// Whoever stored into the page while the block was made did not
 		// have to say so.
-		if e.c.covers != nil && (!e.current(b) || !e.tailCurrent(b, pc&^0xfff+1<<12)) {
-			return e.findLoose(pc, pg), true
+		if e.c.covers != nil && (!e.current(b) || !e.tailCurrent(b, next)) {
+			return e.findLoose(pc, v), true
 		}
-		if b.tail != nil && !e.tailKept(pc&^0xfff+1<<12) {
+		if b.tail != nil && !e.tailKept(next) {
 			// It ends in a page that something stores into unheard:
 			// the next look at this one finds that too.
-			pg.note(vpn)
-			e.unseen(pg)
+			v.note(vpn)
+			e.unseen(v)
 			return b, true
 		}
 	}
-	pg.note(vpn)
+	v.note(vpn)
 	if pg.tails > 0 {
 		word, bit := ranBit(vpn)
 		if e.tailed[word] == 0 {
@@ -906,6 +988,19 @@ func (e *engine) find(pc uint64) (b *block, once bool) {
 		e.tailed[word] |= bit
 	}
 	return b, false
+}
+
+// roomy reports whether a block fits: not if the code is full and has to
+// start again, which code that several engines run does only when no CPU
+// runs it (Full). Its caller holds the code's lock.
+func (e *engine) roomy() bool {
+	if !e.several {
+		return true
+	}
+	if e.room() < e.spare() {
+		e.full.Store(true)
+	}
+	return e.room() >= blockRoom
 }
 
 // tailKept reports whether the engine hears of every store into the page
@@ -918,18 +1013,40 @@ func (e *engine) tailKept(next uint64) bool {
 	if after == nil {
 		return false
 	}
-	p := e.pages[key(after)]
-	return p != nil && !p.loose
+	v := e.views[key(after)]
+	return v != nil && !v.loose
 }
 
-// lead puts the blocks of page pg in the jump cache, for the guest page of
-// pc: code gets to them next, and they are good too. They take no place
-// that another block has.
-func (e *engine) lead(pg *page, pc uint64) {
-	pg.led = e.jcGen
-	for _, b := range pg.blocks {
+// tailHolds reports whether block b may run where the guest has the page
+// after its own at next: if it ends in that page, the page starts there
+// with what the block was made from, and the engine hears of every store
+// into it. Another engine may have made the block since this one last
+// looked at the place.
+func (e *engine) tailHolds(b *block, next uint64) bool {
+	if b.tail == nil {
+		return true
+	}
+	if next>>47 != 0 {
+		return false
+	}
+	after := e.c.mem.UserPage(next, 2)
+	if after == nil || !bytes.Equal(after[:len(b.tail)], b.tail) {
+		return false
+	}
+	v := e.views[key(after)]
+	return v != nil && !v.loose
+}
+
+// lead puts the blocks of the view's page in the jump cache, for the guest
+// page of pc: code gets to them next, and they are good too, but for one
+// that ends in a page after which is not what it was made from. They take
+// no place that another block has.
+func (e *engine) lead(v *view, pc uint64) {
+	v.led = e.jcGen
+	next := pc&^0xfff + 1<<12
+	for _, b := range v.pg.blocks {
 		at := pc&^0xfff | uint64(b.off)
-		if j := &e.st.jc[jcIndex(at)]; b.entry != 0 && j.host == 0 {
+		if j := &e.st.jc[jcIndex(at)]; b.entry != 0 && j.host == 0 && e.tailHolds(b, next) {
 			e.jump(at, b.entry)
 		}
 	}
@@ -937,19 +1054,24 @@ func (e *engine) lead(pg *page, pc uint64) {
 
 // findLoose is find for a page that something stores into unheard, or
 // whose blocks end in such a page: the block that starts at pc, if it is
-// what the guest has there now.
-func (e *engine) findLoose(pc uint64, pg *page) *block {
+// what the guest has there now. Its caller holds the code's lock.
+func (e *engine) findLoose(pc uint64, v *view) *block {
+	pg := v.pg
 	off := uint16(pc & 0xfff)
 	for range 2 {
 		b := pg.block(off)
 		if b == nil {
 			if !bytes.Equal(pg.mem, pg.was) {
-				e.revalidate(pg)
+				e.revalidate(v)
 			}
+			if !e.roomy() {
+				return nil
+			}
+			e.linking = false
 			b = e.make(pc, pg)
 		}
 		if !e.current(b) {
-			e.revalidate(pg)
+			e.revalidate(v)
 			continue
 		}
 		if e.tailCurrent(b, pc&^0xfff+1<<12) {
@@ -958,15 +1080,19 @@ func (e *engine) findLoose(pc uint64, pg *page) *block {
 		}
 		// The page after is another, or has other bytes: the block goes.
 		pg.blocks = slices.Delete(pg.blocks, pg.at(off), pg.at(off)+1)
+		b.dropped = true
 		pg.tails--
+		pg.gen++
 		e.stats.Drops++
 		e.unlink(pg)
-		e.unseen(pg)
+		e.unseen(v)
+		v.gen = pg.gen
 	}
 	return nil
 }
 
-// make translates the block that starts at pc, in page pg.
+// make translates the block that starts at pc, in page pg. Its caller
+// holds the code's lock.
 func (e *engine) make(pc uint64, pg *page) *block {
 	var began time.Time
 	if e.timed {
@@ -974,6 +1100,7 @@ func (e *engine) make(pc uint64, pg *page) *block {
 	}
 	before := e.pos
 	b := e.translate(pc, pg)
+	e.exits.publish()
 	if e.timed {
 		e.stats.Translating += time.Since(began)
 	}
@@ -1122,14 +1249,46 @@ func (e *engine) translate(pc uint64, pg *page) *block {
 // which is in the page of the branch.
 func (e *engine) link(id uint64) {
 	d := e.exits.at(id)
-	site, resets := d.site, e.resets
+	site, resets := d.site, e.seen
 	b, once := e.find(e.pcOf(d))
-	if b == nil || b.entry == 0 || once || resets != e.resets {
+	if b == nil || b.entry == 0 || once {
 		return
 	}
-	e.patch(site, b.direct)
-	b.page.links = append(b.page.links, id)
-	e.stats.Links++
+	// Another engine may have dropped the block since, or started the
+	// code again, or another CPU may store into the page unheard by now.
+	e.lock()
+	if resets == e.resets && !b.dropped && e.linkable(e.views[key(b.page.mem)]) {
+		to := b.direct
+		if b.tail != nil && e.several {
+			to = e.probe(id, d)
+		}
+		if to != 0 {
+			e.patch(site, to)
+			b.page.links = append(b.page.links, id)
+			e.stats.Links++
+		}
+	}
+	e.unlock()
+}
+
+// probe returns where exit id, of a jump to a block that ends in the page
+// after its own, goes in code that several engines run: by way of the jump
+// cache (probeStub), or 0 if there is no room. An engine finds the block
+// before it runs it where the guest has another page after, and puts it in
+// its jump cache only where it may run (tailHolds, lead): a branch straight
+// to the block would pass that by, on the other CPUs. Its caller holds the
+// code's lock.
+func (e *engine) probe(id uint64, d *exitDesc) uintptr {
+	if at, ok := e.probes[id]; ok {
+		return at
+	}
+	if !e.roomy() {
+		return 0
+	}
+	at := e.probeStub(d)
+	e.exits.publish()
+	e.probes[id] = at
+	return at
 }
 
 // pcOf is the guest pc of exit d, which the code that is running took.
@@ -1200,19 +1359,19 @@ func (e *engine) fillPage(va uint64, write bool) []byte {
 		return nil
 	}
 	if write {
-		if pg := e.pages[key(mem)]; pg != nil {
+		if v := e.views[key(mem)]; v != nil {
 			// A first store into translated code: nothing leads to
 			// the page's blocks any more. The block that runs is left
 			// first if it may be one of them, so that it does not go
 			// on as it was.
-			if !pg.loose {
-				e.loosen(pg)
-				if e.running(pg) {
+			if !v.loose {
+				e.loosen(v)
+				if e.running(v.pg) {
 					return nil
 				}
 			}
-			if !slices.Contains(pg.writable, vpn) {
-				pg.writable = append(pg.writable, vpn)
+			if !slices.Contains(v.writable, vpn) {
+				v.writable = append(v.writable, vpn)
 			}
 		}
 		if e.c.foreign != nil && e.c.foreign(mem) {
@@ -1241,7 +1400,10 @@ func (e *engine) fillPage(va uint64, write bool) []byte {
 // pg: it is of that page, or of one whose blocks end in it.
 func (e *engine) running(pg *page) bool {
 	at := e.st.slot[slotPage]
-	if len(pg.heads) != 0 || at>>47 != 0 {
+	e.lock()
+	heads := len(pg.heads)
+	e.unlock()
+	if heads != 0 || at>>47 != 0 {
 		return true
 	}
 	mem := e.c.mem.UserPage(at, 2)
@@ -1265,6 +1427,7 @@ func (e *engine) usable(r *registers) bool {
 // for a block) makes its budget none until the next block starts, and the
 // block then leaves for the engine.
 func (e *engine) run(left *uint64, irq *uint32) (steps uint64) {
+	e.check()
 	c, st := e.c, e.st
 	r := c.r
 	st.slot[slotBudget] = *left

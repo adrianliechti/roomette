@@ -2,6 +2,7 @@ package x64
 
 import (
 	"math/bits"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/adrianliechti/roomette/internal/host"
@@ -119,17 +120,18 @@ func emptyTag(i uint64) uint64 {
 }
 
 // patch makes the branch at site go to target.
-func (e *engine) patch(site, target uintptr) {
+func (e *Code) patch(site, target uintptr) {
 	i := int(site - e.codeBase)
 	host.BeginWrite()
-	le.PutUint32(e.code[i:], 0x14000000|uint32((int64(target)-int64(site))>>2)&0x03ffffff)
+	// One instruction, which the other CPUs see change at once.
+	atomic.StoreUint32((*uint32)(unsafe.Pointer(&e.code[i])), 0x14000000|uint32((int64(target)-int64(site))>>2)&0x03ffffff)
 	host.EndWrite(unsafe.Pointer(&e.code[i]), 4)
 }
 
 // emitStubs makes the code that enters and leaves translated code. On the
 // way in the guest's registers come from the frame, and on the way out
 // they go back.
-func (e *engine) emitStubs() {
+func (e *Code) emitStubs() {
 	var a asm
 	slot := func(s int) int { return 8 * s }
 	a.mov(true, hSt, 0)
@@ -237,10 +239,15 @@ func (e *engine) emitStubs() {
 	e.exitCommon = e.entry + uintptr(4*exit)
 	e.fpOn = e.entry + uintptr(4*fp)
 	e.stackRead, e.stackWrite = e.entry+uintptr(4*helpers[0]), e.entry+uintptr(4*helpers[1])
+	e.stubs = e.pos
+}
+
+// begin readies what the engine has of its own for its code: the slots
+// that its stubs and translated code read.
+func (e *engine) begin() {
 	e.st.slot[slotStack] = noStack
 	e.strConsts()
 	e.evexConsts()
-	e.stubs = e.pos
 	e.st.own()
 }
 
