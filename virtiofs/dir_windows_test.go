@@ -2,6 +2,8 @@ package virtiofs
 
 import (
 	"encoding/binary"
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -78,6 +80,14 @@ func TestDirModesKept(t *testing.T) {
 	}
 	if err := os.Mkdir(filepath.Join(path, "host-dir"), 0o777); err != nil {
 		t.Fatal(err)
+	}
+	for _, top := range []string{"", "."} {
+		if a := stat(t, d, top); a.Mode != ModeDir|0o755 || a.UID != 1000 {
+			t.Errorf("the top (%q): %o %d", top, a.Mode, a.UID)
+		}
+	}
+	if _, err := d.Stat("none"); !errors.Is(err, fs.ErrNotExist) || errno(err) != ENOENT {
+		t.Errorf("a file that is not there: %v", err)
 	}
 	f, err := d.Create("file", WriteOnly, 0o750, Owner{UID: 7, GID: 8})
 	if err != nil {

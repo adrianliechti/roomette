@@ -343,11 +343,11 @@ func (d *Dir) statAt(a at) (Attr, error) {
 		return Attr{}, ENOENT
 	}
 	r, name := d.in(a)
-	fi, err := r.Lstat(name)
+	fi, k, err := hostLstat(r, name)
 	if err != nil {
 		return Attr{}, err
 	}
-	return d.attr(a.path, fi, hostKept(r, name)), nil
+	return d.attr(a.path, fi, k), nil
 }
 
 func (d *Dir) ReadDir(name string) ([]Entry, error) { return d.readDirAt(top(name)) }

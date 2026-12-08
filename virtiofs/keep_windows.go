@@ -2,6 +2,7 @@ package virtiofs
 
 import (
 	"encoding/binary"
+	"io/fs"
 	"os"
 	"path"
 	"strings"
@@ -41,37 +42,32 @@ var lxQuery = func() []byte {
 }()
 
 // openOwn opens the file of a name itself, a link too and not what it
-// leads to, with the access asked and no more. It opens the file by its
-// name in its directory, which the root opens as it opens every file
-// (os.Root), so no link on the way leads out. An open that asks only for a
-// file's extended attributes conflicts with no other program's, and a virus
-// scanner does not read the file for it.
-func openOwn(r *os.Root, name string, access uint32) (windows.Handle, error) {
+// leads to, with the access asked: by its name in its directory, which the
+// root opens as it opens every file, so no link on the way leads out. It is
+// how os.Root's Lstat opens a file. An open that asks only for a file's
+// extended attributes conflicts with no other program's, and a virus
+// scanner does not read the file for it. The top is os.Root's own open of
+// it, with what a stat takes (FILE_GENERIC_READ).
+func openOwn(r *os.Root, name string, access uint32) (*os.File, error) {
 	dir, base := path.Dir(name), path.Base(name)
 	switch base {
 	case ".":
-		// The directory itself (the top), opened again: by a name of no
-		// length in it.
-		base = ""
+		return r.Open(".")
 	case "..":
-		return 0, EINVAL
+		return nil, EINVAL
 	}
 	parent, err := r.Open(dir)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer parent.Close()
-	var object windows.NTUnicodeString
-	if base != "" {
-		s, err := windows.NewNTUnicodeString(base)
-		if err != nil {
-			return 0, err
-		}
-		object = *s
+	object, err := windows.NewNTUnicodeString(base)
+	if err != nil {
+		return nil, err
 	}
 	attrs := windows.OBJECT_ATTRIBUTES{
 		RootDirectory: windows.Handle(parent.Fd()),
-		ObjectName:    &object,
+		ObjectName:    object,
 		// As os.Root finds names: in any case.
 		Attributes: windows.OBJ_CASE_INSENSITIVE,
 	}
@@ -81,19 +77,41 @@ func openOwn(r *os.Root, name string, access uint32) (windows.Handle, error) {
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN,
 		windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_OPEN_REPARSE_POINT, 0, 0)
 	if err != nil {
-		return 0, err
+		if s, ok := err.(windows.NTStatus); ok {
+			// As Win32 has it, which says what Go and errno know.
+			err = s.Errno()
+		}
+		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
 	}
-	return h, nil
+	return os.NewFile(uintptr(h), name), nil
+}
+
+// hostLstat is the Lstat of the file of a name, and what the host keeps of
+// it for the guest, from one open of the file: os.Root's Lstat opens it as
+// openOwn does, with the same access, and has the same of it. Reading the
+// attributes by a second open would take as long again, for the lookup
+// through the directories on the way.
+func hostLstat(r *os.Root, name string) (fs.FileInfo, keep, error) {
+	f, err := openOwn(r, name, windows.FILE_GENERIC_READ)
+	if err != nil {
+		return nil, keep{}, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, keep{}, err
+	}
+	return fi, readLX(windows.Handle(f.Fd())), nil
 }
 
 // hostKept is what the host keeps for the guest of the file of a name.
 func hostKept(r *os.Root, name string) keep {
-	h, err := openOwn(r, name, windows.FILE_READ_EA)
+	f, err := openOwn(r, name, windows.FILE_READ_EA)
 	if err != nil {
 		return keep{}
 	}
-	defer windows.CloseHandle(h)
-	return readLX(h)
+	defer f.Close()
+	return readLX(windows.Handle(f.Fd()))
 }
 
 // hostKeptOpen is hostKept of an open file, which os.Root opens with the
@@ -136,12 +154,12 @@ func readLX(h windows.Handle) keep {
 // what it kept: all of it, or on a file system without extended attributes,
 // or for a file whose attributes this process may not write, nothing.
 func hostKeep(r *os.Root, name string, k keep) uint8 {
-	h, err := openOwn(r, name, windows.FILE_WRITE_EA)
+	f, err := openOwn(r, name, windows.FILE_WRITE_EA)
 	if err != nil {
 		return 0
 	}
-	defer windows.CloseHandle(h)
-	return writeLX(h, k)
+	defer f.Close()
+	return writeLX(windows.Handle(f.Fd()), k)
 }
 
 // hostKeepOpen is hostKeep of an open file: one that was made, which was
