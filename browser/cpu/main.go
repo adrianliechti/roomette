@@ -1,8 +1,8 @@
 //go:build js && wasm
 
-// Command cpu is the guest CPU of the browser example: the AArch64 and
+// Command cpu is the guest CPU of a guest in a web page: the AArch64 and
 // x86-64 interpreters, compiled to WebAssembly. The page's worker runs the
-// kernel and calls these for its cpu_* imports (see ../web/worker.js).
+// kernel and calls these for its cpu_* imports (see ../worker.js).
 //
 // The kernel's memory is a WebAssembly.Memory that this module cannot
 // address, so the interpreters work on a copy (mmu.Mirror): each call

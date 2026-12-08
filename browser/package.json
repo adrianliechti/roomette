@@ -1,0 +1,12 @@
+{
+  "name": "roomette",
+  "description": "Linux in a web page: Roomette's kernel and guest CPUs on the browser's WebAssembly engine",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": "./roomette.js",
+  "types": "./roomette.d.ts",
+  "scripts": {
+    "test": "node --test"
+  }
+}

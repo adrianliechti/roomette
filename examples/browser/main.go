@@ -2,28 +2,38 @@
 //
 //	go run ./examples/browser
 //
-// and then open http://127.0.0.1:8080. The browser's own WebAssembly engine
-// runs the kernel (roomette.wasm), and the guest's code too: translated to
-// WebAssembly where it is hot, on the interpreters compiled to WebAssembly
-// (./cpu) where it is not. The kernel switches its tasks with JSPI, which
-// Chrome and Edge have. Add ?jit=0 to the address for the interpreters
-// alone, ?mem= for the guest's memory in MiB (256 if not given, or what
-// -memory says; at most 3968, because the guest CPU keeps a copy of the
-// memory in its own 4 GiB). x86-64 guests are offered x86-64-v3 there.
+// and then open http://127.0.0.1:8080. The page is a small one over
+// Roomette's SDK for web pages (package browser, served at roomette/): the
+// browser's own WebAssembly engine runs the kernel, and the guest's code
+// too, translated to WebAssembly where it is hot and on the interpreters
+// compiled to WebAssembly where it is not. The kernel switches its tasks
+// with JSPI, which Chrome and Edge have. Add ?jit=0 to the address for the
+// interpreters alone, ?mem= for the guest's memory in MiB (256 if not
+// given, or what -memory says; at most 3968, because the guest CPU keeps a
+// copy of the memory in its own 4 GiB). x86-64 guests are offered
+// x86-64-v3 there.
 //
 // The page boots the initramfs, which has no distro disk: it opens the
 // base shell on the console, which the page shows and types into. With
 // -files DIR, the initramfs has the files of DIR besides, at its root,
 // such as programs to run (see bench.cjs).
 //
+// The guest has a disk that outlasts the page: a file of the browser's
+// private file system (OPFS), which the base shell mounts at /data
+// (?data=NAME for another, ?data=0 for none). An image that the user
+// chooses, or that ?image= names, is a second, read-only disk.
+//
 // The guest's TCP ports are the browser's too: the page lists those that
 // the guest's programs listen on, and shows one in a frame, or a window of
-// its own, at /port/8080/ for port 8080. The page's service worker
-// (web/sw.js) serves those addresses: it sends each request, over HTTP/1.1,
-// as a stream to the worker that runs the guest, whose virtio-vsock device
-// takes it to kwbox loopback in the guest, which connects it to the port
-// of the guest's 127.0.0.1, as for the Go host's shared localhost
+// its own, at /port/8080/ for port 8080. The SDK's service worker serves
+// those addresses: it sends each request, over HTTP/1.1, as a stream to
+// the worker that runs the guest, whose virtio-vsock device takes it to
+// kwbox loopback in the guest, which connects it to the port of the
+// guest's 127.0.0.1, as for the Go host's shared localhost
 // (Config.Loopback). WebSockets and cookies do not go that way.
+//
+// With -dist DIR it serves nothing and writes the page and all it loads to
+// DIR, for any server of static files; the SDK alone is DIR/roomette.
 package main
 
 import (
@@ -36,40 +46,44 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/adrianliechti/roomette"
+	"github.com/adrianliechti/roomette/browser"
 )
 
 //go:embed web
 var web embed.FS
 
-// mostMemory is the most memory in MiB that the page gives a guest
-// (MOST_MIB in web/worker.js): the kernel's 4 GiB less what the guest CPU,
-// which keeps a copy of the memory in its own 4 GiB, needs for itself.
-const mostMemory = roomette.Max32Memory>>20 - 128
-
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "address to serve the page at")
-	memory := flag.Int64("memory", 0, fmt.Sprintf("guest memory in MiB, from %d to %d, for a page address without ?mem= (0: the page's 256)", roomette.MinMemory>>20, mostMemory))
+	memory := flag.Int64("memory", 0, fmt.Sprintf("guest memory in MiB, from %d to %d, for a page address without ?mem= (0: the page's 256)", roomette.MinMemory>>20, browser.MostMemory))
 	extra := flag.String("files", "", "a directory whose files the initramfs has besides, at its root")
+	dist := flag.String("dist", "", "write the page and what it loads to this directory, and serve nothing")
 	flag.Parse()
-	if *memory != 0 && (*memory < roomette.MinMemory>>20 || *memory > mostMemory) {
-		log.Fatalf("memory of %d MiB: it must be from %d to %d", *memory, roomette.MinMemory>>20, mostMemory)
+	if *memory != 0 && (*memory < roomette.MinMemory>>20 || *memory > browser.MostMemory) {
+		log.Fatalf("memory of %d MiB: it must be from %d to %d", *memory, roomette.MinMemory>>20, browser.MostMemory)
 	}
-	files, err := build()
+	files, err := site(*extra)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if files["files.cpio"], err = archive(*extra); err != nil {
-		log.Fatal(err)
+	if *dist != "" {
+		for name, data := range files {
+			path := filepath.Join(*dist, filepath.FromSlash(name))
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				log.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0o644); err != nil {
+				log.Fatal(err)
+			}
+		}
+		fmt.Printf("Roomette in the browser: %d files in %s\n", len(files), *dist)
+		return
 	}
-	static, _ := fs.Sub(web, "web")
-	served := http.FileServer(http.FS(static))
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/")
 		// The page reads its memory from its address.
@@ -78,7 +92,7 @@ func main() {
 			http.Redirect(w, r, "/?"+q.Encode(), http.StatusFound)
 			return
 		}
-		// The guest's ports are the service worker's (web/sw.js): an
+		// The guest's ports are the service worker's (roomette/sw.js): an
 		// address of one reaches the server only where it does not run.
 		if strings.HasPrefix(name, "port/") {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -86,14 +100,18 @@ func main() {
 			fmt.Fprint(w, `<!doctype html><p style="font:14px ui-monospace,monospace">The guest's ports are served by the page's service worker: open <a href="/">Roomette</a> first, and then this again.`)
 			return
 		}
-		if strings.HasSuffix(name, ".wasm") {
-			w.Header().Set("Content-Type", "application/wasm")
+		if name == "" {
+			name = "index.html"
 		}
-		if b, ok := files[name]; ok {
-			http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(b))
+		b, ok := files[name]
+		if !ok {
+			http.NotFound(w, r)
 			return
 		}
-		served.ServeHTTP(w, r)
+		// The files change with the program, not with the clock: a page
+		// asks for each again.
+		w.Header().Set("Cache-Control", "no-cache")
+		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(b))
 	})
 	l, err := net.Listen("tcp", *addr)
 	if err != nil {
@@ -103,34 +121,32 @@ func main() {
 	log.Fatal(http.Serve(l, nil))
 }
 
-// build makes what the page loads besides its own files: the guest CPU
-// (cpu.wasm), Go's loader for it (wasm_exec.js) and the kernel.
-func build() (map[string][]byte, error) {
-	dir, err := os.MkdirTemp("", "roomette-browser-")
+// site is the files of the page by their paths: its own (web), the SDK's
+// and what the SDK loads (roomette/), and files.cpio, an archive of the
+// files of extra for the initramfs, which is empty without any.
+func site(extra string) (map[string][]byte, error) {
+	files := map[string][]byte{}
+	err := fs.WalkDir(web, "web", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		files[strings.TrimPrefix(path, "web/")], err = web.ReadFile(path)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(dir)
-	out := filepath.Join(dir, "cpu.wasm")
-	cmd := exec.Command("go", "build", "-trimpath", "-o", out, "github.com/adrianliechti/roomette/examples/browser/cpu")
-	cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm")
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("build the guest CPU: %w", err)
-	}
-	cpu, err := os.ReadFile(out)
+	sdk, err := browser.Assets()
 	if err != nil {
 		return nil, err
 	}
-	root, err := exec.Command("go", "env", "GOROOT").Output()
-	if err != nil {
+	for name, data := range sdk {
+		files["roomette/"+name] = data
+	}
+	if files["files.cpio"], err = archive(extra); err != nil {
 		return nil, err
 	}
-	loader, err := os.ReadFile(filepath.Join(strings.TrimSpace(string(root)), "lib", "wasm", "wasm_exec.js"))
-	if err != nil {
-		return nil, err
-	}
-	return map[string][]byte{"cpu.wasm": cpu, "wasm_exec.js": loader, "roomette.wasm": roomette.Bundle32}, nil
+	return files, nil
 }
 
 // archive makes a cpio archive (newc) of the regular files of dir, which

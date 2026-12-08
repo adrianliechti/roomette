@@ -90,7 +90,21 @@ Run one with `go run ./examples/hello`. Each takes `-memory`, the guest's memory
 | [share](examples/share) | A directory of the host, mounted in the guest. |
 | [debian](examples/debian) | Debian with a persistent disk, running a command with the host's proxy servers and certificate authorities. |
 | [bench](examples/bench) | Fixed CPU, process switch, memory and disk workloads, timed. |
-| [browser](examples/browser) | The base shell in a web page: the browser's WebAssembly engine runs the kernel and the guest's code (Chrome or Edge, for JSPI). A web server that the guest runs opens in a frame or a window of the browser, at `/port/8080/`. |
+| [browser](examples/browser) | The base shell in a web page, on the [SDK for web pages](#in-a-web-page): the browser's WebAssembly engine runs the kernel and the guest's code (Chrome or Edge, for JSPI). `/data` is a disk in the browser's private file system that is there again when the page is, and an image that the user chooses is a second disk. A web server that the guest runs opens in a frame or a window of the browser, at `/port/8080/`. |
+
+## In a web page
+
+Package [`browser`](browser) is an SDK in JavaScript that boots a guest in a page of the browser, where the browser's WebAssembly engine takes the place of Roomette's compiler ([its README](browser/README.md)):
+
+```js
+import { boot } from "./roomette/roomette.js";
+
+const vm = await boot({ disks: [{ opfs: "data", format: "data" }] });
+vm.addEventListener("output", (e) => terminal.write(e.data));
+terminal.onData((text) => vm.write(text));
+```
+
+A guest there has a console, disks and sockets to the page. Its disks are files of the browser's private file system (OPFS), which take the space of what is on them and not of their size, or images in a `Blob` or in memory. Its TCP ports are streams of the page (`vm.connect(8080)`), and with the SDK's service worker addresses that a frame or a window opens. It has one CPU, at most 3968 MiB of memory and no network. `go run ./examples/browser -dist DIR` writes the example's page and the SDK, with the kernel and the guest CPU that it loads, for any server of static files.
 
 ## Built on Roomette
 
@@ -349,6 +363,8 @@ internal/
   guest/            both CPUs on their interpreters alone, for a host without a translator
   host/             the host's system and processor: memory for code, address space, ARM64 features
   wasm/             the browser's side: the format, the block builder, the runtime, the JIT
+browser/            the SDK for web pages: roomette.js for the page, worker.js and host/ (the devices) for its worker, sw.js for the ports
+  cpu/              the guest CPU of a page: both interpreters and translators, compiled for js/wasm
 tools/kernel        the kernel's sources and build
 tools/cpu           the CPUs' conformance suite
 ```
@@ -389,7 +405,7 @@ Linux hands the user register frame, page tables and an instruction budget to th
 
 **x86-64 on ARM64 hosts** keeps all sixteen general registers in X0–X15 and the XMM registers in V0–V15. N, Z and V map to SF, ZF and OF, and C to inverted CF, so every x86 condition is one ARM64 condition; each instruction computes only the flags something reads. SSE floating point uses FPCR's alternate handling where available (ARMv8.7, Apple M2 and later) to match x86 NaN and min/max behaviour. AVX and AVX2 become AdvSIMD on two 128-bit halves and AVX-512 on four, with opmasks as masks of bytes, FMA becomes FMADD/FMLA, and BMI and MOVBE become their ARM64 equivalents. SSE4.2 string compares, which glibc uses for `strcmp`, `strspn` and `strcspn`, are AdvSIMD code for every mode. Long 64-bit divisions run in a flag-preserving stub. Processors without the ARMv8.4/8.5 flag instructions run the same translations with a few more instructions.
 
-**In a browser** ([examples/browser](examples/browser)), [`internal/a64/wasm`](internal/a64/wasm) and [`internal/x64/wasm`](internal/x64/wasm) translate the architectures' blocks to WebAssembly modules that the browser compiles, with the format, the block builder and the runtime of [`internal/wasm`](internal/wasm). They use the kernel's memory directly, keep guest registers in locals, and turn a compare and the branch that reads its flags into one comparison. A runtime module per architecture dispatches between blocks through a jump cache and fills a table of guest pages from the page tables, so the Go interpreters, compiled to WebAssembly and working on a copy of the kernel's memory, see only code that is cold, faults, and the instructions without a translation: x87, MMX and system instructions, and rare forms of the others (`WT_COVERAGE=1`, below, lists them). A ZMM register is four `v128` locals and an opmask an `i64` one. An x86-64 block goes on into the next page where an instruction or a loop reaches into it, and is dropped when that page changes or the guest maps another there. Most loads and stores that cross into the next page stay in the translation, which looks up both pages before it copies either part: AArch64 code copies the parts itself, and x86-64 code, whose operands may be 64 bytes and both read and written, has the runtime copy them into a scratch area of the register frame and back.
+**In a browser** ([browser](browser)), [`internal/a64/wasm`](internal/a64/wasm) and [`internal/x64/wasm`](internal/x64/wasm) translate the architectures' blocks to WebAssembly modules that the browser compiles, with the format, the block builder and the runtime of [`internal/wasm`](internal/wasm). They use the kernel's memory directly, keep guest registers in locals, and turn a compare and the branch that reads its flags into one comparison. A runtime module per architecture dispatches between blocks through a jump cache and fills a table of guest pages from the page tables, so the Go interpreters, compiled to WebAssembly and working on a copy of the kernel's memory, see only code that is cold, faults, and the instructions without a translation: x87, MMX and system instructions, and rare forms of the others (`WT_COVERAGE=1`, below, lists them). A ZMM register is four `v128` locals and an opmask an `i64` one. An x86-64 block goes on into the next page where an instruction or a loop reaches into it, and is dropped when that page changes or the guest maps another there. Most loads and stores that cross into the next page stay in the translation, which looks up both pages before it copies either part: AArch64 code copies the parts itself, and x86-64 code, whose operands may be 64 bytes and both read and written, has the runtime copy them into a scratch area of the register frame and back.
 
 Faults, the cross-page accesses that the translators leave, and anything without a translation go back to the interpreter at the original instruction, with registers and flags exactly as the guest's processor would have left them. The interpreters raise SSE exceptions as an AMD EPYC does, masked or not, and implement every x86-64-v3 and x86-64-v4 instruction.
 
@@ -462,7 +478,7 @@ GOOS=js GOARCH=wasm go test -c -o /tmp/a64.test ./internal/a64/wasm
 cd internal/a64/wasm && env -i PATH="$PATH" node "$(go env GOROOT)/lib/wasm/wasm_exec_node.js" /tmp/a64.test
 ```
 
-The same for `./internal/x64/wasm`, and `node examples/browser/e2e.cjs` boots the browser example in headless Chromium (Playwright). To list the instructions that a translator still leaves to its interpreter, and to time translation:
+The same for `./internal/x64/wasm`. `node examples/browser/e2e.cjs` boots the browser example in headless Chromium (Playwright) and checks the SDK there: the console, the ports, and disks that are there again after the page is loaded again. `cd browser && node --test` tests what keeps a disk in a file of the browser, against a file in memory. To list the instructions that a translator still leaves to its interpreter, and to time translation:
 
 ```sh
 WT_COVERAGE=1 go test -run WasmCoverage -v ./internal/a64/wasm ./internal/x64/wasm

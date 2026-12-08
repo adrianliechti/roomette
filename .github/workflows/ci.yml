@@ -79,6 +79,14 @@ jobs:
           go run ./examples/amd64 ci-out/asm-amd64 -V | tee asm.txt
           grep -q 'version go1' asm.txt
 
+      # The SDK for web pages keeps a disk in a file of the browser: its
+      # tests run in Node, against a file in memory.
+      - name: Browser SDK (disks)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        working-directory: browser
+        run: node --test
+
       - name: Unit tests (no guests)
         if: ${{ !cancelled() }}
         timeout-minutes: 15

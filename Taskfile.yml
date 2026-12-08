@@ -14,6 +14,26 @@ tasks:
       - python3 tools/cpu/generate.py --min-coverage 90
       - go test -count=1 -run 'TestCPUConformance|TestAMD64Guest' -v .
 
+  browser:dist:
+    desc: Write the browser example and the SDK for web pages, with the kernel and the guest CPU, to a directory (dist/browser, or the argument)
+    dir: '{{.TASKFILE_DIR}}'
+    cmds:
+      - go run ./examples/browser -dist {{.CLI_ARGS | default "dist/browser"}}
+
+  browser:test:
+    desc: Test the SDK for web pages (its disks in Node; the example in headless Chromium, with Playwright)
+    dir: '{{.TASKFILE_DIR}}'
+    cmds:
+      - cd browser && node --test
+      - |
+        dir=$(mktemp -d)
+        go build -o "$dir/example" ./examples/browser
+        "$dir/example" -addr 127.0.0.1:8087 &
+        server=$!
+        trap 'kill $server; rm -rf "$dir"' EXIT
+        until curl -sf -o /dev/null http://127.0.0.1:8087/; do sleep 0.5; done
+        node examples/browser/e2e.cjs http://127.0.0.1:8087/
+
   checklocks:
     desc: Check the lock annotations of the fields and functions with gVisor's checklocks
     dir: '{{.TASKFILE_DIR}}'
