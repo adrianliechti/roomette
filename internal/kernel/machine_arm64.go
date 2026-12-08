@@ -755,9 +755,9 @@ func stp(load bool, float bool, r1, r2, base reg, off int32) uint32 {
 var zeroBlock = host.ZeroBlock()
 
 // What the benchmarks of memory.copy change, to time what the routine
-// does not do: copyBackward goes backward whenever either direction is
-// right, and copyBy16 leaves the steps of 64 bytes out.
-var copyBackward, copyBy16 bool
+// does not do: copyForward goes backward only where it must, and
+// copyBackward wherever it may.
+var copyForward, copyBackward bool
 
 // stubs says where each of them begins.
 type stubs struct {
@@ -886,26 +886,38 @@ func (m *machine) preamble(imports int) (s stubs) {
 	inside(1)
 	m.emit(0x8b1a0000) // add x0, x0, x26
 	m.emit(0x8b1a0021) // add x1, x1, x26
-	// Forward unless the target begins inside the source: forward is the
-	// direction that the processor fetches ahead in.
-	var backward int
-	if copyBackward {
+	// Backward if the target begins inside the source. Otherwise forward,
+	// unless the source is half a page or more and ends just below where
+	// the last one of that size began: then the pages come from the last to
+	// the first, as those of a file often do whose pages were free in the
+	// order of an earlier use, and backward the copy reads on from where
+	// the last one stopped, which is where the processor has fetched ahead.
+	// That is not right if the source begins inside the target.
+	m.emit(0xcb010010) // sub x16, x0, x1
+	m.emit(0xeb02021f) // cmp x16, x2
+	backward := []int{m.jcc(ccLO)}
+	switch {
+	case copyBackward:
 		m.emit(0xcb000030) // sub x16, x1, x0
 		m.emit(0xeb02021f) // cmp x16, x2
-		backward = m.jcc(ccHS)
-	} else {
-		m.emit(0xcb010010) // sub x16, x0, x1
+		backward = append(backward, m.jcc(ccHS))
+	case !copyForward:
+		m.emit(0xf120005f) // cmp x2, #2048
+		less := m.jcc(ccLO)
+		m.ctx(true, tmpReg, ctxCopied, I64)
+		m.ctx(false, 1, ctxCopied, I64)
+		m.emit(0x8b020031) // add x17, x1, x2
+		m.emit(0xcb110210) // sub x16, x16, x17
+		m.emit(0xf140061f) // cmp x16, #4096
+		apart := m.jcc(ccHS)
+		m.emit(0xcb000030) // sub x16, x1, x0
 		m.emit(0xeb02021f) // cmp x16, x2
-		backward = m.jcc(ccLO)
+		backward = append(backward, m.jcc(ccHS))
+		m.bind(fix{less, -1}, m.pos())
+		m.bind(fix{apart, -1}, m.pos())
 	}
-	by64 := func() int {
-		if copyBy16 {
-			return m.jcc(always)
-		}
-		m.emit(0xf101005f) // cmp x2, #64
-		return m.jcc(ccLO)
-	}
-	short := by64()
+	m.emit(0xf101005f) // cmp x2, #64
+	short := m.jcc(ccLO)
 	loop := m.pos()
 	// Both pairs are loaded before either is stored: the target may
 	// begin less than 64 bytes below the source.
@@ -940,10 +952,13 @@ func (m *machine) preamble(imports int) (s stubs) {
 	m.emit(0x39400030) // ldrb w16, [x1]
 	m.emit(0x39000010) // strb w16, [x0]
 	m.emit(0xd65f03c0) // ret
-	m.bind(fix{backward, -1}, m.pos())
+	for _, at := range backward {
+		m.bind(fix{at, -1}, m.pos())
+	}
 	m.emit(0x8b020000) // add x0, x0, x2
 	m.emit(0x8b020021) // add x1, x1, x2
-	short = by64()
+	m.emit(0xf101005f) // cmp x2, #64
+	short = m.jcc(ccLO)
 	loop = m.pos()
 	m.emit(0xad7f0420) // ldp q0, q1, [x1, #-32]
 	m.emit(0xadfe0c22) // ldp q2, q3, [x1, #-64]!

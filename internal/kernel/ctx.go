@@ -20,6 +20,7 @@ const (
 	ctxTableLen         // and its length
 	ctxFaultAddr        // where a memory fault of the code was (fault.go)
 	ctxFaultPC          // and the code's address that made it
+	ctxCopied           // where the source of the last memory.copy of half a page or more began (AArch64)
 	ctxArgs             // 8 general and 8 floating-point arguments, the result in the first
 	ctxGlobals   = ctxArgs + 16
 )

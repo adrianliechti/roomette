@@ -24,17 +24,13 @@ func TestBulkOtherWays(t *testing.T) {
 // bulkModes are the routines to time: the one in use first.
 var bulkModes = []bulkMode{
 	{"", func() func() { return func() {} }},
+	{"forward", func() func() {
+		copyForward = true
+		return func() { copyForward = false }
+	}},
 	{"backward", func() func() {
 		copyBackward = true
 		return func() { copyBackward = false }
-	}},
-	{"by16", func() func() {
-		copyBy16 = true
-		return func() { copyBy16 = false }
-	}},
-	{"by16-backward", func() func() {
-		copyBackward, copyBy16 = true, true
-		return func() { copyBackward, copyBy16 = false, false }
 	}},
 	{"stores", func() func() {
 		before := zeroBlock

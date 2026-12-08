@@ -9,8 +9,9 @@ import (
 
 // bulk runs memory.copy and memory.fill for every length that a step of
 // the routines begins or ends at, from targets and sources that are and are
-// not aligned, and for copies whose target begins inside the source or just
-// before it; and compares the whole memory with what Go's copy makes.
+// not aligned, for copies whose target begins inside the source or just
+// before it, and for the pages of a range from the last to the first; and
+// compares the whole memory with what Go's copy makes.
 func bulk(t *testing.T) {
 	inst := instance(t, tmod{funcs: []tfunc{
 		{name: "copy", params: []ValType{I32, I32, I32}, body: cat(get(0), get(1), get(2), []byte{0xfc, 10, 0, 0})},
@@ -57,6 +58,22 @@ func bulk(t *testing.T) {
 		}
 		if !bytes.Equal(data, want) {
 			t.Fatalf("copies of %d bytes are wrong", n)
+		}
+	}
+
+	// Sources that each end where the last one began, or just below: to
+	// targets apart, to targets that begin inside the source and to
+	// targets that the source begins inside.
+	for _, n := range []int{2047, 2048, 4080, 4096} {
+		for _, d := range []int{0x8000, 4095, 64, 1, -1, -64, -4095} {
+			pattern()
+			for from := 0x6000; from >= 0x2000; from -= 0x1000 {
+				copy(want[from+d:], want[from:from+n])
+				call("copy", uint64(from+d), uint64(from), uint64(n))
+			}
+			if !bytes.Equal(data, want) {
+				t.Fatalf("copies of %d bytes to %d bytes further, from the last page to the first, are wrong", n, d)
+			}
 		}
 	}
 

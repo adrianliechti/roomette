@@ -2,10 +2,7 @@
 
 package kernel
 
-import (
-	"fmt"
-	"testing"
-)
+import "testing"
 
 // A bulkMode is a way to copy and to fill that the benchmarks time: set
 // chooses it for the instances made from then on and returns what undoes
@@ -17,40 +14,46 @@ type bulkMode struct {
 
 // BenchmarkBulk times memory.copy and memory.fill for a page of 4 KiB,
 // which is most of what the kernel moves and clears: between two pages
-// that stay in the cache, and from pages that are not in it into a buffer
-// of 1 MiB that is, as a program reads a file. The target is a multiple of
-// 4 KiB and some bytes above the source, since what a copy last stored and
-// next loads are then the same bytes of two pages, which a processor may
-// take for the same.
+// that stay in the cache, and between a buffer of 1 MiB that does and
+// pages that do not, as a program reads and writes a file. Those pages
+// come one after the other, from the first to the last (up) or from the
+// last to the first (down): the processor fetches ahead of a copy that
+// goes the same way, across the pages.
 func BenchmarkBulk(b *testing.B) {
 	const (
 		page   = 4096
-		buffer = 1 << 20   // what a program reads into
+		buffer = 1 << 20   // what a program reads into and writes from
 		far    = 128 << 20 // more than the caches hold
-		source = 1 << 20
-		target = source + far + buffer
+		large  = 1 << 20   // where the pages that are not in the cache begin
+		small  = large + far + buffer
+		down   = 1<<32 - page
 	)
-	// Each function runs count times, on the page at from or to plus what
-	// the count of bytes so far leaves of the mask.
-	at := func(base, mask uint64) []byte {
-		return cat(get(base), get(5), get(mask), []byte{0x71, 0x6a}) // base + (done & mask)
+	// Each function runs count times, on the page at to and at from plus
+	// what the mask leaves of a position that a step moves each time.
+	at := func(base, position, mask uint64) []byte {
+		return cat(get(base), get(position), get(mask), []byte{0x71, 0x6a})
 	}
-	next := cat(get(5), i32c(page), []byte{0x6a}, set(5), get(2), i32c(1), []byte{0x6b}, tee(2), brIf(0), end)
-	params := []ValType{I32, I32, I32, I32, I32}
+	step := func(position, by uint64) []byte {
+		return cat(get(position), get(by), []byte{0x6a}, set(position))
+	}
+	next := cat(step(7, 5), step(8, 6), get(2), i32c(1), []byte{0x6b}, tee(2), brIf(0), end)
+	params := []ValType{I32, I32, I32, I32, I32, I32, I32}
 	m := tmod{funcs: []tfunc{
-		{name: "copy", params: params, locals: []ValType{I32},
-			body: cat(loop(void), at(0, 3), at(1, 4), i32c(page), []byte{0xfc, 10, 0, 0}, next)},
-		{name: "fill", params: params, locals: []ValType{I32},
-			body: cat(loop(void), at(0, 3), get(1), i32c(page), []byte{0xfc, 11, 0}, next)},
+		{name: "copy", params: params, locals: []ValType{I32, I32},
+			body: cat(loop(void), at(0, 7, 3), at(1, 8, 4), i32c(page), []byte{0xfc, 10, 0, 0}, next)},
+		{name: "fill", params: params, locals: []ValType{I32, I32},
+			body: cat(loop(void), at(0, 7, 3), get(1), i32c(page), []byte{0xfc, 11, 0}, next)},
 	}}
 	mod, err := Decode(m.bytes())
 	if err != nil {
 		b.Fatal(err)
 	}
-	memory := make([]byte, target+2*buffer)
+	memory := make([]byte, small+2*buffer)
 	for i := range memory {
 		memory[i] = byte(i)
 	}
+	// The arguments: to, from or the byte, the count, the masks of to and
+	// of from, and their steps.
 	time := func(b *testing.B, mode bulkMode, name string, args ...uint64) {
 		defer mode.set()()
 		inst, err := Instantiate(mod, Options{Memory: memory})
@@ -68,25 +71,22 @@ func BenchmarkBulk(b *testing.B) {
 		}
 	}
 	for _, mode := range bulkModes {
-		name := func(format string, args ...any) string {
+		name := func(name string) string {
 			if mode.name == "" {
-				return fmt.Sprintf(format, args...)
+				return name
 			}
-			return fmt.Sprintf(format, args...) + "/" + mode.name
+			return name + "/" + mode.name
 		}
 		if mode.name != "stores" {
-			for _, off := range []uint64{0, 16, 32, 64, 2048} {
-				b.Run(name("copy/cached/+%d", off), func(b *testing.B) {
-					time(b, mode, "copy", target+off, source, 0, 0, 0)
-				})
-				b.Run(name("copy/far/+%d", off), func(b *testing.B) {
-					time(b, mode, "copy", target+off, source, 0, buffer-1, far-1)
-				})
-			}
+			b.Run(name("copy/cached"), func(b *testing.B) { time(b, mode, "copy", small, large, 0, 0, 0, 0, 0) })
+			b.Run(name("copy/from-far/up"), func(b *testing.B) { time(b, mode, "copy", small, large, 0, buffer-1, far-1, page, page) })
+			b.Run(name("copy/from-far/down"), func(b *testing.B) { time(b, mode, "copy", small, large, 0, buffer-1, far-1, page, down) })
+			b.Run(name("copy/to-far/up"), func(b *testing.B) { time(b, mode, "copy", large, small, 0, far-1, buffer-1, page, page) })
+			b.Run(name("copy/to-far/down"), func(b *testing.B) { time(b, mode, "copy", large, small, 0, far-1, buffer-1, down, page) })
 		}
 		if mode.name == "" || mode.name == "stores" {
-			b.Run(name("fill/cached"), func(b *testing.B) { time(b, mode, "fill", target, 0, 0, 0, 0) })
-			b.Run(name("fill/far"), func(b *testing.B) { time(b, mode, "fill", source, 0, 0, far-1, 0) })
+			b.Run(name("fill/cached"), func(b *testing.B) { time(b, mode, "fill", small, 0, 0, 0, 0, 0, 0) })
+			b.Run(name("fill/far"), func(b *testing.B) { time(b, mode, "fill", large, 0, 0, far-1, 0, page, 0) })
 		}
 	}
 }
