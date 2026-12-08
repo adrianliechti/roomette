@@ -23,7 +23,7 @@ jobs:
     # A branch of this repository is tested on its pushes; a pull request
     # from a fork, here.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    name: ${{ matrix.platform }}
+    name: Test (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:

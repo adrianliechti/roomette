@@ -51,7 +51,7 @@ jobs:
     needs: programs
     # Without the programs, the workloads in x86-64 guests are left out.
     if: ${{ !cancelled() && needs.programs.result != 'skipped' }}
-    name: ${{ matrix.platform }}
+    name: Bench (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
     strategy:
