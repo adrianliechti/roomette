@@ -230,16 +230,33 @@ func (t *translator) jump(target uint64) {
 		t.probe()
 		return
 	}
-	if b := t.page.block(target & 0xfff); b != nil && b.entry != 0 && !t.page.loose {
+	if b := t.page.block(target & 0xfff); b != nil && b.entry != 0 && t.e.linking {
 		// Straight there, like a jump that link redirects later: it
 		// has a way back to the engine too, for when the page's code
 		// may have changed.
-		at := t.jmp()
+		at := t.chain()
 		binary.LittleEndian.PutUint32(t.b[at:], uint32(int64(b.entry)-int64(t.base)-int64(at)-4))
 		t.late = append(t.late, late{kind: lateChain, at: at, pc: target, linked: true})
 		return
 	}
-	t.late = append(t.late, late{kind: lateChain, at: t.jmp(), pc: target})
+	t.late = append(t.late, late{kind: lateChain, at: t.chain(), pc: target})
+}
+
+// chain is jmp for a jump that link redirects later. In code that several
+// engines run, a CPU may be about to take the jump while another redirects
+// it: its displacement is aligned, so that one store changes all of it.
+func (t *translator) chain() int {
+	if t.e.several {
+		switch (t.base + uintptr(len(t.b)) + 1) % 4 {
+		case 1:
+			t.raw(0x0f, 0x1f, 0x00) // nop
+		case 2:
+			t.raw(0x66, 0x90)
+		case 3:
+			t.raw(0x90)
+		}
+	}
+	return t.jmp()
 }
 
 // taken makes the jump at offset at the taken path of a conditional branch

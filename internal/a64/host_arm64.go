@@ -2,6 +2,7 @@ package a64
 
 import (
 	"encoding/binary"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/adrianliechti/roomette/internal/host"
@@ -62,7 +63,7 @@ type hostState struct {
 }
 
 // install copies host code to the arena and returns its address.
-func (e *Engine) install(w []uint32) uintptr {
+func (e *Code) install(w []uint32) uintptr {
 	p := e.code[e.pos : e.pos+4*len(w)]
 	host.BeginWrite()
 	for i, v := range w {
@@ -74,7 +75,7 @@ func (e *Engine) install(w []uint32) uintptr {
 }
 
 // emitStubs makes the code that enters and leaves translated code.
-func (e *Engine) emitStubs() {
+func (e *Code) emitStubs() {
 	var a asm
 	pairs := func(f func(h1, h2 uint32, off int64), one func(h uint32, off uint32)) {
 		// The guest registers that live in host registers: two that
@@ -198,9 +199,10 @@ func (e *Engine) syncOut(regs []byte) {
 }
 
 // patch makes the branch at site go to target.
-func (e *Engine) patch(site, target uintptr) {
+func (e *Code) patch(site, target uintptr) {
 	i := int(site - e.codeBase)
 	host.BeginWrite()
-	binary.LittleEndian.PutUint32(e.code[i:], bAbs(site, 0, target))
+	// One instruction, which the other CPUs see change at once.
+	atomic.StoreUint32((*uint32)(unsafe.Pointer(&e.code[i])), bAbs(site, 0, target))
 	host.EndWrite(unsafe.Pointer(&e.code[i]), 4)
 }

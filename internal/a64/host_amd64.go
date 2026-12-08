@@ -2,8 +2,10 @@ package a64
 
 import (
 	"encoding/binary"
-	"github.com/adrianliechti/roomette/internal/host"
+	"sync/atomic"
 	"unsafe"
+
+	"github.com/adrianliechti/roomette/internal/host"
 )
 
 // The x86-64 host: what the engine needs from the code generator besides
@@ -18,7 +20,7 @@ type hostState struct {
 }
 
 // install copies host code to the arena and returns its address.
-func (e *Engine) install(b []byte) uintptr {
+func (e *Code) install(b []byte) uintptr {
 	p := e.code[e.pos : e.pos+len(b)]
 	host.BeginWrite()
 	copy(p, b)
@@ -39,7 +41,7 @@ const (
 )
 
 // emitStubs makes the code that enters and leaves translated code.
-func (e *Engine) emitStubs() {
+func (e *Code) emitStubs() {
 	var a x86
 	a.mov(true, xSt, xr(rdi))
 	a.mxcsr(3, slot(slotHostMX))
@@ -120,10 +122,17 @@ func (e *Engine) syncOut(regs []byte) {
 	}
 }
 
-// patch makes the jump at site go to target.
-func (e *Engine) patch(site, target uintptr) {
+// patch makes the jump at site go to target. In code that several engines
+// run, the jump's displacement is aligned (translator.chain), and the other
+// CPUs see it change at once.
+func (e *Code) patch(site, target uintptr) {
 	i := int(site - e.codeBase)
 	host.BeginWrite()
-	binary.LittleEndian.PutUint32(e.code[i+1:], uint32(int64(target)-int64(site)-5))
+	rel := uint32(int64(target) - int64(site) - 5)
+	if p := unsafe.Pointer(&e.code[i+1]); uintptr(p)%4 == 0 {
+		atomic.StoreUint32((*uint32)(p), rel)
+	} else {
+		binary.LittleEndian.PutUint32(e.code[i+1:], rel)
+	}
 	host.EndWrite(unsafe.Pointer(&e.code[i]), 5)
 }

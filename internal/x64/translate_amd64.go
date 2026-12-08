@@ -449,6 +449,17 @@ func (t *translator) probe() {
 	t.jmpMem(xmi(hSt, hB, 0, jcOff+8))
 }
 
+// probeStub makes the code that exit d of a jump to a block of its own page
+// goes by way of the jump cache with (engine.probe), and returns where it
+// is.
+func (e *engine) probeStub(d *exitDesc) uintptr {
+	t := &translator{e: e, valid: d.valid, base: e.codeBase + uintptr(e.pos), n: d.k}
+	t.pcConst(hA, d.pc)
+	t.probe()
+	e.exits.at(uint64(t.exits[0])).refund = d.refund
+	return e.install(t.b)
+}
+
 // jcFind puts the place of the jump cache's entry for the pc in hA in hB,
 // and in RCX what is zero if the entry is the pc's.
 func (t *translator) jcFind() {
@@ -467,7 +478,7 @@ func (t *translator) jump(target int64) {
 	if t.mapped {
 		if target == int64(t.start) && t.loop != 0 {
 			// The block again, with its registers as they are.
-			at := t.jmp()
+			at := t.chain()
 			le.PutUint32(t.b[at:], uint32(t.loop-at-4))
 			t.addLate(late{kind: lateSelf, at: at, target: target, linked: true})
 			return
@@ -487,13 +498,30 @@ func (t *translator) jump(target int64) {
 	}
 	// A block that ends in the page after is looked at before it
 	// runs (find), which a branch straight to it would pass by.
-	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 && b.tail == nil && !t.pg.loose {
-		at := t.jmp()
+	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 && b.tail == nil && t.e.linking {
+		at := t.chain()
 		le.PutUint32(t.b[at:], uint32(int64(b.direct)-int64(t.base)-int64(at)-4))
 		t.addLate(late{kind: lateChain, at: at, target: target, linked: true})
 		return
 	}
-	t.addLate(late{kind: lateChain, at: t.jmp(), target: target})
+	t.addLate(late{kind: lateChain, at: t.chain(), target: target})
+}
+
+// chain is jmp for a jump that may be patched (Code.patch). In code that
+// several engines run its displacement is aligned, so that a CPU that runs
+// it sees it whole: before or after the patch.
+func (t *translator) chain() int {
+	if t.e.several {
+		switch (t.base + uintptr(len(t.b)) + 1) % 4 {
+		case 1:
+			t.raw(0x0f, 0x1f, 0x00) // nop
+		case 2:
+			t.raw(0x66, 0x90)
+		case 3:
+			t.raw(0x90)
+		}
+	}
+	return t.jmp()
 }
 
 // regIsDigit reports whether the reg field of a general instruction is part
@@ -1450,7 +1478,7 @@ func (e *engine) emitBlock(b *block, insts []tinst, mem []byte, joined bool) (*t
 	if t.z.on() && t.z.first == 0 {
 		t.mapIn(hB)
 		accept = len(t.b)
-		if insts[len(insts)-1].tail == nil && !pg.loose {
+		if insts[len(insts)-1].tail == nil && t.e.linking {
 			t.loop = len(t.b)
 		}
 	}
