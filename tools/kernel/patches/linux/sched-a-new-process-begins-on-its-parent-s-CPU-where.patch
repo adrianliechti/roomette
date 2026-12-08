@@ -45,10 +45,13 @@ the wait has a time, stay_share_us (200, a parameter of the kernel).
 A timer on the CPU takes one that still waits then to an idle CPU,
 which it can do at once: a child has not run yet, and the program that
 gave way was let go for that time (sched_stay_release()) and begins on
-a fresh stack where it runs next. The parent keeps its CPU, its stack
-and the code compiled for it there. The time is that of a few wakeups
-of a host thread, as KVM's halt_poll_ns is: a shell is asleep 25 us
-after its command's execve().
+a fresh stack where it runs next. Only a task of the fair class waits
+so, and only such a program is let go. It moves as the load balancer would
+move it, and the timer keeps no reference to it: it looks for the task
+among those queued on its CPU. The parent keeps its CPU, its stack and
+the code compiled for it there. The time is that of a few wakeups of a
+host thread, as KVM's halt_poll_ns is: a shell is asleep 25 us after
+its command's execve().
 
 On four CPUs a loop of 300 short commands takes 40 ms, from 70 ms, and
 30 ms on one; 20000 turns of two programs through two pipes take 0.9 s,
@@ -89,20 +92,20 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 + * Let what else runs here run first, for as long as the scheduler has two
 + * share a CPU (sched_stay_share()): after that time it takes current to an
 + * idle CPU, so current is let go as in kw_stay_schedule(), and then begins
-+ * there on a fresh stack and does not return from here.
++ * there on a fresh stack and does not return from here. Only one that the
++ * scheduler has wait is let go: what sched_stay_release() asks of the
++ * stopper wants the schedule() that follows it.
 + */
 +static void kw_give_way(void)
 +{
 +	struct task_struct *p = current;
 +
-+	if (!sched_stay_release(-1))
++	if (!sched_stay_share(p) || !sched_stay_release(-1))
 +		return;
 +	p->thread.movable = 1;
-+	if (sched_stay_share(p))
-+		yield();
++	yield();
 +	p->thread.movable = 0;
 +	migrate_disable();
-+	sched_stay_shared();
 +}
 +
 +/* An idle CPU that @p may run on, or -1. */
@@ -177,20 +180,19 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 diff --git a/include/linux/sched.h b/include/linux/sched.h
 --- a/include/linux/sched.h
 +++ b/include/linux/sched.h
-@@ -1948,6 +1948,9 @@ extern void relax_compatible_cpus_allowed_ptr(struct task_struct *p);
+@@ -1948,6 +1948,8 @@ extern void relax_compatible_cpus_allowed_ptr(struct task_struct *p);
  /* Tasks held on their CPU by their stack (init/Kconfig, ARCH_TASKS_STAY_ON_CPU). */
  extern bool sched_stay_release(int dest);
  extern void sched_stay_switch_tail(struct task_struct *prev);
 +extern bool sched_stay_alone(void);
 +extern bool sched_stay_share(struct task_struct *p);
-+extern void sched_stay_shared(void);
  /*
   * Arch, called with p->pi_lock held (and its runqueue's lock, but for a
   * wakeup). May @p, held, be given an affinity that excludes its CPU (and
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
-@@ -2792,6 +2792,120 @@ int push_cpu_stop(void *arg)
+@@ -2792,6 +2792,105 @@ int push_cpu_stop(void *arg)
  }
  
  #ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
@@ -225,7 +227,10 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
 +static unsigned int stay_share_us = 200;
 +core_param(stay_share_us, stay_share_us, uint, 0644);
 +
-+/* The one that waits on a CPU, with a reference, and its time. */
++/*
++ * The one that waits on a CPU, and its time. Not a reference: the timer
++ * looks for the task among those queued here, and finds none that is gone.
++ */
 +struct stay_share {
 +	struct hrtimer		timer;
 +	struct task_struct	*task;
@@ -235,25 +240,26 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
 +static enum hrtimer_restart stay_share_expired(struct hrtimer *timer)
 +{
 +	struct stay_share *share = container_of(timer, struct stay_share, timer);
-+	struct task_struct *p = share->task;
 +	struct rq *rq = this_rq();
++	struct task_struct *p;
 +	struct rq_flags rf;
 +	int dest;
 +
-+	if (!p)
-+		return HRTIMER_NORESTART;
-+	share->task = NULL;
 +	/* The move changes the rq, and the lock held with it. */
 +	context_unsafe_alias(rq);
-+	raw_spin_lock(&p->pi_lock);
 +	rq_lock(rq, &rf);
-+	/*
-+	 * Still waiting here, and not held: a child has not run yet, and a
-+	 * program that gave way has not come back from that (the arch let
-+	 * it go for the time).
-+	 */
-+	if (task_rq(p) == rq && task_on_rq_queued(p) && !task_on_cpu(rq, p) &&
-+	    !is_migration_disabled(p) && !p->se.sched_delayed) {
++	list_for_each_entry(p, &rq->cfs_tasks, se.group_node) {
++		if (p != share->task)
++			continue;
++		/*
++		 * Still waiting here, and not held: a child has not run yet,
++		 * and a program that gave way has not come back from that (the
++		 * arch let it go for the time). It moves as the load balancer
++		 * would move it, with the locks of the two CPUs.
++		 */
++		if (task_on_cpu(rq, p) || is_migration_disabled(p) ||
++		    p->se.sched_delayed)
++			break;
 +		for_each_cpu_wrap(dest, p->cpus_ptr, cpu_of(rq)) {
 +			if (dest != cpu_of(rq) && available_idle_cpu(dest) &&
 +			    cpu_active(dest)) {
@@ -262,56 +268,37 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
 +				break;
 +			}
 +		}
++		break;
 +	}
 +	rq_unlock(rq, &rf);
-+	raw_spin_unlock(&p->pi_lock);
-+	put_task_struct(p);
 +	return HRTIMER_NORESTART;
 +}
 +
 +/*
-+ * @p waits on this CPU from now on, as above: current, which the arch has
-+ * let go (sched_stay_release()) and which yields next, or a child that
++ * @p waits on this CPU from now on, as above: current, which the arch
++ * lets go (sched_stay_release()) and which yields next, or a child that
 + * current made. False if it is not one to wait. The time is that of the
 + * last one that began to wait: one before it has run by now, or has more
 + * beside it than a parent, and the tick sees to it.
 + */
 +bool sched_stay_share(struct task_struct *p)
 +{
-+	struct task_struct *last;
 +	struct stay_share *share;
 +
 +	if (p->sched_class != &fair_sched_class)
 +		return false;
 +	guard(irqsave)();
 +	share = this_cpu_ptr(&stay_share);
-+	last = share->task;
-+	share->task = get_task_struct(p);
++	share->task = p;
 +	hrtimer_start(&share->timer, us_to_ktime(stay_share_us),
 +		      HRTIMER_MODE_REL_PINNED_HARD);
-+	if (last)
-+		put_task_struct(last);
 +	return true;
-+}
-+
-+/* current, which waited here (sched_stay_share()), runs here again. */
-+void sched_stay_shared(void)
-+{
-+	struct stay_share *share;
-+
-+	guard(irqsave)();
-+	share = this_cpu_ptr(&stay_share);
-+	if (share->task != current)
-+		return;
-+	hrtimer_try_to_cancel(&share->timer);
-+	share->task = NULL;
-+	put_task_struct(current);
 +}
 +
  /*
   * The move sched_stay_release() asks of the stopper. One per CPU: the
   * stopper runs it as soon as the task is off the CPU, before anything else
-@@ -3792,10 +3906,19 @@ static void stay_wake_target(struct task_struct *p, int cpu, int wake_flags)
+@@ -3792,10 +3891,19 @@ static void stay_wake_target(struct task_struct *p, int cpu, int wake_flags)
  	    p->nr_cpus_allowed == 1 || available_idle_cpu(cpu) ||
  	    !arch_stay_may_move(p))
  		return;
@@ -321,7 +308,7 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
 +	 * CPU and what it has there: the child, which begins a program, is
 +	 * the one that the arch moves if both go on running.
 +	 */
-+	if (this_cpu == cpu && current->in_execve &&
++	if (this_cpu == cpu && in_task() && current->in_execve &&
 +	    p == rcu_access_pointer(current->real_parent))
 +		return;
  	if (wake_flags & WF_SYNC) {
@@ -332,7 +319,7 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
  		    cpumask_test_cpu(this_cpu, &p->cpus_mask)) {
  			arch_stay_move_to(p, this_cpu);
  			return;
-@@ -5146,6 +5269,38 @@ u64 to_ratio(u64 period, u64 runtime)
+@@ -5146,6 +5254,38 @@ u64 to_ratio(u64 period, u64 runtime)
  	return div64_u64(runtime << BW_SHIFT, period);
  }
  
@@ -371,7 +358,7 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
  /*
   * wake_up_new_task - wake up a newly created task for the first time.
   *
-@@ -5158,6 +5313,7 @@ void wake_up_new_task(struct task_struct *p)
+@@ -5158,6 +5298,7 @@ void wake_up_new_task(struct task_struct *p)
  	struct rq_flags rf;
  	struct rq *rq;
  	int wake_flags = WF_FORK;
@@ -379,7 +366,7 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
  
  	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
  	WRITE_ONCE(p->__state, TASK_RUNNING);
-@@ -5170,14 +5326,23 @@ void wake_up_new_task(struct task_struct *p)
+@@ -5170,14 +5311,23 @@ void wake_up_new_task(struct task_struct *p)
  	 * as we're not fully set-up yet.
  	 */
  	p->recent_used_cpu = task_cpu(p);
@@ -405,7 +392,7 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
  	if (p->sched_class->task_woken) {
  		/*
  		 * Nothing relies on rq->lock after this, so it's fine to
-@@ -5878,6 +6043,13 @@ void sched_exec(void)
+@@ -5878,6 +6028,13 @@ void sched_exec(void)
  			do_set_cpus_allowed(p, &ac);
  		task_rq_unlock(rq, p, &rf);
  	}
@@ -419,7 +406,7 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
  #endif
  	scoped_guard (raw_spinlock_irqsave, &p->pi_lock) {
  		dest_cpu = p->sched_class->select_task_rq(p, task_cpu(p), WF_EXEC);
-@@ -9373,6 +9545,10 @@ void __init sched_init(void)
+@@ -9373,6 +9530,10 @@ void __init sched_init(void)
  		rcuwait_init(&rq->hotplug_wait);
  #endif
  		hrtick_rq_init(rq);

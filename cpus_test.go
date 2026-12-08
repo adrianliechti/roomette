@@ -123,6 +123,59 @@ exec $B poweroff -f
 	}
 }
 
+// A program that begins again and again while another process changes the
+// CPUs it may run on (testdata/sched.c), beside programs that keep two of
+// the four CPUs busy: with the policy SCHED_FIFO, which gives way to nothing
+// where it begins, and without. A kernel that asked a CPU's stopper twice to
+// move it left that CPU with nothing but its stopper, and the guest hung
+// when the next program was sent there.
+func TestGuestSchedStorm(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	rounds, again := 8, 3000
+	if raceEnabled {
+		rounds, again = 2, 300
+	}
+	files := map[string][]byte{
+		"again": []byte("#!/bin/sh\n[ \"$1\" -gt 0 ] || exit 0\nexec /bin/busybox sh /again $(($1 - 1))\n"),
+		"init": []byte(fmt.Sprintf(`#!/bin/busybox sh
+B=/bin/busybox
+/sched-arm64 pin 1 $B sh -c 'while :; do :; done' & b0=$!
+/sched-amd64 pin 2 $B sh -c 'while :; do :; done' & b1=$!
+i=0
+while [ $i -lt %d ]; do
+	a=arm64; [ $((i %% 2)) = 1 ] && a=amd64
+	if [ $((i %% 4)) = 3 ]; then $B sh /again %d & else /sched-$a fifo 10 $B sh /again %d & fi
+	p=$!
+	/sched-$a flip $p 5 a || echo "FAILED flip: $?"
+	wait $p || echo "FAILED again: $?"
+	for m in 1 2 4 8; do /sched-$a pin $m $B true || echo "FAILED pin $m: $?"; done
+	echo ROUND
+	i=$((i+1))
+done
+kill $b0 $b1
+echo STORM-DONE
+exec $B poweroff -f
+`, rounds, again, again)),
+	}
+	for _, name := range []string{"arm64", "amd64"} {
+		elf, err := os.ReadFile("testdata/sched-" + name + ".elf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		files["sched-"+name] = elf
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	var console bytes.Buffer
+	err := Run(ctx, Config{Kernel: Bundle, CPUs: 4, Console: &console, InitFiles: files})
+	out := strings.ReplaceAll(console.String(), "\r", "")
+	if err != nil || strings.Count(out, "ROUND\n") != rounds || strings.Contains(out, "FAIL") || !strings.Contains(out, "STORM-DONE") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
 // Programs of several threads (testdata/threads.c) on a guest's CPUs: what
 // they do with atomic instructions, with locks and with code that one
 // thread writes while the others run it comes out as on one CPU.
