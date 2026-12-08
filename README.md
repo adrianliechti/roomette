@@ -18,7 +18,7 @@ Roomette requires Go 1.27.4 or later.
 go get github.com/adrianliechti/roomette
 ```
 
-The embedded kernel and initramfs add about 7.5 MiB to the executable.
+The embedded kernel and initramfs add about 8.9 MiB to the executable.
 
 ## Usage
 
@@ -68,7 +68,7 @@ hello from Linux 7.3.8+ aarch64
 | `Loopback` | Shares the host's `localhost` with the guest's, in both directions, for TCP and UDP. Needs `Network`. See [Shared localhost](#shared-localhost). |
 | `Sockets` | The guest's `AF_VSOCK` sockets, from `vsock.New`: streams between guest programs and this process with no network between them. See [Sockets](#sockets). |
 | `Shares` | File systems of the host, such as a directory, that the guest mounts with `mount -t virtiofs`. See [Shared directories](#shared-directories). |
-| `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 128 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory, on Linux in huge pages of 2 MiB where the system has them free (which makes a guest that fills its memory a fifth faster), and those that it frees go back to the host within seconds. When the host's own memory runs short, it takes back what else the guest can spare, mostly its page cache, and the guest takes memory again as it needs it: below a tenth of the system's memory free on Linux, counting the limit of the process's cgroup and the page cache that the system can drop, the system's warning on macOS, and below a tenth of physical memory on Windows. The kernel touches about 1.5 % of them when it boots, for its record of every page: 2 GiB and a second for a guest of 128 GiB. |
+| `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 128 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory, on Linux in huge pages of 2 MiB where the system has them free (which makes a guest that fills its memory a fifth faster), and those that it frees go back to the host within seconds. When the host's own memory runs short, it takes back what else the guest can spare, mostly its page cache, and the guest takes memory again as it needs it: below a tenth of the system's memory free on Linux, counting the limit of the process's cgroup and the page cache that the system can drop, the system's warning on macOS, and below a tenth of physical memory on Windows. The kernel touches about 1.6 % of them when it boots, for its record of every page: 2 GiB and a second for a guest of 128 GiB. |
 | `CPUs` | How many CPUs the guest has, from 1 to 16. 0 means 1. Each one is a thread of the host, and guest programs run on all of them at once. See [the limitations](#limitations) for what takes turns instead. |
 
 There are three places to hook into the boot:
@@ -131,6 +131,8 @@ x86-64-v4 is offered only there because only there it costs nothing. Translated 
 | `strlen` | 74 | 73 | 74 | 86 | 87 |
 | `memchr` | 72 | 71 | 69 | 75 | 77 |
 | `memchr` | 72 | 74 | 76 | 70 | 73 |
+
+Containers run as on Linux elsewhere. The kernel has namespaces, overlayfs, seccomp's filters, bridges and veth pairs, nf_tables with the layer that `iptables-nft` speaks through, keyrings, and cgroup2 with the controllers for memory, CPU and processes, and with several CPUs for cpusets, with which container runtimes and the kubelet set their limits: a container that outgrows `memory.max` meets the OOM killer, and one with `cpu.max` gets its share of a CPU and no more. kubeadm's checks pass, with a warning for the io and hugetlb controllers, which the kernel does not have.
 
 ## Networking
 
@@ -408,6 +410,7 @@ The kernel command line takes `kw.isa=` and `kw.x86isa=` to offer guests fewer f
 - A share serves a request on the guest CPU that makes it, and that CPU waits for the host's file system: a directory on a slow drive holds it for as long.
 - A system call crosses from compiled kernel code into Go and from there into translated code, and back, so code that makes many system calls runs slower. Reading the clock is none: every program has the kernel's vDSO, of its own architecture, which reads the time that the kernel keeps and the counter that `CNTVCT_EL0` and `RDTSC` read, the host's monotonic nanoseconds. `clock_gettime` takes about 85 ns on a 4-core x86-64 host, against some 300 ns as a system call.
 - An x86-64 host has fewer registers to spare than an AArch64 guest uses, so most AArch64 guest registers live in memory there.
+- cgroup2 has no io, hugetlb, RDMA or misc controller, and there is no cgroup v1. A task that a new `cpuset.cpus` leaves out moves to one of its CPUs when it next returns to user mode, so one that sleeps in the kernel stays where it was until it wakes. The memory controller makes page faults and writes to tmpfs about a tenth slower, and costs 8 bytes of every 4 KiB of the guest's memory ([the kernel's README](tools/kernel/README.md#port-history)).
 - SVE2, SME and MTE are not implemented. AVX-512's gathers and scatters run on the interpreter, and so do VRCP14 and VRSQRT14 on processors whose approximations are not the interpreter's.
 
 ## Development
