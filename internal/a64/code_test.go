@@ -138,7 +138,9 @@ func TestSharedCodeReset(t *testing.T) {
 		m.run(counting...)
 	}
 	code := ms[0].e.Code
-	code.pos = len(code.code) - code.spare() + 1
+	// Room for less than the code spares, at a place aligned for any
+	// host's instructions.
+	code.pos = len(code.code) - code.spare() + 16
 	ms[0].code(codeVA, 0xd2800540, svc) // mov x0, #42
 	ms[0].e.Flush(codeVA, codeVA+0x1000)
 	ms[0].start(codeVA)

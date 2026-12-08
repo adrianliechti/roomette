@@ -216,7 +216,9 @@ func TestSharedCodeReset(t *testing.T) {
 	for _, c := range cpus {
 		runCalls(t, c)
 	}
-	code.pos = len(code.code) - code.spare() + 1
+	// Room for less than the code spares, at a place aligned for any
+	// host's instructions.
+	code.pos = len(code.code) - code.spare() + 16
 	setFunction(m, 6)
 	cpus[0].Changed(m.page[1][:])
 	if got := runCalls(t, cpus[0]); got != 6 {
