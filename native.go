@@ -133,6 +133,11 @@ type siblings struct {
 	// joins; alone says that one waits to.
 	lone  sync.Mutex
 	alone atomic.Int32
+	// fast and x86 are the code of the CPUs' translators of AArch64 code
+	// and of x86-64 code, which all of them run (a64.Code, x64.Code),
+	// unless ROOMETTE_NATIVE_SHARE is 0.
+	fast *a64.Code
+	x86  *x64.Code
 }
 
 // The bits of a page's word: 16 of each kind, one for each CPU.
@@ -235,6 +240,16 @@ func (s *siblings) join(n *native) {
 	})
 	n.fast.Covers(n.covered)
 	n.x86.Covers(n.covered)
+	// The CPUs' translated code that stores into a page unheard takes
+	// the branches that one CPU made to go straight to another block of
+	// the page, if they run the same code: there are none while it does,
+	// nor while an interpreter stores into the page.
+	open := func(page []byte) bool {
+		word := s.pages[s.index(page)].Load()
+		return n.besides(word, fastBits)|n.besides(word, x86Bits)|n.besides(word, refBits) != 0
+	}
+	n.fast.Linkable(open)
+	n.x86.Linkable(open)
 	n.ref.Space().OnAlone(n.alone)
 	cpus = append(slices.Clone(cpus), n)
 	s.cpus.Store(&cpus)
@@ -409,7 +424,10 @@ func (n *native) storing(page []byte, list, kind int) (leave bool) {
 		n.opened[list] = map[uint32]struct{}{}
 	}
 	n.opened[list][i] = struct{}{}
-	if tight := n.besides(word.Or(mine), tightBits); tight != 0 {
+	old = word.Or(mine)
+	n.fast.Opened(page)
+	n.x86.Opened(page)
+	if tight := n.besides(old, tightBits); tight != 0 {
 		n.looks++
 		n.post(tight, i, askLook)
 	}
@@ -654,7 +672,11 @@ func (n *native) alone(f func()) {
 
 // newTier makes a CPU's tier on the guest's memory, whose counter reads
 // clock (a64.Interpreter.SetClock).
-func newTier(ram []byte, clock func() uint64) (*native, error) {
+//
+// The CPUs of a guest with several, others, run the code that any of their
+// translators made (a64.Code, x64.Code), unless ROOMETTE_NATIVE_SHARE is 0:
+// then each translates what it runs for itself.
+func newTier(ram []byte, clock func() uint64, others *siblings) (*native, error) {
 	n := &native{ram: ram, fullISA: true, timed: os.Getenv("ROOMETTE_NATIVE_STATS") != "", began: time.Now()}
 	if os.Getenv("ROOMETTE_NATIVE") != "0" && nativeAvailable() {
 		size := a64.CodeSize
@@ -662,7 +684,16 @@ func newTier(ram []byte, clock func() uint64) (*native, error) {
 			size = mib << 20
 		}
 		var err error
-		n.fast, err = a64.New(ram, size)
+		if others == nil || !shareCode() {
+			n.fast, err = a64.New(ram, size)
+		} else {
+			if others.fast == nil {
+				others.fast, err = a64.NewCode(size, true)
+			}
+			if err == nil {
+				n.fast = a64.NewWith(ram, others.fast)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -676,6 +707,12 @@ func newTier(ram []byte, clock func() uint64) (*native, error) {
 	}
 	n.ref = a64.NewInterpreter(ram, n.fast)
 	n.x86 = x64.New(ram, n.ref.Space())
+	if n.fast != nil && others != nil && shareCode() {
+		if others.x86 == nil {
+			others.x86 = x64.NewCode(true)
+		}
+		n.x86.ShareCode(others.x86)
+	}
 	n.ref.SetClock(clock)
 	n.x86.SetClock(clock)
 	if n.fast != nil {
@@ -699,6 +736,10 @@ func newTier(ram []byte, clock func() uint64) (*native, error) {
 	}
 	return n, nil
 }
+
+// shareCode says whether the CPUs of a guest run the code that any of them
+// translated: unless ROOMETTE_NATIVE_SHARE is 0.
+func shareCode() bool { return os.Getenv("ROOMETTE_NATIVE_SHARE") != "0" }
 
 func (n *native) close() {
 	if n.timed {
@@ -739,6 +780,16 @@ func (n *native) addressSpace(cpu uint64) (base, pgd uint64) {
 }
 
 func (n *native) runX64(cpu, regs uint64) uint64 {
+	ev := n.runX86(cpu, regs)
+	if s := n.others; s != nil && s.x86 != nil && s.x86.Full() {
+		// Code that all the CPUs run starts again once none of them
+		// does.
+		n.alone(s.x86.Reset)
+	}
+	return ev
+}
+
+func (n *native) runX86(cpu, regs uint64) uint64 {
 	if !n.timed {
 		return n.x86.Run(cpu, regs)
 	}
@@ -805,7 +856,7 @@ func reportX64(s *x64.Stats) {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "native: x86-64: %d blocks of %d instructions in %d bytes, %d not translated; %d entries, %d misses (%d filled), %d links, %d resets\n",
-		s.Blocks, s.Insts, s.Bytes, s.Untranslated, s.Enters, s.Misses, s.Fills, s.Links, s.Resets-1)
+		s.Blocks, s.Insts, s.Bytes, s.Untranslated, s.Enters, s.Misses, s.Fills, s.Links, s.Resets)
 	fmt.Fprintf(os.Stderr, "native: x86-64: interpreter exits: %d at a block's start, %d budget, %d inside a block, %d for an access (%d of them for two pages with one place in the table); %d flushes (%d full), %d finds, %d pages compared, %d loosened, %d changed, %d blocks dropped, %d unlinked; %d blocks ran after a look at a page that another CPU stored into\n",
 		s.Why[0], s.Why[1], s.Why[2], s.Why[3], s.Turns, s.Flushes, s.FullFlushes, s.Finds, s.Compares, s.Loosened, s.Changed, s.Drops, s.Unlinks, s.Once)
 	fmt.Fprintf(os.Stderr, "native: x86-64: %d switches to another address space, %d of them to one whose tables were kept; %d accesses into two pages, %d of them made by the engine\n", s.Switches, s.Kept, s.Straddles, s.Spans)
@@ -844,6 +895,11 @@ func (n *native) run(cpu, regs uint64) uint64 {
 		limit := budget()
 		if n.fast != nil && n.fullISA && limit != 0 && limit <= 1<<63-1 && (irq == 0 || binary.LittleEndian.Uint32(n.ram[irq:]) == 0) {
 			steps, event := n.fast.Run(cpu, regs, false)
+			if n.others != nil && n.fast.Full() {
+				// Code that all the CPUs run starts again once none of
+				// them does.
+				n.alone(n.fast.Reset)
+			}
 			if event >= 0 {
 				return uint64(event)
 			}
