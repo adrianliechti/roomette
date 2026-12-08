@@ -4,7 +4,6 @@ package a64
 
 import (
 	"errors"
-	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -27,7 +26,7 @@ import (
 // as it would have with code of its own. Starting again takes every CPU out
 // of translated code first (Full, Reset).
 type Code struct {
-	mu sync.Mutex
+	mu host.Mutex
 	// several says that more than one engine uses the code, and so that
 	// mu is taken.
 	several bool

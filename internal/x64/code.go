@@ -5,7 +5,6 @@ package x64
 import (
 	"os"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -28,7 +27,7 @@ import (
 // translated code first (Full, Reset). The host's memory for it is mapped
 // when the first x86-64 program runs.
 type Code struct {
-	mu sync.Mutex
+	mu host.Mutex
 	// several says that more than one translator uses the code, and so
 	// that mu is taken.
 	several bool
