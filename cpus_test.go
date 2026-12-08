@@ -63,6 +63,66 @@ exec $B poweroff -f
 	}
 }
 
+// Where a process begins on a guest with two CPUs. A command of a shell
+// that waits for it begins on the shell's CPU: to begin on the other one
+// took a wakeup of that CPU's goroutine, and two of the shell's, for every
+// command. A child whose parent goes on running is on the other CPU soon
+// after, and not at the next tick.
+func TestGuestSpawnPlacement(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	// The CPU of a task is field 39 of its stat, and the 37th after the
+	// name, which may have spaces.
+	script := `#!/bin/busybox sh
+B=/bin/busybox
+$B mount -t proc proc /proc
+i=0; same=0
+while [ $i -lt 20 ]; do
+	$B cut -d' ' -f39 /proc/self/stat > /there
+	read -r there < /there
+	read -r s < /proc/$$/stat; set -- ${s##*) }
+	[ "$there" = "${37}" ] && same=$((same+1))
+	i=$((i+1))
+done
+echo SAME=$same
+i=0; apart=0
+while [ $i -lt 5 ]; do
+	(read -r s < /proc/self/stat; set -- ${s##*) }; echo ${37} > /there) &
+	j=0; while [ $j -lt 3000 ]; do j=$((j+1)); done
+	read -r s < /proc/$$/stat; set -- ${s##*) }
+	wait
+	read -r there < /there
+	[ "$there" != "${37}" ] && apart=$((apart+1))
+	i=$((i+1))
+done
+echo APART=$apart
+echo PLACEMENT-DONE
+exec $B poweroff -f
+`
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	var console bytes.Buffer
+	err := Run(ctx, Config{Kernel: Bundle, CPUs: 2, Console: &console, InitFiles: map[string][]byte{"init": []byte(script)}})
+	out := strings.ReplaceAll(console.String(), "\r", "")
+	var same, apart int
+	for _, line := range strings.Split(out, "\n") {
+		fmt.Sscanf(line, "SAME=%d", &same)
+		fmt.Sscanf(line, "APART=%d", &apart)
+	}
+	if err != nil || !strings.Contains(out, "PLACEMENT-DONE") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	// Not all of them: the kernel's own threads run on the CPUs too.
+	t.Logf("%d of 20 commands began on their shell's CPU, %d of 5 children left a busy parent's", same, apart)
+	if same < 15 {
+		t.Errorf("%d of 20 commands began on their shell's CPU\n%s", same, out)
+	}
+	if apart < 3 {
+		t.Errorf("%d of 5 children of a parent that went on left its CPU\n%s", apart, out)
+	}
+}
+
 // Programs of several threads (testdata/threads.c) on a guest's CPUs: what
 // they do with atomic instructions, with locks and with code that one
 // thread writes while the others run it comes out as on one CPU.

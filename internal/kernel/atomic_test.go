@@ -290,6 +290,14 @@ func TestDetached(t *testing.T) {
 }
 
 func TestWaitAndNotify(t *testing.T) {
+	t.Run("sleep", func(t *testing.T) { testWaitAndNotify(t, 0) })
+	// With Options.Look a goroutine looks for its notification before it
+	// sleeps: for longer than any wait here takes, so that each ends
+	// while it looks.
+	t.Run("look", func(t *testing.T) { testWaitAndNotify(t, time.Minute) })
+}
+
+func testWaitAndNotify(t *testing.T, look time.Duration) {
 	i32, i64 := []ValType{I32}, []ValType{I64}
 	m := tmod{shared: true, funcs: []tfunc{
 		{name: "wait32", params: []ValType{I32, I32, I64}, results: i32, body: cat(get(0), get(1), get(2), atom(1, 4))},
@@ -303,11 +311,12 @@ func TestWaitAndNotify(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop := make(chan struct{})
-	inst, err := Instantiate(mod, Options{Memory: make([]byte, pageSize), Detached: true, Done: stop})
+	inst, err := Instantiate(mod, Options{Memory: make([]byte, pageSize), Detached: true, Done: stop, Look: look > 0})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer inst.Close()
+	inst.waiter.look.d = look
 	const never = 1<<64 - 1
 	run(t, inst, "set", 64, 5)
 	if got := run(t, inst, "wait32", 68, 4, never); uint32(got) != waitOther {
@@ -334,6 +343,7 @@ func TestWaitAndNotify(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		c.waiter.look.d = look
 		others = append(others, c)
 		go func() { results <- run(t, c, "wait32", 68, 5, never) }()
 	}
@@ -378,7 +388,8 @@ func TestWaitAndNotify(t *testing.T) {
 			t.Errorf("notify at %d: no trap", at)
 		}
 	}
-	// Done ends a goroutine that waits.
+	// Done ends a goroutine that waits, once it sleeps.
+	others[1].waiter.look.d = min(look, LookLongest)
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)

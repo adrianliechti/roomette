@@ -29,3 +29,4 @@ open-proc-openat2-and-fdinfo-of-arch-wasm-s-x86-64-t.patch
 wasm-log-an-unhandled-user-fault-above-TASK_SIZE.patch
 wasm-an-x86-64-task-s-segfault-line-names-its-ip-and.patch
 wasm-expedite-RCU-s-grace-periods-once-the-machine-g.patch
+sched-a-new-process-begins-on-its-parent-s-CPU-where.patch

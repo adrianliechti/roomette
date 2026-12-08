@@ -15,10 +15,11 @@ import (
 // what each has for the instructions that the runtime answers itself.
 
 // waiters are those who wait for a notification at an address of a memory,
-// in the order they came.
+// in the order they came. With look they look for it before they sleep.
 type waiters struct {
 	sync.Mutex
-	at map[uint64][]*waiter
+	at   map[uint64][]*waiter
+	look bool
 }
 
 // A waiter is one instance, or the host for it, while it waits. Its
@@ -27,6 +28,7 @@ type waiters struct {
 type waiter struct {
 	wake  chan struct{}
 	timer *time.Timer
+	look  Look
 }
 
 func newWaiter() *waiter { return &waiter{wake: make(chan struct{}, 1)} }
@@ -110,27 +112,44 @@ func (inst *Instance) wait(at uint64, width int, expected uint64, timeout int64)
 	self := inst.waiter
 	w.add(at, self)
 	w.Unlock()
+	left := time.Duration(timeout)
+	var start time.Time
+	if w.look {
+		// Not past the wait's own time, which then has passed.
+		start = time.Now()
+		look := self.look.For()
+		if timeout > 0 {
+			look = min(look, left)
+		}
+		for len(self.wake) == 0 && time.Since(start) < look {
+		}
+		left -= time.Since(start)
+	}
 	var late <-chan time.Time
 	if timeout > 0 {
 		if self.timer == nil {
-			self.timer = time.NewTimer(time.Duration(timeout))
+			self.timer = time.NewTimer(left)
 		} else {
-			self.timer.Reset(time.Duration(timeout))
+			self.timer.Reset(left)
 		}
 		late = self.timer.C
 	}
+	found := true
 	select {
 	case <-self.wake:
 		if late != nil {
 			self.timer.Stop()
 		}
-		return waitWoken
 	case <-late:
+		found = !w.leave(at, self)
 	case <-inst.done:
 		w.leave(at, self)
 		runtime.Goexit()
 	}
-	if w.leave(at, self) {
+	if w.look {
+		self.look.Waited(time.Since(start), found)
+	}
+	if !found {
 		return waitTimeout
 	}
 	return waitWoken

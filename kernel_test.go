@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -73,6 +74,53 @@ func TestAMD64Guest(t *testing.T) {
 	out := strings.ReplaceAll(console.String(), "\r", "")
 	if err != nil || !strings.Contains(out, "x86_64 exit=42\naarch64\n") {
 		t.Fatalf("mixed architecture guest: %v\n%s", err, out)
+	}
+}
+
+// A program that dies of a fault which nothing handles leaves a line in the
+// kernel's log that names the address, its registers and the file and offset
+// of the instruction: an arm64 program's with pc, sp and lr, an x86-64
+// program's with ip, sp and the page fault's error code, each from its own
+// registers, and also for an address at or above TASK_SIZE
+// (testdata/segv-*.S).
+func TestGuestFaultLog(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	files := map[string][]byte{"init": []byte(`#!/bin/busybox sh
+/segv-arm64; /segv-arm64 high; /segv-amd64; /segv-amd64 high
+/bin/busybox dmesg | /bin/busybox grep 'segv-a[rm][md]64\['
+echo FAULTS-DONE
+exec /bin/busybox poweroff -f
+`)}
+	for _, name := range []string{"arm64", "amd64"} {
+		elf, err := os.ReadFile("testdata/segv-" + name + ".elf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		files["segv-"+name] = elf
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	var console bytes.Buffer
+	err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: files})
+	out := strings.ReplaceAll(console.String(), "\r", "")
+	if err != nil || !strings.Contains(out, "FAULTS-DONE") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	const (
+		arm64 = ` pc [0-9a-f]+ in segv-arm64\[[0-9a-f]+,[0-9a-f]+\+[0-9a-f]+\] sp ffff[0-9a-f]{8} lr 0 \(read\)`
+		amd64 = ` ip 0{10}[0-9a-f]{6} sp 00007ff[0-9a-f]{9} error 4 in segv-amd64\[[0-9a-f]+,[0-9a-f]+\+[0-9a-f]+\]`
+	)
+	for _, line := range []string{
+		`segv-arm64\[\d+\]: segfault at 40` + arm64,
+		`segv-arm64\[\d+\]: fault above TASK_SIZE at 1000000000000` + arm64,
+		`segv-amd64\[\d+\]: segfault at 40` + amd64,
+		`segv-amd64\[\d+\]: fault above TASK_SIZE at 7ffffffff800` + amd64,
+	} {
+		if !regexp.MustCompile(line).MatchString(out) {
+			t.Errorf("no line %s\n%s", line, out)
+		}
 	}
 }
 
