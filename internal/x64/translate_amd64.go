@@ -1117,6 +1117,18 @@ func (t *translator) translateOne(ti *tinst) (ok, end bool) {
 	}
 	switch info.kind {
 	case kNop:
+		// Among several CPUs a load after MFENCE waits for the stores
+		// before it, and a store after SFENCE for the non-temporal
+		// stores before it, which translated code makes as the guest
+		// does. The host keeps every other order of x86-64 as it is.
+		if t.e != nil && t.e.c.order.fences {
+			switch ti.inst.Op {
+			case x.MFENCE:
+				t.raw(0x0f, 0xae, 0xf0)
+			case x.SFENCE:
+				t.raw(0x0f, 0xae, 0xf8)
+			}
+		}
 	case kSame:
 		t.same(p)
 	case kInt, kSSE, kXG, kXGw, kGX:

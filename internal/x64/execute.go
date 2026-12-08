@@ -4,6 +4,7 @@ import (
 	"math/bits"
 	"unsafe"
 
+	"github.com/adrianliechti/roomette/internal/host"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -13,7 +14,13 @@ func (c *CPU) step() bool {
 	a, b := i.Args[0], i.Args[1]
 	n := c.width(a)
 	switch op {
-	case x.NOP, x.PAUSE, x.LFENCE, x.MFENCE, x.SFENCE, x.PREFETCHT0, x.PREFETCHT1, x.PREFETCHT2, x.PREFETCHNTA, x.PREFETCHW:
+	case x.LFENCE, x.MFENCE, x.SFENCE:
+		// Among several CPUs a load after MFENCE waits for the stores
+		// before it, which no other access of the host's does.
+		if c.order.fences {
+			host.Fence()
+		}
+	case x.NOP, x.PAUSE, x.PREFETCHT0, x.PREFETCHT1, x.PREFETCHT2, x.PREFETCHNTA, x.PREFETCHW:
 	case x.CLFLUSH:
 		// Code fetch revalidates its bytes, including writes through aliases.
 		c.page(c.address(a.(x.Mem), true), 0)

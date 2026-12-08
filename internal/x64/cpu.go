@@ -9,10 +9,12 @@ package x64
 import (
 	"bytes"
 	"encoding/binary"
-	"github.com/adrianliechti/roomette/internal/mmu"
+	"runtime"
 	"time"
 	"unsafe"
 
+	"github.com/adrianliechti/roomette/internal/host"
+	"github.com/adrianliechti/roomette/internal/mmu"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -106,13 +108,21 @@ type CPU struct {
 	// that runs then reads and writes of memory.
 	shared bool
 	lock   locked
+	// order is how the accesses of this CPU are ordered among the
+	// others' (order.go), and touched says that the instruction that the
+	// interpreter runs has reached memory since the barrier before it.
+	order   ordering
+	touched bool
 }
 
 // Share says that other CPUs of the guest run on its memory while this one
 // does: the instructions that a processor runs as one step among several
 // are then translated to the host's atomic ones, and run by the
 // interpreter in one step too. It is for a CPU without blocks yet.
-func (c *CPU) Share() { c.shared = true }
+func (c *CPU) Share() {
+	c.shared = true
+	c.order = orderingOf(true, Order)
+}
 
 // locked is the memory operand of an instruction that runs as one step
 // among the guest's CPUs. The interpreter runs the instruction on what the
@@ -167,6 +177,12 @@ func (c *CPU) operand(va uint64, buf []byte, write bool) (done, ok bool) {
 // stepAtomic is step for an instruction that the guest's other CPUs see
 // one step of.
 func (c *CPU) stepAtomic() bool {
+	if c.order.fences && runtime.GOARCH == "arm64" {
+		// Go's compare and swap is not a full barrier on every ARM64
+		// processor: without LSE it is a pair of exclusives.
+		host.Fence()
+		defer host.Fence()
+	}
 	alone := func() (ok bool) {
 		run := func() { ok = c.step() }
 		if a, has := c.mem.(interface{ Alone(func()) }); has {
@@ -199,7 +215,7 @@ func (c *CPU) stepAtomic() bool {
 }
 
 func New(ram []byte, mem Memory) *CPU {
-	return &CPU{ram: ram, mem: mem, isa: SupportedISA, shared: shareAll, clock: monotonic}
+	return &CPU{ram: ram, mem: mem, isa: SupportedISA, shared: shareAll, order: orderingOf(shareAll, Order), clock: monotonic}
 }
 
 // SetClock makes the time-stamp counter read clock: the host's clock that
@@ -373,6 +389,11 @@ func (c *CPU) Run(cpu, frame uint64) uint64 {
 	if c.eng != nil {
 		c.eng.space(base, pgd)
 	}
+	// What the kernel's code did before is in memory before the guest's
+	// code reaches it, and what the guest's code did before the kernel
+	// reaches it again (ordering.steps).
+	c.fence()
+	defer c.fence()
 	// How many instructions the interpreter runs before translated code
 	// is tried again.
 	var steps uint64
@@ -408,6 +429,11 @@ func (c *CPU) Run(cpu, frame uint64) uint64 {
 				c.detail |= uint64(b) << (8 * i)
 			}
 		}
+		if c.touched {
+			// The instruction's accesses before those after it.
+			c.touched = false
+			host.Fence()
+		}
 		if c.wrote {
 			if c.wrote = false; c.settled != nil {
 				c.settled()
@@ -437,6 +463,12 @@ func (c *CPU) page(va uint64, access uint32) []byte {
 	if upper := va >> 47; upper != 0 && upper != 0x1ffff {
 		c.event, c.addr = gpf, c.r.rip
 		return nil
+	}
+	if access != 2 && c.order.steps && !c.touched {
+		// The accesses before the instruction's, of translated code too,
+		// before the instruction's (ordering.steps).
+		c.touched = true
+		host.Fence()
 	}
 	p := c.mem.UserPage(va, access)
 	if p == nil {

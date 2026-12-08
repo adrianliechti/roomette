@@ -38,6 +38,10 @@ type late struct {
 	// there is one, and where the path goes on once the page is found.
 	at2, join int
 	first     int // lateGroup: the leader
+	// lateSlow: the access that an ordered one makes where it may not
+	// acquire or release (order_arm64.go); join is where the path goes
+	// on.
+	slow func()
 }
 
 const (
@@ -49,6 +53,7 @@ const (
 	lateFP            // the host's control of floating point is still in place
 	lateStack         // an address of the stack is not in the page that the state remembers
 	lateGroup         // the bytes of a group are not in one page of the table
+	lateSlow          // an ordered access is misaligned
 )
 
 type translator struct {
@@ -103,6 +108,12 @@ type translator struct {
 	// register has (translate_evex_arm64.go), and the one that the
 	// instruction being translated writes so.
 	kIn, kOut kHold
+	// How the guest's accesses are ordered (order.go). rip is where in its
+	// page the address that address computed last is, if it is relative to
+	// the instruction pointer, and known where the one that lookup found
+	// last is, if the translator knows: -1 if not.
+	order      ordering
+	rip, known int64
 }
 
 // jumpAbs emits a branch to a host address.
@@ -300,6 +311,10 @@ func (t *translator) ea(m x.Mem) (uint32, bool) {
 func (t *translator) address(m x.Mem, d uint32) (uint32, bool) {
 	fs := m.Segment == x.FS || m.Segment == x.GS
 	t.sp = !fs && m.Base == x.RSP && m.Index == 0 && t.ti.inst.AddrSize == 64
+	t.rip = -1
+	if !fs && (m.Base == x.RIP || m.Base == x.EIP) && m.Index == 0 && t.ti.inst.AddrSize == 64 {
+		t.rip = (int64(t.ti.off+t.ti.inst.Len) + m.Disp) & 0xfff
+	}
 	if !fs && m.Index == 0 && m.Disp == 0 && t.ti.inst.AddrSize == 64 && m.Base >= x.RAX && m.Base <= x.R15 {
 		return uint32(m.Base - x.RAX), true
 	}
@@ -321,6 +336,7 @@ func (t *translator) address(m x.Mem, d uint32) (uint32, bool) {
 // size bytes: the page is in hB then, and hOff is where in it. It uses hC
 // and changes no flag.
 func (t *translator) lookup(va uint32, size int, write, align bool) {
+	t.known, t.rip = t.rip, -1
 	if g := t.grouped; g != noReg {
 		t.grouped = noReg
 		gr := &t.groups[t.in[t.n]]
@@ -437,6 +453,7 @@ func (t *translator) strayed() {
 // address. Any other page is looked for in the table by a stub, which also
 // remembers it if it may be written to.
 func (t *translator) lookupStack(va uint32, size int, write bool) {
+	t.known, t.rip = -1, -1
 	t.strayed()
 	t.page = hB
 	t.looked = true
@@ -1919,6 +1936,11 @@ func (t *translator) exchangeLocked(i *x.Inst, dst x.Arg, n int, sg uint32, shig
 		t.compute(n, true, hPF, 0, hT0)
 		same := t.bcond(cEQ)
 		t.put(place{reg: 0, n: n}, hT0)
+		if t.order.fences {
+			// It stored nothing, which on x86-64 is a barrier all the
+			// same.
+			t.emit(dmbISH)
+		}
 		t.bind(same)
 	default:
 		return false
@@ -2004,6 +2026,7 @@ func (t *translator) stack(i *x.Inst) bool {
 // hOff where in its page it is. A page that is not in the table is looked
 // for.
 func (t *translator) within(g, d uint32, write bool) {
+	t.known, t.rip = -1, -1
 	t.looked = true
 	t.ubfx(true, hB, g, 12, tlbBits)
 	t.rrs(opADD, true, hB, hSt, hB, 5)
@@ -2108,6 +2131,12 @@ func (t *translator) rep(i *x.Inst) bool {
 		t.late = append(t.late, late{kind: lateStep, at: at, k: t.n, off: t.ti.off, carry: t.carry})
 	}
 	step(t.cbz(true, count))
+	if t.order.vector {
+		// The instruction's accesses after those before it, and before
+		// those after it: among themselves they have no order, as the
+		// stores of x86-64's fast strings do not.
+		t.emit(dmbISH)
+	}
 	page := t.pos()
 	t.within(dest, hT1, true)
 	t.room(hT0, scale)
@@ -2153,6 +2182,9 @@ func (t *translator) rep(i *x.Inst) bool {
 	}
 	t.to(t.b(), page)
 	t.bind(done)
+	if t.order.vector {
+		t.emit(dmbISH)
+	}
 	return true
 }
 
@@ -2269,6 +2301,7 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 		t.fpOn = false
 	}
 	t.looked, t.again, t.sp, t.locked = false, false, false, false
+	t.rip, t.known = -1, -1
 	t.need, t.parity = ti.need, ti.need&(fP|fA) != 0
 	t.grouped, t.page = noReg, hB
 	t.kIn, t.kOut = t.kOut, kHold{}
@@ -2310,8 +2343,21 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 	dst, src := i.Args[0], i.Args[1]
 	n := widthOf(i, dst)
 	switch i.Op {
-	case x.NOP, x.PAUSE, x.LFENCE, x.MFENCE, x.SFENCE, x.PREFETCHT0, x.PREFETCHT1, x.PREFETCHT2, x.PREFETCHNTA, x.PREFETCHW, x.CLD:
+	case x.NOP, x.PAUSE, x.PREFETCHT0, x.PREFETCHT1, x.PREFETCHT2, x.PREFETCHNTA, x.PREFETCHW, x.CLD:
 		// CLD: translated code runs with the direction flag clear.
+		return true, false
+	case x.MFENCE, x.LFENCE, x.SFENCE:
+		// Among several CPUs: what the ordering does not do already.
+		switch {
+		case !t.order.fences:
+		case i.Op == x.MFENCE:
+			t.emit(dmbISH) // a store before it in memory before a load after it
+		case t.order.vector:
+		case i.Op == x.LFENCE:
+			t.emit(dmbISHLD)
+		default:
+			t.emit(dmbISHST)
+		}
 		return true, false
 	case x.MOV, x.MOVNTI:
 		// MOVNTI is a store of a register like any other: memory has
@@ -2761,7 +2807,7 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups bo
 	n := len(insts)
 	*t = translator{e: e, base: e.codeBase + uintptr(e.pos), pg: pg, late: t.late[:0], exits: t.exits[:0],
 		groups: t.groups[:0], in: slices.Grow(t.in[:0], n)[:n], sizes: slices.Grow(t.sizes[:0], n)[:n],
-		at: t.at[:0], carryAt: t.carryAt[:0], grouped: noReg, page: hB}
+		at: t.at[:0], carryAt: t.carryAt[:0], grouped: noReg, page: hB, order: e.c.order, rip: -1, known: -1}
 	t.w = e.words[:0]
 	if groups {
 		t.groups = planGroups(n, func(i int) *x.Inst { return &insts[i].inst }, func(i int) access {
@@ -2854,6 +2900,9 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups bo
 			t.to(t.b(), t.at[l.first])
 		case lateStep:
 			t.exit(exitDesc{kind: xStep, pc: int64(l.off), k: l.k, steps: 1})
+		case lateSlow:
+			l.slow()
+			t.to(t.b(), l.join)
 		case lateFP:
 			// A call of the stub, and back to after the test.
 			t.call(e.fpOn)
