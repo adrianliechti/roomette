@@ -85,12 +85,15 @@ type delta struct {
 }
 
 // changes reads what benchstat printed for base and head and lists the
-// benchmarks that got slower or faster by at least -threshold percent,
-// those whose change benchstat finds significant, as Markdown, and with
-// -annotate the slower ones as warnings on GitHub.
+// benchmarks that got slower or faster by at least -threshold percent with
+// a p-value below -alpha, as Markdown, and with -annotate the slower ones
+// as warnings on GitHub. Alpha is 0.01 rather than benchstat's 0.05: a
+// host has some 130 benchmarks, and two runs of the same code had one of
+// them differ by more than 10 % with p < 0.05.
 func changes(args []string) error {
 	fs := flag.NewFlagSet("changes", flag.ExitOnError)
 	threshold := fs.Float64("threshold", 10, "the smallest change in percent to list")
+	alpha := fs.Float64("alpha", 0.01, "the largest p-value of a change to list")
 	title := fs.String("title", "", "a name for the comparison, such as the host's")
 	summary := fs.String("summary", "", "a file to add the Markdown to, instead of standard output")
 	annotations := fs.Bool("annotate", false, "print GitHub workflow commands for the slowdowns")
@@ -101,7 +104,7 @@ func changes(args []string) error {
 		if err != nil {
 			return err
 		}
-		s, f := parseChanges(string(data), *threshold)
+		s, f := parseChanges(string(data), *threshold, *alpha)
 		slower, faster = append(slower, s...), append(faster, f...)
 	}
 	w, done, err := markdown(*summary)
@@ -115,14 +118,14 @@ func changes(args []string) error {
 		if len(ds) == 0 {
 			return
 		}
-		fmt.Fprintf(w, "**%s** (%d):\n\n| benchmark | unit | change | p |\n| --- | --- | --: | --: |\n", heading, len(ds))
+		fmt.Fprintf(w, "**%s** by %g %% or more with p < %g (%d):\n\n| benchmark | unit | change | p |\n| --- | --- | --: | --: |\n", heading, *threshold, *alpha, len(ds))
 		for _, d := range ds {
 			fmt.Fprintf(w, "| `%s` | %s | %+.1f %% | %.3f |\n", d.name, d.unit, d.percent, d.p)
 		}
 		fmt.Fprintln(w)
 	}
 	if len(slower)+len(faster) == 0 {
-		fmt.Fprintf(w, "No benchmark changed by %g %% or more with significance.\n\n", *threshold)
+		fmt.Fprintf(w, "No benchmark changed by %g %% or more with p < %g.\n\n", *threshold, *alpha)
 	}
 	list("Slower", slower)
 	list("Faster", faster)
@@ -141,11 +144,11 @@ func changes(args []string) error {
 	return done()
 }
 
-// parseChanges finds benchstat's significant changes of at least threshold
-// percent in its text table, whose sections each have a unit: those of
+// parseChanges finds benchstat's changes of at least threshold percent
+// with a p-value below alpha in its text table, whose sections each have a unit: those of
 // time per operation are worse for a rise, those of a rate for a fall, and
 // others, such as code-bytes, neither.
-func parseChanges(text string, threshold float64) (slower, faster []delta) {
+func parseChanges(text string, threshold, alpha float64) (slower, faster []delta) {
 	unit, better := "", 0
 	for line := range strings.SplitSeq(text, "\n") {
 		if strings.Contains(line, "vs base") {
@@ -170,7 +173,7 @@ func parseChanges(text string, threshold float64) (slower, faster []delta) {
 		}
 		percent, _ := strconv.ParseFloat(m[1], 64)
 		p, _ := strconv.ParseFloat(m[2], 64)
-		if math.Abs(percent) < threshold || p >= 0.05 {
+		if math.Abs(percent) < threshold || p >= alpha {
 			continue
 		}
 		d := delta{name: strings.Fields(line)[0], unit: unit, percent: percent, p: p}

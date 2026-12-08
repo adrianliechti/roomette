@@ -38,6 +38,10 @@ jobs:
       run:
         shell: bash
     steps:
+      # Windows checks text out with CRLF line ends unless told not to:
+      # the tests' expected outputs and the scripts have LF.
+      - name: Keep line ends as committed
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
         with:

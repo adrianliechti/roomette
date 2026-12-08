@@ -69,7 +69,7 @@ KernelCompile/64-4            12.06M ± 0%     13.50M ± 0%  +11.94% (p=0.002 n=
 `
 
 func TestParseChanges(t *testing.T) {
-	slower, faster := parseChanges(benchstat, 10)
+	slower, faster := parseChanges(benchstat, 10, 0.05)
 	names := func(ds []delta) string {
 		var s []string
 		for _, d := range ds {
@@ -84,6 +84,10 @@ func TestParseChanges(t *testing.T) {
 	}
 	if got, want := names(faster), "Guest/arm64/gzip sec/op, KernelCompile/32-4 B/s"; got != want {
 		t.Errorf("faster: %s, want %s", got, want)
+	}
+	// p=0.002 passes an alpha of 0.01; sha256's p=0.026 would not.
+	if slower, _ := parseChanges(benchstat, 1, 0.01); names(slower) != "Guest/arm64/loop sec/op, KernelCompile/64-4 B/s" {
+		t.Errorf("slower with alpha 0.01: %s", names(slower))
 	}
 }
 
