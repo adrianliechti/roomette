@@ -1,8 +1,8 @@
 # The Linux patches
 
-Linux 7.3.8 with the 32 patches of [`series`](series), which the build applies in that order with `git am`. This page says what each one does, why Roomette needs it and what could take its place, and then what the port itself consists of. The scripts and the helper that run in the guest, and the build's own files, are in [the build's README](../../README.md).
+Linux 7.3.8 with the 33 patches of [`series`](series), which the build applies in that order with `git am`. This page says what each one does, why Roomette needs it and what could take its place, and then what the port itself consists of. The scripts and the helper that run in the guest, and the build's own files, are in [the build's README](../../README.md).
 
-Eighteen patches are the port and Roomette's changes to it; fourteen touch the rest of the kernel. Outside `arch/wasm` the series adds one file, `mm/vmalloc-flat.c`, and 698 lines to 22 files that Linux has.
+Eighteen patches are the port and Roomette's changes to it; fifteen touch the rest of the kernel. Outside `arch/wasm` the series adds one file, `mm/vmalloc-flat.c`, and 712 lines to 23 files that Linux has.
 
 ## Patches
 
@@ -13,6 +13,7 @@ Eighteen patches are the port and Roomette's changes to it; fourteen touch the r
 | `NOMERGE: kbuild: Provide Wasm support in mk_elfconfig` | +20 | Lets `modpost` take Wasm objects. | Kbuild runs `modpost` in every build and expects ELF. | Nothing, until Kbuild knows Wasm. |
 | `wasm: allow building with stock LLVM` | +15 | Leaves out section flags that LLVM's Wasm assembler refuses (`export.h`, the initramfs). | The build would need a patched assembler: LLVM 23.1.8's still refuses the `"a"` flag and `.previous`. | A patch to LLVM, beside the three linker patches that the build has already. |
 | `wasm: emit built-in module information as a custom section` | +12 | Puts the `.modinfo` records in a custom section of the Wasm module. | Linux extracts `.modinfo` with `objcopy`, which finds no such section in Wasm. | Nothing. |
+| `configs: the kernel's configuration in a Wasm data section` | +14 | Puts the compressed configuration that `/proc/config.gz` reads (`CONFIG_IKCONFIG_PROC`) in a data section of its own, with the sizes of its symbols. | LLVM's Wasm assembler refuses `.pushsection` and the `"a"` flag, and a data symbol must be in a data section and have a size. kubeadm's checks read the configuration. | A patch to LLVM; or the configuration as a file of the boot layer, `/lib/modules/<release>/config`, where kubeadm looks too and other programs may not. |
 
 ### Memory
 
