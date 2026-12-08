@@ -16,17 +16,18 @@ func Aligned(p *byte, n int) bool {
 	return n > 0 && n <= 8 && n&(n-1) == 0 && uintptr(unsafe.Pointer(p))&uintptr(n-1) == 0
 }
 
-// Load reads the n bytes at p, which is Aligned, in one access.
+// Load reads the n bytes at p, which is Aligned, in one access, which
+// nothing after it passes: one or two bytes in the four around them.
 func Load(p *byte, n int) uint64 {
 	switch n {
 	case 8:
 		return atomic.LoadUint64((*uint64)(unsafe.Pointer(p)))
 	case 4:
 		return uint64(atomic.LoadUint32((*uint32)(unsafe.Pointer(p))))
-	case 2:
-		return uint64(*(*uint16)(unsafe.Pointer(p)))
 	}
-	return uint64(*p)
+	at := uintptr(unsafe.Pointer(p)) & 3
+	w := atomic.LoadUint32((*uint32)(unsafe.Add(unsafe.Pointer(p), -int(at))))
+	return uint64(w>>(8*at)) & (1<<(8*n) - 1)
 }
 
 // Store writes the n bytes at p, which is Aligned, in one access, and has

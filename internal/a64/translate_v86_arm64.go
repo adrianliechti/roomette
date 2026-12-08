@@ -11,7 +11,7 @@ import "github.com/adrianliechti/roomette/internal/host"
 // of it leaves a pointer whose bits 55 to 48 are zero as it is, and that is
 // all that translated code looks at; the reference makes the rest. The
 // loads and stores are the plain ones of the host, as ordered accesses are
-// with one CPU.
+// with one CPU, and with barriers among several.
 
 // hostExt are the instructions that translated code copies where the
 // processor has them.
@@ -75,12 +75,27 @@ func (t *translator) v86(inst uint32) (ok, end, done bool) {
 		w, plain := RcpcWord(inst)
 		if ok = isa&IsaLRCPC2 != 0 && plain; ok {
 			m, _ := DecodeMem(w)
+			// Among several CPUs a plain access with barriers: a full
+			// one before and after STLUR, which waits for what is
+			// before it and is in memory before a load that acquires
+			// after it reads; one for loads after LDAPUR.
+			store := inst>>22&3 == 0
+			if t.e.shared && store {
+				t.emit(0xd5033bbf) // dmb ish
+			}
 			if size := inst >> 30; size != 0 {
 				// Misaligned is the reference's, which knows LSE2.
 				t.addImm(rT1, t.baseReg(m.Base, rT0), m.Disp)
 				t.aligned(rT1, size)
 			}
 			ok = t.memV86(w, m, lates)
+			if ok && t.e.shared {
+				if store {
+					t.emit(0xd5033bbf) // dmb ish
+				} else {
+					t.emit(0xd50339bf) // dmb ishld
+				}
+			}
 		}
 	case inst == 0xd500401f: // cfinv
 		if ok = isa&isaFlagM != 0 && hostHas.flagM; ok {
