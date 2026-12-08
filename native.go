@@ -425,8 +425,14 @@ func (n *native) storing(page []byte, list, kind int) (leave bool) {
 	}
 	n.opened[list][i] = struct{}{}
 	old = word.Or(mine)
-	n.fast.Opened(page)
-	n.x86.Opened(page)
+	if s.code[i].Load() != 0 {
+		// A page that no block was begun in has no branches straight
+		// to one: a translator marks the bytes of a block (covered)
+		// before it looks at this word (Linkable), and this CPU looks at
+		// the marks after it set its bit in the word.
+		n.fast.Opened(page)
+		n.x86.Opened(page)
+	}
 	if tight := n.besides(old, tightBits); tight != 0 {
 		n.looks++
 		n.post(tight, i, askLook)

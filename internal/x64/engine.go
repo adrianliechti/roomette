@@ -964,6 +964,12 @@ func (e *engine) findIn(pc uint64, v *view, fresh, keep bool) (b *block, once bo
 		if !e.roomy() {
 			return nil, false
 		}
+		if e.c.covers != nil {
+			// Before it looks whether a CPU stores into the page
+			// unheard: one that begins to looks at this afterwards.
+			from := int(pc & 0xfff)
+			e.c.covers(pg.mem, from, from+1)
+		}
 		e.linking = e.linkable(v)
 		b = e.make(pc, pg)
 		// Whoever stored into the page while the block was made did not
