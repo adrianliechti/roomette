@@ -24,6 +24,7 @@ func arm64Features() (f ARM64Features) {
 			f.RDM, f.DotProd, f.FlagM = bit(12), bit(20), bit(27)
 			f.FP16 = bit(9) && bit(10) // fphp and asimdhp
 			f.FHM, f.JSCVT, f.FCMA = bit(23), bit(13), bit(14)
+			f.LRCPC, f.LSE2 = bit(15), bit(25) // lrcpc and uscat
 		case atHWCAP2:
 			f.FlagM2, f.RPRES = bit(7), bit(21)
 			f.FRINTTS, f.BF16, f.AFP = bit(8), bit(14), bit(20)

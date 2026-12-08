@@ -223,6 +223,74 @@ exec /bin/busybox poweroff -f
 	}
 }
 
+// The litmus tests of testdata/litmus.c, of both architectures, on two and
+// four of the guest's CPUs: threads that race on a few places, and no
+// outcome that the processor's order forbids, which for x86-64 code on an
+// ARM64 host the translator's order keeps from coming out (internal/x64,
+// order_arm64.go). ROOMETTE_LITMUS is how many rounds each test runs: more
+// for a stress test.
+func TestGuestLitmus(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	rounds := 3000
+	if raceEnabled {
+		rounds = 300
+	}
+	if n, err := strconv.Atoi(os.Getenv("ROOMETTE_LITMUS")); err == nil && n > 0 {
+		rounds = n
+	}
+	files := map[string][]byte{"init": []byte(`#!/bin/busybox sh
+for p in amd64 arm64; do echo "== $p"; /litmus-$p ` + strconv.Itoa(rounds) + ` || echo "FAILED $p: $?"; done
+echo LITMUS-DONE
+exec /bin/busybox poweroff -f
+`)}
+	for _, name := range []string{"amd64", "arm64"} {
+		elf, err := os.ReadFile("testdata/litmus-" + name + ".elf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		files["litmus-"+name] = elf
+	}
+	for _, cpus := range []int{2, 4} {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+		var console bytes.Buffer
+		err := Run(ctx, Config{Kernel: Bundle, CPUs: cpus, Console: &console, InitFiles: files})
+		cancel()
+		out := strings.ReplaceAll(console.String(), "\r", "")
+		// Each line with what came out that must not have, under the
+		// architecture it came out on.
+		var bad []string
+		arch := ""
+		for _, line := range strings.Split(out, "\n") {
+			if a, ok := strings.CutPrefix(line, "== "); ok {
+				arch = a
+				continue
+			}
+			for _, what := range []string{" forbidden", " torn", " wrong"} {
+				if strings.Contains(line, what) && !strings.Contains(line, ": 0"+what) {
+					bad = append(bad, arch+": "+line)
+				}
+			}
+		}
+		t.Logf("%d CPUs:\n%s", cpus, litmusLines(out))
+		if err != nil || strings.Count(out, "litmus ok\n") != 2 || len(bad) > 0 || !strings.Contains(out, "LITMUS-DONE") {
+			t.Errorf("%d CPUs, %d rounds a test: outcomes that the order forbids:\n\t%s\n%v\n%s", cpus, rounds, strings.Join(bad, "\n\t"), err, out)
+		}
+	}
+}
+
+// litmusLines are the lines of out that litmus printed.
+func litmusLines(out string) string {
+	var lines []string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "== ") || strings.Contains(line, " of ") || strings.Contains(line, "torn") || strings.HasPrefix(line, "litmus") {
+			lines = append(lines, "\t"+line)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 // Programs whose mappings change while their threads run on other CPUs,
 // four at once on the guest's CPUs (testdata/spaces.c): no CPU goes on with
 // what it knew of an address space that changed, also not one that left

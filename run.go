@@ -239,6 +239,9 @@ func Run(parent context.Context, c Config) error {
 	if err := x64.CheckLevel(); err != nil {
 		return fmt.Errorf("roomette: %w", err)
 	}
+	if err := x64.CheckOrder(); err != nil {
+		return fmt.Errorf("roomette: %w", err)
+	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	mod, err := kernel.Decode(c.Kernel)
@@ -448,10 +451,12 @@ func Run(parent context.Context, c Config) error {
 	// once, and so does the guest's user code where the guest CPUs keep
 	// what one of them does apart from what the others do: where they
 	// translate (siblings). Otherwise it runs on one of them at a time,
-	// and so does the code of an x86-64 guest on an AArch64 host, which
-	// orders the accesses to memory of several processors less strictly
-	// than that code may count on. A CPU that waits for its turn hears of
-	// an interrupt for it, and takes that first.
+	// and so does the code of an x86-64 guest with ROOMETTE_X64_ORDER=turns.
+	// On an AArch64 host, whose processors order the accesses to memory
+	// of several processors less strictly than x86-64 code may count on,
+	// translated x86-64 code otherwise keeps x86-64's order itself
+	// (x64.Ordering). A CPU that waits for its turn hears of an interrupt
+	// for it, and takes that first.
 	var (
 		turn    = make(chan struct{}, 1)
 		running sync.WaitGroup // the CPUs after the first
@@ -491,7 +496,7 @@ func Run(parent context.Context, c Config) error {
 			return err
 		}
 		defer others.close()
-		serialX64 = runtime.GOARCH == "arm64"
+		serialX64 = x64.TakesTurns()
 	}
 	// guest runs the user code of a CPU's task: when it is the CPU's turn,
 	// if the CPUs take turns.

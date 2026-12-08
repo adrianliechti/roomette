@@ -10,6 +10,11 @@ var ARM64 = arm64Features()
 type ARM64Features struct {
 	LSE          bool // the atomic instructions of ARMv8.1
 	RDM, DotProd bool // SQRDMLAH and SQRDMLSH; SDOT and UDOT
+	// LRCPC: the loads that acquire as release consistency with processor
+	// consistency has it (LDAPR, ARMv8.3), which a store that releases
+	// before them does not wait for. LSE2: an access that acquires or
+	// releases may be misaligned within sixteen bytes (ARMv8.4).
+	LRCPC, LSE2 bool
 	// FlagM: the instructions that set single flags (CFINV, RMIF, SETF);
 	// FlagM2: AXFLAG and XAFLAG, which convert a floating-point
 	// comparison's flags.

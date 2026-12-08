@@ -1,6 +1,9 @@
 package a64
 
-import "github.com/adrianliechti/roomette/internal/mmu"
+import (
+	"github.com/adrianliechti/roomette/internal/host"
+	"github.com/adrianliechti/roomette/internal/mmu"
+)
 
 // loadStore runs the loads and stores.
 func (s *Interpreter) loadStore(i uint32) bool {
@@ -555,6 +558,13 @@ func (s *Interpreter) rcpcUnscaled(i uint32) bool {
 	if s.misaligned(va, t.size) {
 		s.misalign(va)
 		return true
+	}
+	// Among several CPUs, between full barriers: what is before a store
+	// that releases is in memory before it, and it before a load that
+	// acquires after it; nothing after a load passes it.
+	if s.shared {
+		host.Fence()
+		defer host.Fence()
 	}
 	s.move(t, Rd(i), va)
 	return true
