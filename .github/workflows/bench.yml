@@ -1,0 +1,148 @@
+# Times Roomette on each system and processor that it runs on, the commit
+# against the one before it, and lists what got slower or faster: the
+# workloads of examples/bench in ARM64 and x86-64 guests, and the Go
+# benchmarks. Both commits run in turns on the same runner, since runners
+# differ from one another more than a regression does; see
+# tools/ci/bench.sh.
+#
+# It runs for pushes to main, against main's previous commit; for a pull
+# request that has the label bench, against its base, when the label is
+# added and each time the pull request changes while it has it; and by
+# hand, against the input base or the commit's parent. Not for a change of
+# Markdown or the license alone.
+name: Bench
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", LICENSE]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths-ignore: ["**.md", LICENSE]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "The commit, branch or tag to compare with (default: the commit's parent)"
+        default: ""
+      rounds:
+        description: How many times each commit runs
+        default: "6"
+
+permissions:
+  contents: read
+
+# A newer run of a pull request cancels the one before. Adding another
+# label starts a run that benches nothing: it has a group of its own, so as
+# not to cancel one that does.
+concurrency:
+  group: bench-${{ github.event_name }}-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'bench' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  # x86-64 and ARM64 programs for the guests, built once for every host.
+  programs:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'bench') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'bench'))
+    name: Guest programs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - run: sh tools/ci/programs.sh programs
+      - uses: actions/upload-artifact@v6
+        with:
+          name: programs
+          path: programs
+
+  bench:
+    needs: programs
+    # Without the programs, the workloads in x86-64 guests are left out.
+    if: ${{ !cancelled() && needs.programs.result != 'skipped' }}
+    name: Bench (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux/amd64, slug: linux-amd64, runner: ubuntu-24.04 }
+          - { platform: linux/arm64, slug: linux-arm64, runner: ubuntu-24.04-arm }
+          - { platform: windows/amd64, slug: windows-amd64, runner: windows-2025 }
+          - { platform: macos/amd64, slug: macos-amd64, runner: macos-15-intel }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Windows checks text out with CRLF line ends unless told not to:
+      # the tests' expected outputs and the scripts have LF.
+      - name: Keep line ends as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v6
+        with:
+          path: head
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: head/go.mod
+          cache-dependency-path: head/go.sum
+
+      - uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          name: programs
+          path: programs
+
+      - name: Check out the base
+        working-directory: head
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          INPUT: ${{ inputs.base }}
+        run: |
+          case $EVENT in
+          pull_request)
+            # The merge commit's first parent: the base branch.
+            base=HEAD^1 ;;
+          push)
+            if [ "$GITHUB_REF" = refs/heads/main ] && git cat-file -e "$BEFORE^{commit}" 2> /dev/null; then
+              base=$BEFORE
+            else
+              base=$(git merge-base origin/main HEAD)
+            fi ;;
+          *)
+            base=${INPUT:-HEAD^}
+            git rev-parse -q --verify "$base^{commit}" > /dev/null || base=origin/$base ;;
+          esac
+          base=$(git rev-parse --verify "$base^{commit}")
+          echo "base $(git log -1 --format='%h %s' "$base")"
+          echo "head $(git log -1 --format='%h %s' HEAD)"
+          git worktree add --detach ../base "$base"
+
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261117185222-4febdb082b2c
+
+      - name: Bench
+        timeout-minutes: 140
+        env:
+          ROUNDS: ${{ inputs.rounds || '6' }}
+        run: |
+          programs=
+          if [ -e programs/busybox-amd64 ]; then programs=programs; fi
+          bash head/tools/ci/bench.sh base head bench $programs
+
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f bench/summary.md ]; then cat bench/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: bench-${{ matrix.slug }}
+          path: |
+            bench/*.txt
+            bench/summary.md
+            bench/raw
+          if-no-files-found: ignore
