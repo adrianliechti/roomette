@@ -46,22 +46,28 @@ jobs:
       - name: Host
         run: go run ./tools/ci host | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # Every step runs whatever the ones before it did, so that a host
+      # where one fails still reports all the others.
       - name: Vet
+        if: ${{ !cancelled() }}
         run: go vet ./...
 
       - name: Build
+        if: ${{ !cancelled() }}
         run: go build ./...
 
       # Two short guests first, which say at once whether a guest runs on
       # this host at all: an ARM64 one, and an x86-64 program, the Go
       # assembler built as a static Linux executable.
       - name: Boot a guest (examples/hello)
+        if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
           go run ./examples/hello | tee hello.txt
           grep -q '^hello from Linux' hello.txt
 
       - name: Run an x86-64 program (examples/amd64)
+        if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
           mkdir -p ci-out
@@ -70,10 +76,12 @@ jobs:
           grep -q 'version go1' asm.txt
 
       - name: Unit tests (no guests)
+        if: ${{ !cancelled() }}
         timeout-minutes: 15
         run: go test -short -count=1 ./...
 
       - name: All tests (guests)
+        if: ${{ !cancelled() }}
         timeout-minutes: 70
         run: |
           mkdir -p ci-out
