@@ -5,7 +5,9 @@ package kernel
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"unsafe"
 
@@ -54,6 +56,10 @@ type Options struct {
 	// notification before its goroutine sleeps (Look). It is for a host
 	// with processors to spare.
 	Look bool
+	// Cache keeps the module's code for later instances: Instantiate
+	// takes the code from there if it finds it, and otherwise keeps what
+	// it compiled there.
+	Cache Cache
 }
 
 // A HookFunc is the host's side of a hook. With CanReturn it may answer for
@@ -114,7 +120,8 @@ const (
 	stackReserve = 16 << 10 // room for entry and exit stubs below the compiled stack
 )
 
-// Instantiate compiles m and gives it its state.
+// Instantiate compiles m, or takes its code from the cache, and gives it
+// its state.
 func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	if len(m.Mems) != 1 || len(m.Tables) > 1 || m.ImportedGlobals != 0 {
 		return nil, errors.New("kernel: a module with other than one memory, at most one table and its own globals")
@@ -151,24 +158,27 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	} else if inst.stack < 0 {
 		return nil, errors.New("kernel: negative task stack size")
 	}
-	c := newCompiler(m, uint64(len(o.Memory)), o.Alone)
-	for name, h := range o.Hooks {
+	// The hooks are numbered in the order of their names, so that the
+	// same hooks make the same code.
+	hooks := map[int]Hook{}
+	for _, name := range slices.Sorted(maps.Keys(o.Hooks)) {
+		h := o.Hooks[name]
 		e, ok := m.Exports[name]
 		if !ok || e.Kind != KindFunc || int(e.Index) < m.ImportedFuncs {
 			return nil, fmt.Errorf("kernel: no function %q to hook", name)
 		}
-		c.hooks[int(e.Index)] = Hook{ID: len(inst.hooks), CanReturn: h.CanReturn, Arg: h.Arg, AtLeast: h.AtLeast}
+		hooks[int(e.Index)] = Hook{ID: len(inst.hooks), CanReturn: h.CanReturn, Arg: h.Arg, AtLeast: h.AtLeast}
 		inst.hooks = append(inst.hooks, h.Func)
 	}
 	if inst.host, err = resolve(m, o.Import); err != nil {
 		return nil, err
 	}
 
-	st, err := c.module()
+	cc, err := compile(m, uint64(len(o.Memory)), o.Alone, hooks, o.Cache)
 	if err != nil {
 		return nil, err
 	}
-	code, unit := c.bytes()
+	code, unit := cc.code, cc.unit
 	mapped, err := host.MapCode((len(code) + 1<<16) &^ (1<<16 - 1))
 	if err != nil {
 		return nil, err
@@ -183,17 +193,17 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 		}
 	}()
 	base := uintptr(unsafe.Pointer(&mapped[0]))
-	for _, s := range c.starts {
+	for _, s := range cc.starts {
 		inst.starts = append(inst.starts, base+uintptr(s*unit))
 	}
-	inst.resume, inst.task = base+uintptr(st.resume*unit), base+uintptr(st.task*unit)
+	inst.resume, inst.task = base+uintptr(cc.resume*unit), base+uintptr(cc.task*unit)
 	if host.PerfMap {
 		inst.nameCode(base, base+uintptr(len(code)))
 	}
-	if len(c.starts) > m.ImportedFuncs {
+	if len(cc.starts) > m.ImportedFuncs {
 		// The functions' code, after the stubs, to its end: a fault of a
 		// stub is not one to go on from.
-		inst.unwatch = watchFaults(base+uintptr(c.starts[m.ImportedFuncs]*unit), base+uintptr(len(code)), base+uintptr(st.fault*unit))
+		inst.unwatch = watchFaults(base+uintptr(cc.starts[m.ImportedFuncs]*unit), base+uintptr(len(code)), base+uintptr(cc.fault*unit))
 	}
 
 	inst.ctx = make([]uint64, ctxGlobals+len(m.Globals))
@@ -204,6 +214,7 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	if mode.wide {
 		inst.ctx[ctxMemMask] = 1<<mode.maskBits - 1
 	}
+	typeIDs := typeIDs(m)
 	if len(m.Tables) == 1 {
 		inst.table = make([]tableEntry, m.Tables[0].Min)
 		for i := range inst.table {
@@ -224,7 +235,7 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 			if int(fn) >= len(m.Funcs) {
 				return nil, errors.New("kernel: element that is no function")
 			}
-			inst.table[at+i] = tableEntry{uint64(inst.starts[fn]), uint64(c.typeIDs[m.Funcs[fn]])}
+			inst.table[at+i] = tableEntry{uint64(inst.starts[fn]), uint64(typeIDs[m.Funcs[fn]])}
 		}
 	}
 	for _, d := range m.Datas {

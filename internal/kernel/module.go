@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 )
 
 // A ValType is the type of a value.
@@ -121,6 +122,13 @@ type Module struct {
 	ImportedFuncs, ImportedGlobals int
 
 	names names
+
+	// What the module was decoded from, and its hash (sum), which the
+	// cache finds its code by.
+	raw     []byte
+	sumOnce sync.Once
+	hash    [32]byte
+	hashed  bool
 }
 
 // A reader walks the bytes of a module. A read past the end, or of a number
@@ -270,7 +278,7 @@ func Decode(b []byte) (*Module, error) {
 	if len(b) < 8 || string(b[:8]) != "\x00asm\x01\x00\x00\x00" {
 		return nil, errors.New("kernel: not a module of version 1")
 	}
-	m := &Module{Exports: map[string]Export{}, Customs: map[string][]byte{}, Start: -1}
+	m := &Module{Exports: map[string]Export{}, Customs: map[string][]byte{}, Start: -1, raw: b}
 	r := &reader{b: b, p: 8}
 	var defined []uint32
 	for r.p < len(b) && r.err == nil {

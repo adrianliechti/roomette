@@ -997,6 +997,10 @@ func (m *machine) link(pos, target int) { m.put32(pos, target-pos-4) }
 
 func (m *machine) bytes() (code []byte, unit int) { return m.b, 1 }
 
+// machineKey is what the code depends on of the host's processor: nothing,
+// beyond POPCNT, which it needs (hostProblem).
+func machineKey() string { return "" }
+
 // hostProblem says what the processor lacks for the code this makes.
 func hostProblem() string {
 	if !cpu.X86.HasPOPCNT {

@@ -36,10 +36,9 @@ func TestMemoryFault(t *testing.T) {
 	if err := host.Commit(reserved[:pageSize]); err != nil {
 		t.Fatal(err)
 	}
-	inst, err := Instantiate(mod, Options{Memory: reserved[:pageSize]})
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The code is taken from a cache, so its fault stub is where the
+	// cache's data has it.
+	inst := cachedInstance(t, mod, Options{Memory: reserved[:pageSize]})
 	defer inst.Close()
 	if inst.unwatch == nil {
 		t.Fatal("the code's faults are not watched")

@@ -85,20 +85,19 @@ func TestInstantiationBounds(t *testing.T) {
 	}
 }
 
+// instance instantiates the module with code that it compiled and took
+// from a cache to another address (cachedInstance).
 func instance(t *testing.T, m tmod, host map[string]HostFunc, hooks map[string]HookFunc) *Instance {
 	t.Helper()
 	mod, err := Decode(m.bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
-	inst, err := Instantiate(mod, Options{
+	inst := cachedInstance(t, mod, Options{
 		Memory: make([]byte, pageSize),
 		Import: func(_, name string, _ FuncType) HostFunc { return host[name] },
 		Hooks:  hooks,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(inst.Close)
 	return inst
 }

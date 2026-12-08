@@ -246,22 +246,27 @@ type compiler struct {
 
 // newCompiler makes a compiler for the module, whose memory has size bytes.
 func newCompiler(m *Module, size uint64, alone bool) *compiler {
-	c := &compiler{m: m, hooks: map[int]Hook{}}
+	c := &compiler{m: m, hooks: map[int]Hook{}, typeIDs: typeIDs(m)}
 	c.memMode = modeOf(m, size)
 	c.alone = alone
-	// Types with the same signature share a number, which is what an
-	// indirect call compares.
+	return c
+}
+
+// typeIDs numbers the module's types: types with the same signature share
+// a number, which is what an indirect call compares.
+func typeIDs(m *Module) []uint32 {
+	ids := make([]uint32, 0, len(m.Types))
 	for i, t := range m.Types {
 		id := uint32(i)
 		for j := range i {
 			if m.Types[j].equal(t) {
-				id = c.typeIDs[j]
+				id = ids[j]
 				break
 			}
 		}
-		c.typeIDs = append(c.typeIDs, id)
+		ids = append(ids, id)
 	}
-	return c
+	return ids
 }
 
 // pieceBytes is how many bytes of function bodies a piece of the module

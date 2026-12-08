@@ -21,6 +21,15 @@ const atomicScratch = true // an exclusive store needs a register for how it wen
 // ARMv8.1.
 var atomicLSE = host.ARM64.LSE
 
+// machineKey is what the code depends on of the host's processor: whether
+// the atomic instructions are ARMv8.1's.
+func machineKey() string {
+	if atomicLSE {
+		return "lse"
+	}
+	return ""
+}
+
 // atomicAt puts the address of an atomic access in tmpReg and returns what
 // the instructions for width bytes have for their size.
 func (m *machine) atomicAt(width int, a reg, off uint64) (size uint32) {
