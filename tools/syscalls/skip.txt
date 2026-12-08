@@ -15,24 +15,11 @@ prctl_test:PrctlTest.OrphansReparentedToSubreaper  # runs test/cmd/test_app, a G
 
 # -- What the guest's kernel is not built with (roomette_defconfig) -----------
 
-keys_test       # no keyrings (CONFIG_KEYS)
-proc_keys_test  # no keyrings (CONFIG_KEYS)
 mempolicy_test  # no NUMA (CONFIG_NUMA): get_mempolicy and set_mempolicy fail with ENOSYS
 unshare_test:*MbindMoveAll  # mbind, without NUMA
-iptables_test   # no iptables (CONFIG_IP_NF_IPTABLES): netfilter is nftables
-ip6tables_test  # no ip6tables (CONFIG_IP6_NF_IPTABLES)
-cgroup2_test:Cgroup2Test.MemoryCurrent  # no memory controller (CONFIG_MEMCG)
-cgroup2_test:Cgroup2Test.MemoryIsChargedToNearestAncestorWithController  # no memory controller (CONFIG_MEMCG)
+iptables_test   # no legacy tables (CONFIG_NETFILTER_XTABLES_LEGACY): iptables-nft speaks nftables
+ip6tables_test  # no legacy tables (CONFIG_NETFILTER_XTABLES_LEGACY)
 socket_netlink_route_test:*AddAndRemoveRule/1  # no IPv6 policy routing (CONFIG_IPV6_MULTIPLE_TABLES): EAFNOSUPPORT
-socket_netlink_netfilter_test:MasqRuleTest/*  # no nft masq expression (CONFIG_NFT_MASQ)
-socket_netlink_netfilter_test:CTRuleTest/*    # no nft ct expression (CONFIG_NFT_CT)
-socket_netlink_netfilter_test:FibRuleTest/*   # no nft fib expressions (CONFIG_NFT_FIB_INET)
-socket_netlink_netfilter_test:NetlinkNetfilterTest.CommentMatchRevision  # no comment match (CONFIG_NETFILTER_XT_MATCH_COMMENT)
-socket_netlink_netfilter_test:CompatCommentTests/*AddCompatRule/IPv4  # no comment match (CONFIG_NETFILTER_XT_MATCH_COMMENT)
-socket_netlink_netfilter_test:CompatCommentTests/*AddCompatRule/IPv6  # no comment match
-socket_netlink_netfilter_test:CompatCommentTests/*AddCompatRule/Inet  # no comment match
-socket_netlink_netfilter_test:CompatCommentTests/*AddCompatRule/InfoToo*  # no comment match
-socket_netlink_netfilter_test:CompatRuleDumpTests/*RuleDump/CommentMatch  # no comment match
 
 # The kernel ticks 100 times a second (HZ=100), and Linux keeps a socket's
 # timeouts in ticks: the 44 ms or 8 ms that these set reads back as 40 ms
