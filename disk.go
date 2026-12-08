@@ -25,6 +25,10 @@ type Disk struct {
 	// Image supplies an immutable backing store in place of File. An image
 	// is always presented to the guest as a read-only device.
 	Image io.ReaderAt
+	// Overlay, in place of File, is a writable disk over a read-only
+	// image, whose changes are in a file of their own. A Size of 0 is the
+	// overlay's.
+	Overlay *Overlay
 	// Sync is what a guest flush, such as an fsync, does to File.
 	Sync SyncMode
 }
