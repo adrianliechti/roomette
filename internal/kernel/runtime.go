@@ -173,6 +173,10 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	if err != nil {
 		return nil, err
 	}
+	// The kernel's code is megabytes that it runs all over: huge pages
+	// take fewer faults to fill and fewer entries of the processor's
+	// translation cache to run.
+	host.PreferHuge(mapped)
 	host.BeginWrite()
 	copy(mapped, code)
 	host.EndWrite(unsafe.Pointer(&mapped[0]), len(code))
