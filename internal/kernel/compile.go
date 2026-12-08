@@ -54,6 +54,9 @@ type home struct {
 	t   ValType
 	r   reg
 	off int32 // from the frame pointer, if r is noReg
+	// zero says that the body may read the local before it writes it, so
+	// that the local has to start as zero (see pin).
+	zero bool
 }
 
 // A fix is a branch that waits for its target: an instruction, or with base
@@ -241,8 +244,18 @@ type compiler struct {
 	maxOut int
 	dead   bool
 	weight []uint32
-	err    error
+	// What pin knows of each local while it reads the body (unread,
+	// written or read first), the locals first written in the blocks that
+	// are open, and where each block's begin.
+	init    []uint8
+	written []uint32
+	marks   []int
+	err     error
 }
+
+// zeroLocals has every local start as zero, whether or not the body may
+// read it first, as the compiler did before it looked. Tests set it.
+var zeroLocals = false
 
 // newCompiler makes a compiler for the module, whose memory has size bytes.
 func newCompiler(m *Module, size uint64, alone bool) *compiler {
@@ -936,16 +949,47 @@ func (c *compiler) result(ft *FuncType) {
 
 // Locals.
 
+// What pin knows of a local as it reads the body.
+const (
+	initUnread  = iota // nothing read or wrote it where the body is now
+	initWritten        // a write in a block that is still open comes first
+	initRead           // a read may come before any write
+)
+
 // pin chooses the locals that get a register: the integer ones that the
 // body touches most, with what is inside a loop counting for more.
+//
+// It also finds the locals that have to start as zero, which WebAssembly
+// says all of them do: those that the body may read before it writes them.
+// A function sets most of its locals before it reads them, and one that
+// returns early reads few, so the others are left as they are, and a call
+// does not store to the whole of a frame that it will not use. A write
+// counts for the reads that follow it in its block, sub-blocks included,
+// which it comes before on every path: a block is entered at its start
+// alone, and a branch leaves a block or begins a loop again. After the
+// end of the block, or in the other arm of its if, a path may have missed
+// the write, and the local counts as unread again.
 func (c *compiler) pin(code *Code) {
 	nparams := len(c.ft.Params)
 	n := nparams + len(code.Locals)
 	if cap(c.weight) < n {
 		c.weight = make([]uint32, n)
+		c.init = make([]uint8, n)
 	}
-	w := c.weight[:n]
+	w, init := c.weight[:n], c.init[:n]
 	clear(w)
+	clear(init)
+	c.written, c.marks = c.written[:0], c.marks[:0]
+	// leave ends a block, or the first arm of an if: its writes count no
+	// longer.
+	leave := func(mark int) {
+		for _, i := range c.written[mark:] {
+			if init[i] == initWritten {
+				init[i] = initUnread
+			}
+		}
+		c.written = c.written[:mark]
+	}
 	c.body, c.pc = code.Body, 0
 	var loops [64]bool
 	depth, inLoops := 0, uint(0)
@@ -961,14 +1005,34 @@ func (c *compiler) pin(code *Code) {
 			if op == 0x03 {
 				inLoops++
 			}
+			c.marks = append(c.marks, len(c.written))
+		case 0x05:
+			if len(c.marks) > 0 {
+				leave(c.marks[len(c.marks)-1])
+			}
 		case 0x0b:
 			if depth--; depth >= 0 && depth < len(loops) && loops[depth] {
 				inLoops--
+			}
+			if len(c.marks) > 0 {
+				leave(c.marks[len(c.marks)-1])
+				c.marks = c.marks[:len(c.marks)-1]
 			}
 		case 0x20, 0x21, 0x22:
 			save := c.pc
 			if i := c.u32(); int(i) < n {
 				w[i] += 1 << min(3*inLoops, 12)
+				switch {
+				case init[i] != initUnread:
+				case op == 0x20:
+					init[i] = initRead
+				default:
+					init[i] = initWritten
+					// A write of the function's own block holds to its end.
+					if len(c.marks) > 0 {
+						c.written = append(c.written, i)
+					}
+				}
 			}
 			c.pc = save
 		}
@@ -995,7 +1059,7 @@ func (c *compiler) pin(code *Code) {
 
 	c.homes = c.homes[:0]
 	for i := range n {
-		c.homes = append(c.homes, home{t: typeOf(i), r: noReg})
+		c.homes = append(c.homes, home{t: typeOf(i), r: noReg, zero: init[i] == initRead})
 	}
 	for k, cd := range cands {
 		c.homes[cd.i].r = pinRegs[k]
@@ -1065,9 +1129,11 @@ func (c *compiler) function(fn int) {
 		h := c.homes[i]
 		float := h.t == F32 || h.t == F64
 		if i >= len(c.ft.Params) {
-			if h.r != noReg {
+			switch {
+			case !h.zero && !zeroLocals:
+			case h.r != noReg:
 				c.movImm(h.r, 0)
-			} else {
+			default:
 				c.zeroSlot(h.off)
 			}
 			continue

@@ -1,6 +1,10 @@
 package kernel
 
-import "math/bits"
+import (
+	"math/bits"
+
+	"github.com/adrianliechti/roomette/internal/host"
+)
 
 // The AArch64 machine. General registers: X0 to X15 hold values of the
 // operand stack and pass arguments (X0 to X7; results in X0), X16 and X17
@@ -746,6 +750,14 @@ func stp(load bool, float bool, r1, r2, base reg, off int32) uint32 {
 	return w
 }
 
+// zeroBlock is the size of the block that DC ZVA clears, or 0 where a
+// program may not use it. Tests clear it for the fill without it.
+var zeroBlock = host.ZeroBlock()
+
+// copyForward is what the benchmarks of memory.copy set to time the
+// routine without its choice of a direction: backward only where it must.
+var copyForward bool
+
 // stubs says where each of them begins.
 type stubs struct {
 	resume  int   // the host enters here
@@ -842,8 +854,12 @@ func (m *machine) preamble(imports int) (s stubs) {
 	m.ctx(false, tmpReg2, ctxExit, I64)
 	m.emit(0x14000000 | uint32(exit-m.pos())&0x3ffffff)
 
-	// memory.copy(to, from, n) and memory.fill(to, byte, n), 16 bytes at a
-	// time and then one. Both first check the range.
+	// memory.copy(to, from, n) and memory.fill(to, byte, n). Both first
+	// check the range. They are called as functions are, so the registers
+	// that a function need not keep are theirs, the vector ones included.
+	// Most of what the kernel copies and clears is a page or a part of one:
+	// 64 bytes at a time through vector registers, then 16, and what is
+	// left in at most four steps of 8, 4, 2 and 1 bytes.
 	inside := func(r reg) {
 		if m.mem64 {
 			// The sum of two 64-bit numbers may wrap.
@@ -869,9 +885,50 @@ func (m *machine) preamble(imports int) (s stubs) {
 	inside(1)
 	m.emit(0x8b1a0000) // add x0, x0, x26
 	m.emit(0x8b1a0021) // add x1, x1, x26
-	m.emit(0xeb01001f) // cmp x0, x1
-	backward := m.jcc(ccHI)
+	// Backward if the target begins inside the source. Otherwise forward,
+	// unless the source is half a page or more and ends just below where
+	// the last one of that size began: then the pages come from the last to
+	// the first, as those of a file often do whose pages were free in the
+	// order of an earlier use, and backward the copy reads on from where
+	// the last one stopped, which is where the processor has fetched ahead.
+	// Against the order of the pages a page that is not in the cache takes
+	// twice as long (BenchmarkBulk). The order of the target's pages makes
+	// no difference to the time. Backward is not right if the source begins
+	// inside the target.
+	m.emit(0xcb010010) // sub x16, x0, x1
+	m.emit(0xeb02021f) // cmp x16, x2
+	backward := []int{m.jcc(ccLO)}
+	if !copyForward {
+		m.emit(0xf120005f) // cmp x2, #2048
+		less := m.jcc(ccLO)
+		m.ctx(true, tmpReg, ctxCopied, I64)
+		m.ctx(false, 1, ctxCopied, I64)
+		m.emit(0x8b020031) // add x17, x1, x2
+		m.emit(0xcb110210) // sub x16, x16, x17
+		m.emit(0xf140061f) // cmp x16, #4096
+		apart := m.jcc(ccHS)
+		m.emit(0xcb000030) // sub x16, x1, x0
+		m.emit(0xeb02021f) // cmp x16, x2
+		backward = append(backward, m.jcc(ccHS))
+		m.bind(fix{less, -1}, m.pos())
+		m.bind(fix{apart, -1}, m.pos())
+	}
+	m.emit(0xf101005f) // cmp x2, #64
+	short := m.jcc(ccLO)
 	loop := m.pos()
+	// Both pairs are loaded before either is stored: the target may
+	// begin less than 64 bytes below the source.
+	m.emit(0xad400420) // ldp q0, q1, [x1]
+	m.emit(0xad410c22) // ldp q2, q3, [x1, #32]
+	m.emit(0xad000400) // stp q0, q1, [x0]
+	m.emit(0xad010c02) // stp q2, q3, [x0, #32]
+	m.emit(0x91010021) // add x1, x1, #64
+	m.emit(0x91010000) // add x0, x0, #64
+	m.emit(0xd1010042) // sub x2, x2, #64
+	m.emit(0xf101005f) // cmp x2, #64
+	m.bind(fix{m.jcc(ccHS), -1}, loop)
+	m.bind(fix{short, -1}, m.pos())
+	loop = m.pos()
 	m.emit(0xf100405f) // cmp x2, #16
 	tail := m.jcc(ccLO)
 	m.emit(0xa8c14430) // ldp x16, x17, [x1], #16
@@ -879,16 +936,35 @@ func (m *machine) preamble(imports int) (s stubs) {
 	m.emit(0xd1004042) // sub x2, x2, #16
 	m.bind(fix{m.jcc(always), -1}, loop)
 	m.bind(fix{tail, -1}, m.pos())
-	bytes := m.pos()
-	m.emit(0xb40000a2) // cbz x2, done
-	m.emit(0x38401430) // ldrb w16, [x1], #1
-	m.emit(0x38001410) // strb w16, [x0], #1
-	m.emit(0xd1000442) // sub x2, x2, #1
-	m.bind(fix{m.jcc(always), -1}, bytes)
-	m.emit(0xd65f03c0) // done: ret
-	m.bind(fix{backward, -1}, m.pos())
+	m.emit(0x36180062) // tbz w2, #3, +3
+	m.emit(0xf8408430) // ldr x16, [x1], #8
+	m.emit(0xf8008410) // str x16, [x0], #8
+	m.emit(0x36100062) // tbz w2, #2, +3
+	m.emit(0xb8404430) // ldr w16, [x1], #4
+	m.emit(0xb8004410) // str w16, [x0], #4
+	m.emit(0x36080062) // tbz w2, #1, +3
+	m.emit(0x78402430) // ldrh w16, [x1], #2
+	m.emit(0x78002410) // strh w16, [x0], #2
+	m.emit(0x36000062) // tbz w2, #0, +3
+	m.emit(0x39400030) // ldrb w16, [x1]
+	m.emit(0x39000010) // strb w16, [x0]
+	m.emit(0xd65f03c0) // ret
+	for _, at := range backward {
+		m.bind(fix{at, -1}, m.pos())
+	}
 	m.emit(0x8b020000) // add x0, x0, x2
 	m.emit(0x8b020021) // add x1, x1, x2
+	m.emit(0xf101005f) // cmp x2, #64
+	short = m.jcc(ccLO)
+	loop = m.pos()
+	m.emit(0xad7f0420) // ldp q0, q1, [x1, #-32]
+	m.emit(0xadfe0c22) // ldp q2, q3, [x1, #-64]!
+	m.emit(0xad3f0400) // stp q0, q1, [x0, #-32]
+	m.emit(0xadbe0c02) // stp q2, q3, [x0, #-64]!
+	m.emit(0xd1010042) // sub x2, x2, #64
+	m.emit(0xf101005f) // cmp x2, #64
+	m.bind(fix{m.jcc(ccHS), -1}, loop)
+	m.bind(fix{short, -1}, m.pos())
 	loop = m.pos()
 	m.emit(0xf100405f) // cmp x2, #16
 	tail = m.jcc(ccLO)
@@ -897,13 +973,19 @@ func (m *machine) preamble(imports int) (s stubs) {
 	m.emit(0xd1004042) // sub x2, x2, #16
 	m.bind(fix{m.jcc(always), -1}, loop)
 	m.bind(fix{tail, -1}, m.pos())
-	bytes = m.pos()
-	m.emit(0xb40000a2) // cbz x2, done
+	m.emit(0x36180062) // tbz w2, #3, +3
+	m.emit(0xf85f8c30) // ldr x16, [x1, #-8]!
+	m.emit(0xf81f8c10) // str x16, [x0, #-8]!
+	m.emit(0x36100062) // tbz w2, #2, +3
+	m.emit(0xb85fcc30) // ldr w16, [x1, #-4]!
+	m.emit(0xb81fcc10) // str w16, [x0, #-4]!
+	m.emit(0x36080062) // tbz w2, #1, +3
+	m.emit(0x785fec30) // ldrh w16, [x1, #-2]!
+	m.emit(0x781fec10) // strh w16, [x0, #-2]!
+	m.emit(0x36000062) // tbz w2, #0, +3
 	m.emit(0x385ffc30) // ldrb w16, [x1, #-1]!
 	m.emit(0x381ffc10) // strb w16, [x0, #-1]!
-	m.emit(0xd1000442) // sub x2, x2, #1
-	m.bind(fix{m.jcc(always), -1}, bytes)
-	m.emit(0xd65f03c0) // done: ret
+	m.emit(0xd65f03c0) // ret
 
 	s.fill = m.pos()
 	if !m.mem64 {
@@ -916,6 +998,47 @@ func (m *machine) preamble(imports int) (s stubs) {
 	m.movImm(tmpReg, 0x0101010101010101)
 	m.emit(0x9b107c21) // mul x1, x1, x16
 	m.emit(0x8b1a0000) // add x0, x0, x26
+	m.emit(0xf101005f) // cmp x2, #64
+	short = m.jcc(ccLO)
+	m.emit(0x4e080c20) // dup v0.2d, x1
+	blocks := -1
+	if zeroBlock == 64 {
+		// Zeros, and at least four blocks of them: DC ZVA clears a block
+		// of 64 bytes without reading it first, as the kernel's own
+		// clear_page does on arm64. The first 64 bytes are stored, and
+		// the blocks begin at the first boundary after the start.
+		m.emit(0xb5000001) // cbnz x1, stores
+		stores := m.pos() - 1
+		m.emit(0xf104005f) // cmp x2, #256
+		few := m.jcc(ccLO)
+		m.emit(0xad000000) // stp q0, q0, [x0]
+		m.emit(0xad010000) // stp q0, q0, [x0, #32]
+		m.emit(0x91010010) // add x16, x0, #64
+		m.emit(0x927ae610) // and x16, x16, #-64
+		m.emit(0xcb000211) // sub x17, x16, x0
+		m.emit(0xcb110042) // sub x2, x2, x17
+		m.emit(0xaa1003e0) // mov x0, x16
+		loop = m.pos()
+		m.emit(0xd50b7420) // dc zva, x0
+		m.emit(0x91010000) // add x0, x0, #64
+		m.emit(0xd1010042) // sub x2, x2, #64
+		m.emit(0xf101005f) // cmp x2, #64
+		m.bind(fix{m.jcc(ccHS), -1}, loop)
+		blocks = m.jcc(always)
+		m.bind(fix{stores, -1}, m.pos())
+		m.bind(fix{few, -1}, m.pos())
+	}
+	loop = m.pos()
+	m.emit(0xad000000) // stp q0, q0, [x0]
+	m.emit(0xad010000) // stp q0, q0, [x0, #32]
+	m.emit(0x91010000) // add x0, x0, #64
+	m.emit(0xd1010042) // sub x2, x2, #64
+	m.emit(0xf101005f) // cmp x2, #64
+	m.bind(fix{m.jcc(ccHS), -1}, loop)
+	m.bind(fix{short, -1}, m.pos())
+	if blocks >= 0 {
+		m.bind(fix{blocks, -1}, m.pos())
+	}
 	loop = m.pos()
 	m.emit(0xf100405f) // cmp x2, #16
 	tail = m.jcc(ccLO)
@@ -923,12 +1046,15 @@ func (m *machine) preamble(imports int) (s stubs) {
 	m.emit(0xd1004042) // sub x2, x2, #16
 	m.bind(fix{m.jcc(always), -1}, loop)
 	m.bind(fix{tail, -1}, m.pos())
-	bytes = m.pos()
-	m.emit(0xb4000082) // cbz x2, done
-	m.emit(0x38001401) // strb w1, [x0], #1
-	m.emit(0xd1000442) // sub x2, x2, #1
-	m.bind(fix{m.jcc(always), -1}, bytes)
-	m.emit(0xd65f03c0) // done: ret
+	m.emit(0x36180042) // tbz w2, #3, +2
+	m.emit(0xf8008401) // str x1, [x0], #8
+	m.emit(0x36100042) // tbz w2, #2, +2
+	m.emit(0xb8004401) // str w1, [x0], #4
+	m.emit(0x36080042) // tbz w2, #1, +2
+	m.emit(0x78002401) // strh w1, [x0], #2
+	m.emit(0x36000042) // tbz w2, #0, +2
+	m.emit(0x39000001) // strb w1, [x0]
+	m.emit(0xd65f03c0) // ret
 	return s
 }
 
