@@ -75,6 +75,9 @@ func (t *translator) storex(size int, s, base, index uint32) {
 		t.asm.storex(size, s, base, index)
 		return
 	}
+	if s == hC {
+		panic("x64: an ordered store of hC")
+	}
 	t.orderedAt(size, base, index, func() {
 		t.emit(0x089ffc00 | sizeBits(size) | hC<<5 | s) // STLR
 	}, func() {
