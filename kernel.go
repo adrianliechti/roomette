@@ -102,6 +102,10 @@ type Config struct {
 	// instead where the host has no translator for them, and those for
 	// x86-64 do on an ARM64 host.
 	CPUs int
+	// Cache is where Run keeps the machine code that it compiles the
+	// kernel to, which the next Run takes from there instead of compiling
+	// it again. Nil means DefaultCache(); NewCache("", 0) keeps nothing.
+	Cache *Cache
 }
 
 // An ExitError is Run's error for a guest that ended, but not by powering

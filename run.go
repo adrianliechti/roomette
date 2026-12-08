@@ -241,6 +241,12 @@ func Run(parent context.Context, c Config) error {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	codes := c.Cache
+	if codes == nil {
+		codes = DefaultCache()
+	}
+	cached := codes.open()
+	defer cached.wait()
 	mod, err := kernel.Decode(c.Kernel)
 	if err != nil {
 		return fmt.Errorf("roomette: %w", err)
@@ -829,8 +835,12 @@ func Run(parent context.Context, c Config) error {
 	// With one CPU the kernel's atomic accesses are plain ones: nothing
 	// comes between the parts of one, as long as the host changes the
 	// kernel's memory only from the kernel's own goroutine.
+	var kernelCode kernel.Cache
+	if cached != nil {
+		kernelCode = cached.kind("kernel")
+	}
 	inst, err := kernel.Instantiate(mod, kernel.Options{Memory: mem, Import: resolver(imports(first), timed), Hooks: hooks,
-		Alone: cpus == 1, Detached: cpus > 1, Done: ctx.Done(), Look: m.spin})
+		Alone: cpus == 1, Detached: cpus > 1, Done: ctx.Done(), Look: m.spin, Cache: kernelCode})
 	if err != nil {
 		return fmt.Errorf("compile guest kernel: %w", err)
 	}

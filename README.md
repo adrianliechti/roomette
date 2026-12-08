@@ -322,6 +322,7 @@ zdisk/              a disk image kept compressed on the host; cmd/zdisk compress
 internal/
   virtio/           the virtio-mmio devices' host side: their registers and queues
   kernel/           the kernel on a native host: its module read, compiled to host code, run
+  cache/            the code cache: a directory of compiled code, kept to a size
   a64/  x64/        a guest CPU each: the interpreter, the translators to host code (engine*, translate_*)
     wasm/           its translator to WebAssembly
   mmu/              the guest's page tables, as both CPUs read them
@@ -334,7 +335,7 @@ tools/cpu           the CPUs' conformance suite
 
 ### The kernel compiler
 
-`Run` compiles the kernel module to host machine code when it starts, in one pass over each function and on all the host's cores, and every run gets its own kernel instance.
+`Run` compiles the kernel module to host machine code when it starts, in one pass over each function and on all the host's cores, unless the code cache (below) has the code, and every run gets its own kernel instance.
 
 - WebAssembly operand-stack values stay in registers along straight-line code. The integer locals a function uses most, weighted by loop depth, get a register for the whole function.
 - Guest memory (`Config.Memory`, 3 GiB unless set) is at the start of a larger address-space reservation, and loads and stores are unchecked: no address compiled code can form leaves the reservation. The kernel's addresses are 64 bits wide. Up to 4 GiB of memory, an access uses the low 32 bits of its address and the reservation is 8 GiB, as for a kernel with 32-bit addresses. Above that, an access masks its address to the next power of two, and the reservation is that much and 4 GiB more, for the constant an access adds. The price: above 4 GiB an out-of-bounds kernel access may read or write elsewhere in the guest's memory. One that faults makes `Run` return an error on Linux, such as `kernel: memory fault at memory address 0x1c0000000 in do_page_fault`: a handler of SIGSEGV and SIGBUS, put in front of Go's, takes the faults of the kernel's code to a stub that leaves it as a trap does, and passes any other fault on to Go. Other guests of the process go on. On macOS and Windows such a fault still crashes the process with a Go fatal error.
@@ -343,6 +344,17 @@ tools/cpu           the CPUs' conformance suite
 - The kernel's `crc32c`, which ext4 uses for all its metadata, runs on the host's CRC instructions.
 
 The compiler covers what the kernel uses and nothing more: one memory, one table, no SIMD, no integer–float conversions, at most one result. Anything else is an error when `Run` starts. Hosts other than ARM64 and x86-64 have no compiler, and `Run` returns an error there.
+
+### The code cache
+
+The kernel's code is 12 MB, and compiling it takes the four cores of an x86-64 host 55 ms, about half of what a guest takes to start. `Run` therefore keeps the code in a directory, and a later `Run`, in the same process or another, copies it from there to executable memory instead, as Rosetta 2 keeps what it translated. On a 4-core x86-64 host that other work kept busy (a load average of 16 to 21), a guest that prints one line and powers off ([examples/hello](examples/hello)) took 441 ms without the cache and 172 ms with it, of which the processors spent 274 and 92 ms (medians of 21 runs); a boot of Debian that runs `true` ([examples/debian](examples/debian)) took 939 and 662 ms, with 419 and 238 ms of the processors' time (medians of 11). With the code from the cache, a start hashes the kernel, reads and checks the code and copies it, in about 11 ms. The first `Run` writes the code while the guest boots, and returns once it is written.
+
+- The code does not depend on where it runs: the compiler makes it in a slice of its own before it is copied, every branch and call within it is relative, `br_table`'s tables hold distances, and the code reaches everything else through the register that holds the instance's context. The cache keeps the code with where each function and the stubs begin.
+- An entry is the code for one kernel, one kind of memory (up to 4 GiB, or the power of two above), one CPU or several, and one host processor (on ARM64, with or without LSE), and it is found by a hash of those and of the program that made it: the Go build ID of the running executable, which changes with any change to the program's code or to how it was built. A build never takes what another build made, and an executable without a build ID (`-buildid=`) keeps nothing. The kernel is hashed with SHA-256, in pieces on all cores.
+- `Config.Cache` is the cache, `DefaultCache()` if nil: the directory that `ROOMETTE_CACHE` names, or `roomette/code` in the user's cache directory (`~/.cache` on Linux, `~/Library/Caches` on macOS, `%LocalAppData%` on Windows). `ROOMETTE_CACHE=0`, or `NewCache("", 0)`, keeps nothing.
+- An entry is a file with a header that has a CRC-32C of the rest, which `Run` checks before any of it becomes code; an entry that is not whole is removed and compiled again. Files are written under a temporary name and renamed into place, so processes that share the directory see whole entries or none, and none waits for another.
+- The cache keeps `DefaultCacheMax`, 1 GiB, or what `NewCache` says. Taking an entry sets its modification time, and when there are more bytes than that, those used longest ago go first. `Run` prunes when it writes, and `Cache.Prune` and `Cache.Clear` are there for a program's own command; `Cache.Size` says how much there is. Pruning also removes the directories of other layouts (`v1` is this one) and partial files older than ten minutes, which a process left that ended while it wrote. Both touch only a directory with Roomette's `CACHEDIR.TAG`, which also tells backup programs to leave the directory out.
+- Whoever can write to the directory can run code in the processes that use it, as whoever can write to their executables can. On Linux and macOS `Run` makes the directory for the user alone (0700, files 0600), and uses none that is another user's or that others can write to, nor an entry that is. The checksum finds damage, not intent. On Windows the access control list is not checked: the user's cache directory is the user's alone.
 
 ### Translating guest code
 
@@ -384,6 +396,7 @@ Both CPUs are checked against real hardware:
 
 | Variable | Effect |
 | --- | --- |
+| `ROOMETTE_CACHE=<dir>`, `0` | Where `Run` keeps the kernel's compiled code (the code cache), for a `Config` without a `Cache`; `0` keeps none. Unset, it is `roomette/code` in the user's cache directory. |
 | `ROOMETTE_NATIVE=0` | Run all guest user code in the Go interpreters. |
 | `ROOMETTE_X64_NATIVE=0` | Interpret x86-64 code while still translating AArch64 code. |
 | `ROOMETTE_X64_LEVEL=v3`, `v4` | Offer x86-64 guests x86-64-v3, or x86-64-v4 as well, whatever the host has. Unset, they get x86-64-v4 where the host's processor has AVX-512 and x86-64-v3 elsewhere. `Run` fails for another value. |
