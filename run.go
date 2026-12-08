@@ -335,7 +335,8 @@ func Run(parent context.Context, c Config) error {
 		return err
 	}
 	// A disk's worker and the first CPU look for each other's work for a
-	// while before they sleep, where the host has processors to spare.
+	// while before they sleep, where the host has processors to spare, and
+	// so does a CPU for another one that is about to wake it.
 	m.spin = runtime.GOMAXPROCS(0) > cpus+1
 	for _, d := range disks {
 		d.spin = m.spin
@@ -829,7 +830,7 @@ func Run(parent context.Context, c Config) error {
 	// comes between the parts of one, as long as the host changes the
 	// kernel's memory only from the kernel's own goroutine.
 	inst, err := kernel.Instantiate(mod, kernel.Options{Memory: mem, Import: resolver(imports(first), timed), Hooks: hooks,
-		Alone: cpus == 1, Detached: cpus > 1, Done: ctx.Done()})
+		Alone: cpus == 1, Detached: cpus > 1, Done: ctx.Done(), Look: m.spin})
 	if err != nil {
 		return fmt.Errorf("compile guest kernel: %w", err)
 	}

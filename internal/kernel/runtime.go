@@ -50,6 +50,10 @@ type Options struct {
 	// Done, when it is closed, ends the goroutine of an instance that
 	// waits for another (memory.atomic.wait).
 	Done <-chan struct{}
+	// Look has an instance that waits for another look for the
+	// notification before its goroutine sleeps (Look). It is for a host
+	// with processors to spare.
+	Look bool
 }
 
 // A HookFunc is the host's side of a hook. With CanReturn it may answer for
@@ -141,7 +145,7 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 		return nil, errors.New("kernel: " + p)
 	}
 	inst := &Instance{Module: m, mem: o.Memory, stack: o.StackSize, alone: o.Alone, detached: o.Detached, done: o.Done,
-		waiters: &waiters{}, waiter: newWaiter(), dropped: make([]bool, len(m.Datas))}
+		waiters: &waiters{look: o.Look}, waiter: newWaiter(), dropped: make([]bool, len(m.Datas))}
 	if inst.stack == 0 {
 		inst.stack = 512 << 10
 	} else if inst.stack < 0 {

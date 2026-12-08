@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/adrianliechti/roomette/internal/kernel"
 	"github.com/adrianliechti/roomette/internal/virtio"
 	"github.com/adrianliechti/roomette/vsock"
 )
@@ -215,8 +216,10 @@ type machine struct {
 	mem   ram
 	disks []*disk
 	// spin has the first CPU look for a while, where it would idle, for a
-	// request that a disk's worker is about to finish (awaitDisks).
+	// request that a disk's worker is about to finish (awaitDisks), and
+	// for another CPU that is about to wake it (look, in poll).
 	spin bool
+	look kernel.Look
 	// The virtio devices, and what wakes the idle loop for them where the
 	// kernel's memory is the kernel goroutine's alone.
 	vio      *virtio.Bus

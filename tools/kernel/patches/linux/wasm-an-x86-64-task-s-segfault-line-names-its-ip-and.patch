@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Mon, 7 Dec 2026 23:54:23 +0000
+Subject: [PATCH] wasm: an x86-64 task's segfault line names its ip and sp
+
+The line for an unhandled SIGSEGV printed regs->user's pc, sp and x30 for
+every task. An x86-64 task's registers are in regs->x86, and regs->user
+holds only the arguments of its last system call, so its line named a pc,
+sp and lr that it never had.
+
+An x86-64 task's line is x86-64's own: the access address, ip and sp,
+the page fault's error code that do_user_page_fault() has set for its
+signal frame, and the file and offset that ip is in.
+
+diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
+--- a/arch/wasm/mm/fault.c
++++ b/arch/wasm/mm/fault.c
+@@ -175,7 +175,8 @@ static vm_fault_t kw_handle_fault(struct pt_regs *regs, unsigned long addr,
+  * The line for an unhandled SIGSEGV (show_unhandled_signals), as arm64's:
+  * ratelimited first, then pc with the file and file offset it is in
+  * (print_vma_addr()), so the instruction can be found in the binary
+- * without a debugger.
++ * without a debugger. An x86-64 task's is x86-64's, from its own registers:
++ * its regs->user holds only a system call's arguments.
+  */
+ static void kw_show_segv(struct pt_regs *regs, const char *what,
+ 			 unsigned long addr, unsigned int access)
+@@ -186,6 +187,18 @@ static void kw_show_segv(struct pt_regs *regs, const char *what,
+ 	if (!show_unhandled_signals || !unhandled_signal(current, SIGSEGV) ||
+ 	    !__ratelimit(&rs))
+ 		return;
++#ifdef CONFIG_WASM_X86
++	if (pt_regs_is_x86(regs)) {
++		/* error: the page fault's error code, set by the caller. */
++		pr_info("%s[%d]: %s at %lx ip %016llx sp %016llx error %lx",
++			current->comm, task_pid_nr(current), what, addr,
++			regs->x86.rip, regs->x86.gpr[4],
++			current->thread.error_code);
++		print_vma_addr(KERN_CONT " in ", regs->x86.rip);
++		pr_cont("\n");
++		return;
++	}
++#endif
+ 	pr_info("%s[%d]: %s at %lx pc %llx", current->comm,
+ 		task_pid_nr(current), what, addr, regs->user.pc);
+ 	print_vma_addr(KERN_CONT " in ", regs->user.pc);

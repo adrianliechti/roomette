@@ -1,0 +1,419 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Tue, 8 Dec 2026 00:57:26 +0000
+Subject: [PATCH] sched: a new process begins on its parent's CPU where tasks
+ stay
+
+With ARCH_TASKS_STAY_ON_CPU, fork balancing has a new process begin on
+an idle CPU, which the arch must wake first. A parent that waits for
+it, as a shell waits for a command, then sleeps on its own CPU, where
+its stack holds it, and is woken there when the child has called
+execve(), if it began with vfork(), and when the child is done. Each
+is a wakeup of a CPU's host thread, which on wasm costs more than the
+fork: a shell's loop of short commands took twice as long on two CPUs
+as on one, and as long as on one with the shell bound to a CPU.
+
+After vfork() the parent sleeps until the child calls execve() or
+exits, so the child begins on its CPU. After fork() it begins there if
+the parent is all that runs there, behind the parent, and runs once
+the parent waits. execve() balances either as before (sched_exec()),
+so that beside other work the program begins on an idle CPU. A thread
+is balanced as before.
+
+What runs on a CPU is not its nr_running: a task that went to sleep
+stays queued until its lag is used up (DELAY_DEQUEUE), and a shell that
+waits for its command is such a task. sched_exec() took it for work
+and named the command another CPU, and wasm, which asks whether the
+task is alone on its CPU before it follows such a hint, moved the
+command there. sched_stay_alone() does not count the tasks that sleep,
+sched_exec() names no CPU to a task that is alone, and a wakeup with
+WF_SYNC counts the same way, which keeps two tasks that take turns
+through a pipe on the CPU they share.
+
+The execve() of a vfork() child wakes the parent beside it. A wakeup
+on a busy CPU names the woken task an idle one, which here would move
+the parent, with all it has on its CPU, although the child is the one
+that begins anew: such a wakeup names nothing. On wasm a program that
+begins gives way once, on its way to user mode, to whatever else runs
+on its CPU, if another CPU idles. A parent that only waits sleeps
+again at once, and the two never need a second CPU.
+
+A parent that goes on running would keep the child behind it, or the
+program that gave way to it, waiting for the tick with a CPU idle: a
+hundredth of a second for every process that a busy parent starts. So
+the wait has a time, stay_share_us (200, a parameter of the kernel).
+A timer on the CPU takes one that still waits then to an idle CPU,
+which it can do at once: a child has not run yet, and the program that
+gave way was let go for that time (sched_stay_release()) and begins on
+a fresh stack where it runs next. Only a task of the fair class waits
+so, and only such a program is let go. It moves as the load balancer would
+move it, and the timer keeps no reference to it: it looks for the task
+among those queued on its CPU. The parent keeps its CPU, its stack and
+the code compiled for it there. The time is that of a few wakeups of a
+host thread, as KVM's halt_poll_ns is: a shell is asleep 25 us after
+its command's execve().
+
+On four CPUs a loop of 300 short commands takes 40 ms, from 70 ms, and
+30 ms on one; 20000 turns of two programs through two pipes take 0.9 s,
+from 1.4 s or more, and 0.8 s on one. A parent that computes beside
+the child it forked, or beside the program it started, takes as long as
+before.
+
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -85,6 +85,12 @@ struct thread_struct {
+ 	 * (arch_stay_move_to(): exec, a wakeup on a busy CPU), 0 for none.
+ 	 */
+ 	int move_to;
++	/*
++	 * A program that begins (start_thread()) gives way once to what
++	 * else runs on its CPU: 1 until then, 2 once a reschedule on its
++	 * way to user mode did that.
++	 */
++	int give_way;
+ 	int (*restart_fn)(void *);
+ 	void *restart_arg;
+ #endif
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -235,24 +235,77 @@ static void kw_stay_schedule(int dest)
+ /* exit_to_user_mode_loop()'s reschedule (asm/entry-common.h). */
+ void kw_exit_to_user_schedule(void)
+ {
++	/* What else runs here runs now: a program that begins has given way. */
++	if (current->thread.give_way)
++		current->thread.give_way = 2;
+ 	kw_stay_schedule(-1);
+ }
+ 
++/*
++ * Let what else runs here run first, for as long as the scheduler has two
++ * share a CPU (sched_stay_share()): after that time it takes current to an
++ * idle CPU, so current is let go as in kw_stay_schedule(), and then begins
++ * there on a fresh stack and does not return from here. Only one that the
++ * scheduler has wait is let go: what sched_stay_release() asks of the
++ * stopper wants the schedule() that follows it.
++ */
++static void kw_give_way(void)
++{
++	struct task_struct *p = current;
++
++	if (!sched_stay_share(p) || !sched_stay_release(-1))
++		return;
++	p->thread.movable = 1;
++	yield();
++	p->thread.movable = 0;
++	migrate_disable();
++}
++
++/* An idle CPU that @p may run on, or -1. */
++static int kw_idle_cpu(struct task_struct *p)
++{
++	int cpu = smp_processor_id(), dest;
++
++	for_each_cpu_wrap(dest, &p->cpus_mask, cpu)
++		if (dest != cpu && idle_cpu(dest) && cpu_active(dest))
++			return dest;
++	return -1;
++}
++
+ /*
+  * TIF_KW_MOVE: an affinity change that excludes this CPU (arch_stay_move()),
+  * or a better CPU named while the task was held (arch_stay_move_to()). That
+  * one is taken only if it is idle now and this CPU has other work: a move
+  * costs a fresh stack, and the code the JIT compiled for the task here.
++ *
++ * Or the task begins a program (start_thread()) that execve() left on this
++ * CPU, where nothing else ran then. If something does now, it is the
++ * parent that waited for the execve() (vfork), which the execve() woke:
++ * where a CPU idles, the program gives way to it once (kw_give_way()). A
++ * parent that only waits for the program, as a shell does, sleeps again at
++ * once, and the two never need another CPU. If the parent goes on, the
++ * program is taken to the idle CPU, or goes there itself when its turn
++ * comes first: it has nothing here yet, and the parent has.
+  */
+ void kw_exit_to_user_move(void)
+ {
+ 	struct task_struct *p = current;
+ 	int dest = p->thread.move_to - 1;
++	int gave = p->thread.give_way;
+ 
+ 	p->thread.move_to = 0;
++	p->thread.give_way = 0;
++	if (gave && dest < 0) {
++		if (!sched_stay_alone())
++			dest = kw_idle_cpu(p);
++		if (dest >= 0 && gave == 1)
++			kw_give_way();
++		if (dest < 0 && cpumask_test_cpu(smp_processor_id(), &p->cpus_mask))
++			return;
++	}
+ 	if (dest >= 0) {
+ 		this_cpu_inc(kw_move_stats.hinted);
+-		if (single_task_running() || !idle_cpu(dest)) {
++		if (sched_stay_alone() || !idle_cpu(dest)) {
+ 			/* Unless an affinity change also wants it elsewhere. */
+ 			if (cpumask_test_cpu(smp_processor_id(), &p->cpus_mask))
+ 				return;
+@@ -425,6 +478,7 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 	p->thread.restart_fn = NULL;
+ 	p->thread.movable = 0;
+ 	p->thread.move_to = 0;
++	p->thread.give_way = 0;
+ 	clear_ti_thread_flag(task_thread_info(p), TIF_KW_MOVE);
+ 	/*
+ 	 * Not the parent's hold (fork copies migration_disabled and, for a
+@@ -444,6 +498,11 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+  */
+ void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
+ {
++#ifdef CONFIG_SMP
++	/* It gives way once on its way to user mode (kw_exit_to_user_move()). */
++	current->thread.give_way = 1;
++	set_thread_flag(TIF_KW_MOVE);
++#endif
+ #ifdef CONFIG_WASM_X86
+ 	/* SET_PERSONALITY (asm/elf.h) set TIF_X86 for an x86-64 program. */
+ 	if (test_thread_flag(TIF_X86)) {
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1948,6 +1948,8 @@ extern void relax_compatible_cpus_allowed_ptr(struct task_struct *p);
+ /* Tasks held on their CPU by their stack (init/Kconfig, ARCH_TASKS_STAY_ON_CPU). */
+ extern bool sched_stay_release(int dest);
+ extern void sched_stay_switch_tail(struct task_struct *prev);
++extern bool sched_stay_alone(void);
++extern bool sched_stay_share(struct task_struct *p);
+ /*
+  * Arch, called with p->pi_lock held (and its runqueue's lock, but for a
+  * wakeup). May @p, held, be given an affinity that excludes its CPU (and
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -2792,6 +2792,105 @@ int push_cpu_stop(void *arg)
+ }
+ 
+ #ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
++/*
++ * Whether one task runs on @rq. A task that went to sleep and stays queued
++ * until its lag is used up (DELAY_DEQUEUE) is in nr_running, and is no
++ * work that another CPU could take or that a task would wait behind.
++ */
++static inline bool stay_runs_one(struct rq *rq)
++{
++	return rq->nr_running - (rq->cfs.h_nr_queued - rq->cfs.h_nr_runnable) == 1;
++}
++
++/* Whether current is all that runs on its CPU. */
++bool sched_stay_alone(void)
++{
++	return stay_runs_one(raw_rq());
++}
++
++/*
++ * A process that begins beside a task that runs here, a child behind the
++ * parent that forked it or a program that gave way to the parent its
++ * execve() woke, waits for that task to sleep: a shell does within
++ * microseconds, and the two never need a second CPU. A parent that goes on
++ * would keep it waiting until the tick, though, with a CPU idle. So one
++ * that still waits after stay_share_us is taken to an idle CPU: it has
++ * nothing here yet, and the parent has its stack and its code. The time
++ * is that of a few wakeups of a CPU's host thread: less would take away
++ * the child of a parent that was about to sleep, more would waste what
++ * the second CPU is for.
++ */
++static unsigned int stay_share_us = 200;
++core_param(stay_share_us, stay_share_us, uint, 0644);
++
++/*
++ * The one that waits on a CPU, and its time. Not a reference: the timer
++ * looks for the task among those queued here, and finds none that is gone.
++ */
++struct stay_share {
++	struct hrtimer		timer;
++	struct task_struct	*task;
++};
++static DEFINE_PER_CPU(struct stay_share, stay_share);
++
++static enum hrtimer_restart stay_share_expired(struct hrtimer *timer)
++{
++	struct stay_share *share = container_of(timer, struct stay_share, timer);
++	struct rq *rq = this_rq();
++	struct task_struct *p;
++	struct rq_flags rf;
++	int dest;
++
++	/* The move changes the rq, and the lock held with it. */
++	context_unsafe_alias(rq);
++	rq_lock(rq, &rf);
++	list_for_each_entry(p, &rq->cfs_tasks, se.group_node) {
++		if (p != share->task)
++			continue;
++		/*
++		 * Still waiting here, and not held: a child has not run yet,
++		 * and a program that gave way has not come back from that (the
++		 * arch let it go for the time). It moves as the load balancer
++		 * would move it, with the locks of the two CPUs.
++		 */
++		if (task_on_cpu(rq, p) || is_migration_disabled(p) ||
++		    p->se.sched_delayed)
++			break;
++		for_each_cpu_wrap(dest, p->cpus_ptr, cpu_of(rq)) {
++			if (dest != cpu_of(rq) && available_idle_cpu(dest) &&
++			    cpu_active(dest)) {
++				update_rq_clock(rq);
++				rq = move_queued_task(rq, &rf, p, dest);
++				break;
++			}
++		}
++		break;
++	}
++	rq_unlock(rq, &rf);
++	return HRTIMER_NORESTART;
++}
++
++/*
++ * @p waits on this CPU from now on, as above: current, which the arch
++ * lets go (sched_stay_release()) and which yields next, or a child that
++ * current made. False if it is not one to wait. The time is that of the
++ * last one that began to wait: one before it has run by now, or has more
++ * beside it than a parent, and the tick sees to it.
++ */
++bool sched_stay_share(struct task_struct *p)
++{
++	struct stay_share *share;
++
++	if (p->sched_class != &fair_sched_class)
++		return false;
++	guard(irqsave)();
++	share = this_cpu_ptr(&stay_share);
++	share->task = p;
++	hrtimer_start(&share->timer, us_to_ktime(stay_share_us),
++		      HRTIMER_MODE_REL_PINNED_HARD);
++	return true;
++}
++
+ /*
+  * The move sched_stay_release() asks of the stopper. One per CPU: the
+  * stopper runs it as soon as the task is off the CPU, before anything else
+@@ -3792,10 +3891,19 @@ static void stay_wake_target(struct task_struct *p, int cpu, int wake_flags)
+ 	    p->nr_cpus_allowed == 1 || available_idle_cpu(cpu) ||
+ 	    !arch_stay_may_move(p))
+ 		return;
++	/*
++	 * A child's execve() wakes the parent that waited for it (vfork),
++	 * beside which it began (stay_fork_here()). The parent keeps its
++	 * CPU and what it has there: the child, which begins a program, is
++	 * the one that the arch moves if both go on running.
++	 */
++	if (this_cpu == cpu && in_task() && current->in_execve &&
++	    p == rcu_access_pointer(current->real_parent))
++		return;
+ 	if (wake_flags & WF_SYNC) {
+ 		if (this_cpu == cpu)
+ 			return;
+-		if (cpu_rq(this_cpu)->nr_running == 1 &&
++		if (stay_runs_one(cpu_rq(this_cpu)) &&
+ 		    cpumask_test_cpu(this_cpu, &p->cpus_mask)) {
+ 			arch_stay_move_to(p, this_cpu);
+ 			return;
+@@ -5146,6 +5254,38 @@ u64 to_ratio(u64 period, u64 runtime)
+ 	return div64_u64(runtime << BW_SHIFT, period);
+ }
+ 
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
++/*
++ * Whether a new process begins on its parent's CPU, behind the parent.
++ * Fork balancing has it begin on an idle CPU, which the arch must wake,
++ * and a parent that then waits for it, as a shell waits for a command,
++ * sleeps on its own CPU, where its stack holds it, and is woken there
++ * when the child has called execve() (vfork) and when it is done: three
++ * wakeups of a CPU's host thread for a command, each of which costs more
++ * than the command's fork.
++ *
++ * After vfork() the parent sleeps, so its CPU is the child's. After
++ * fork() the child begins there if the parent is all that runs there,
++ * once the parent waits, and on an idle CPU if the parent does not
++ * (sched_stay_share()). execve() balances either (sched_exec()): beside
++ * other work the program begins on an idle CPU. A thread is balanced as
++ * before, and so is a process beside other work.
++ */
++static bool stay_fork_here(struct task_struct *p)
++{
++	int cpu = task_cpu(p);
++
++	if ((p->flags & PF_KTHREAD) || p->sched_class != &fair_sched_class ||
++	    cpu != smp_processor_id() || !is_cpu_allowed(p, cpu))
++		return false;
++	if (p->vfork_done)
++		return true;
++	return p->mm != current->mm && stay_runs_one(cpu_rq(cpu));
++}
++#else
++static inline bool stay_fork_here(struct task_struct *p) { return false; }
++#endif
++
+ /*
+  * wake_up_new_task - wake up a newly created task for the first time.
+  *
+@@ -5158,6 +5298,7 @@ void wake_up_new_task(struct task_struct *p)
+ 	struct rq_flags rf;
+ 	struct rq *rq;
+ 	int wake_flags = WF_FORK;
++	bool here;
+ 
+ 	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
+ 	WRITE_ONCE(p->__state, TASK_RUNNING);
+@@ -5170,14 +5311,23 @@ void wake_up_new_task(struct task_struct *p)
+ 	 * as we're not fully set-up yet.
+ 	 */
+ 	p->recent_used_cpu = task_cpu(p);
+-	__set_task_cpu(p, select_task_rq(p, task_cpu(p), &wake_flags));
++	here = stay_fork_here(p);
++	if (!here)
++		__set_task_cpu(p, select_task_rq(p, task_cpu(p), &wake_flags));
+ 	rq = __task_rq_lock(p, &rf);
+ 	update_rq_clock(rq);
+ 	post_init_entity_util_avg(p);
+ 
+ 	activate_task(rq, p, ENQUEUE_NOCLOCK | ENQUEUE_INITIAL);
+ 	trace_sched_wakeup_new(p);
+-	wakeup_preempt(rq, p, wake_flags);
++	/* Beside its parent, it runs when the parent sleeps. */
++	if (!here)
++		wakeup_preempt(rq, p, wake_flags);
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
++	/* After vfork() it does; after fork() the child may wait in vain. */
++	else if (!p->vfork_done)
++		sched_stay_share(p);
++#endif
+ 	if (p->sched_class->task_woken) {
+ 		/*
+ 		 * Nothing relies on rq->lock after this, so it's fine to
+@@ -5878,6 +6028,13 @@ void sched_exec(void)
+ 			do_set_cpus_allowed(p, &ac);
+ 		task_rq_unlock(rq, p, &rf);
+ 	}
++	/*
++	 * Nothing else runs here: no CPU is better. The choice below takes
++	 * a parent that sleeps and is still queued (DELAY_DEQUEUE) for
++	 * work, and would have each command of a shell begin elsewhere.
++	 */
++	if (sched_stay_alone())
++		return;
+ #endif
+ 	scoped_guard (raw_spinlock_irqsave, &p->pi_lock) {
+ 		dest_cpu = p->sched_class->select_task_rq(p, task_cpu(p), WF_EXEC);
+@@ -9373,6 +9530,10 @@ void __init sched_init(void)
+ 		rcuwait_init(&rq->hotplug_wait);
+ #endif
+ 		hrtick_rq_init(rq);
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
++		hrtimer_setup(&per_cpu(stay_share, i).timer, stay_share_expired,
++			      CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);
++#endif
+ 		atomic_set(&rq->nr_iowait, 0);
+ 		fair_server_init(rq);
+ #ifdef CONFIG_SCHED_CLASS_EXT

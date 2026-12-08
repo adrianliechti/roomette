@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
+Date: Mon, 7 Dec 2026 04:20:32 +0530
+Subject: [PATCH] wasm: log an unhandled user fault above TASK_SIZE
+
+A user access at or above TASK_SIZE gets SIGSEGV at once, before any VMA
+lookup, and was never logged, not even when nothing handles the signal:
+the line for other unhandled faults (show_unhandled_signals) comes after
+the lookup, so such a crash left only its exit status.
+
+One helper writes the line for both, as arm64's show_unhandled_signals
+line: only when nothing handles SIGSEGV, ratelimited before anything
+else is done, with the access address, pc and, when pc is in a file
+mapping, that file and the offset in it (print_vma_addr()), sp, lr and
+the access, so the faulting instruction can be found in the binary
+without a debugger. The line reads "segfault at ..." as before, or
+"fault above TASK_SIZE at ...". A handled fault logs nothing.
+
+diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
+--- a/arch/wasm/mm/fault.c
++++ b/arch/wasm/mm/fault.c
+@@ -11,6 +11,7 @@
+ #include <linux/mm.h>
+ #include <linux/mman.h>
+ #include <linux/perf_event.h>
++#include <linux/ratelimit.h>
+ #include <linux/sched/signal.h>
+ #include <linux/uaccess.h>
+ #include <linux/hugetlb.h>
+@@ -170,6 +171,29 @@ static vm_fault_t kw_handle_fault(struct pt_regs *regs, unsigned long addr,
+ 	return fault & VM_FAULT_ERROR;
+ }
+ 
++/*
++ * The line for an unhandled SIGSEGV (show_unhandled_signals), as arm64's:
++ * ratelimited first, then pc with the file and file offset it is in
++ * (print_vma_addr()), so the instruction can be found in the binary
++ * without a debugger.
++ */
++static void kw_show_segv(struct pt_regs *regs, const char *what,
++			 unsigned long addr, unsigned int access)
++{
++	static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
++				      DEFAULT_RATELIMIT_BURST);
++
++	if (!show_unhandled_signals || !unhandled_signal(current, SIGSEGV) ||
++	    !__ratelimit(&rs))
++		return;
++	pr_info("%s[%d]: %s at %lx pc %llx", current->comm,
++		task_pid_nr(current), what, addr, regs->user.pc);
++	print_vma_addr(KERN_CONT " in ", regs->user.pc);
++	pr_cont(" sp %llx lr %llx (%s)\n", regs->user.sp, regs->user.x[30],
++		access == KW_ACCESS_WRITE ? "write" :
++		access == KW_ACCESS_EXEC ? "exec" : "read");
++}
++
+ void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
+ 			unsigned int access)
+ {
+@@ -195,6 +219,7 @@ void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
+ 		return;
+ 
+ 	if (addr >= TASK_SIZE) {
++		kw_show_segv(regs, "fault above TASK_SIZE", addr, access);
+ 		force_sig_fault(SIGSEGV, SEGV_MAPERR, (void __user *)addr);
+ 		return;
+ 	}
+@@ -209,13 +234,7 @@ void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
+ 			  VM_FAULT_HWPOISON_LARGE))
+ 		force_sig_fault(SIGBUS, BUS_ADRERR, (void __user *)addr);
+ 	else {
+-		if (show_unhandled_signals && unhandled_signal(current, SIGSEGV))
+-			pr_info_ratelimited("%s[%d]: segfault at %lx pc %llx sp %llx lr %llx (%s)\n",
+-					    current->comm, task_pid_nr(current),
+-					    addr, regs->user.pc, regs->user.sp,
+-					    regs->user.x[30],
+-					    access == KW_ACCESS_WRITE ? "write" :
+-					    access == KW_ACCESS_EXEC ? "exec" : "read");
++		kw_show_segv(regs, "segfault", addr, access);
+ 		force_sig_fault(SIGSEGV, code, (void __user *)addr);
+ 	}
+ }

@@ -75,6 +75,7 @@ func (m *machine) poll(ctx context.Context, idle listener, subs, events, n, coun
 	}
 	if shortest > 0 {
 		var wake <-chan struct{}
+		var start time.Time
 		if idle != nil {
 			wake = idle.Listen(m.irq)
 			defer idle.Unlisten(m.irq)
@@ -82,17 +83,39 @@ func (m *machine) poll(ctx context.Context, idle listener, subs, events, n, coun
 				return 0
 			}
 		}
+		waited := func(found bool) {
+			if !start.IsZero() {
+				m.look.Waited(time.Since(start), found)
+			}
+		}
+		// Another CPU may be about to wake this one: look for that first,
+		// as the others do (kernel.Look). It sets the word before it
+		// notifies, so the word is what to look at: to sleep between the
+		// two would be to sleep for nothing.
+		if idle != nil && m.spin {
+			start = time.Now()
+			for look := min(m.look.For(), shortest); len(m.vioWake) == 0 && time.Since(start) < look; {
+				if m.pending() {
+					waited(true)
+					return 0
+				}
+			}
+			shortest -= time.Since(start)
+		}
 		t := time.NewTimer(shortest)
 		defer t.Stop()
 		select {
 		case <-ctx.Done():
 			runtime.Goexit()
 		case <-m.vioWake:
+			waited(true)
 			m.pollVirtio()
 			return 0
 		case <-wake:
+			waited(true)
 			return 0
 		case <-t.C:
+			waited(false)
 		}
 	}
 	if clock != nil {
