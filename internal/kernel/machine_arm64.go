@@ -754,10 +754,9 @@ func stp(load bool, float bool, r1, r2, base reg, off int32) uint32 {
 // program may not use it. Tests clear it for the fill without it.
 var zeroBlock = host.ZeroBlock()
 
-// What the benchmarks of memory.copy change, to time what the routine
-// does not do: copyForward goes backward only where it must, and
-// copyBackward wherever it may.
-var copyForward, copyBackward bool
+// copyForward is what the benchmarks of memory.copy set to time the
+// routine without its choice of a direction: backward only where it must.
+var copyForward bool
 
 // stubs says where each of them begins.
 type stubs struct {
@@ -892,16 +891,14 @@ func (m *machine) preamble(imports int) (s stubs) {
 	// the first, as those of a file often do whose pages were free in the
 	// order of an earlier use, and backward the copy reads on from where
 	// the last one stopped, which is where the processor has fetched ahead.
-	// That is not right if the source begins inside the target.
+	// Against the order of the pages a page that is not in the cache takes
+	// twice as long (BenchmarkBulk). The order of the target's pages makes
+	// no difference to the time. Backward is not right if the source begins
+	// inside the target.
 	m.emit(0xcb010010) // sub x16, x0, x1
 	m.emit(0xeb02021f) // cmp x16, x2
 	backward := []int{m.jcc(ccLO)}
-	switch {
-	case copyBackward:
-		m.emit(0xcb000030) // sub x16, x1, x0
-		m.emit(0xeb02021f) // cmp x16, x2
-		backward = append(backward, m.jcc(ccHS))
-	case !copyForward:
+	if !copyForward {
 		m.emit(0xf120005f) // cmp x2, #2048
 		less := m.jcc(ccLO)
 		m.ctx(true, tmpReg, ctxCopied, I64)

@@ -28,10 +28,6 @@ var bulkModes = []bulkMode{
 		copyForward = true
 		return func() { copyForward = false }
 	}},
-	{"backward", func() func() {
-		copyBackward = true
-		return func() { copyBackward = false }
-	}},
 	{"stores", func() func() {
 		before := zeroBlock
 		zeroBlock = 0
