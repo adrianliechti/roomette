@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Tue, 8 Dec 2026 11:00:00 +0000
+Subject: [PATCH] configs: the kernel's configuration in a Wasm data section
+
+IKCONFIG puts the compressed configuration into the kernel with inline
+assembly in .rodata, between .pushsection and .popsection, which stock
+LLVM's Wasm assembler refuses; and a data symbol must be in a data
+section and have a size there. For wasm, put it in a section of its own,
+.rodata.kernel_config_data, with the sizes of its two symbols. The
+compiler sets the section of what follows itself, so nothing has to go
+back to the one before.
+
+/proc/config.gz is what kubeadm's preflight checks and other tools that
+check a kernel's options read.
+---
+ kernel/configs.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/kernel/configs.c b/kernel/configs.c
+--- a/kernel/configs.c
++++ b/kernel/configs.c
+@@ -21,7 +21,16 @@
+  * a binary kernel image or a module. See scripts/extract-ikconfig.
+  */
+ asm (
++#ifdef __wasm__
++/*
++ * Stock LLVM's WasmAsmParser has neither .pushsection nor the "a" flag, and
++ * a data symbol must be in a data section of its own and have a size. The
++ * compiler sets the section of what follows itself.
++ */
++"	.section .rodata.kernel_config_data,\"\",@	\n"
++#else
+ "	.pushsection .rodata, \"a\"		\n"
++#endif
+ "	.ascii \"IKCFG_ST\"			\n"
+ "	.global kernel_config_data		\n"
+ "kernel_config_data:				\n"
+@@ -29,7 +38,12 @@ asm (
+ "	.global kernel_config_data_end		\n"
+ "kernel_config_data_end:			\n"
+ "	.ascii \"IKCFG_ED\"			\n"
++#ifdef __wasm__
++"	.size kernel_config_data, kernel_config_data_end - kernel_config_data \n"
++"	.size kernel_config_data_end, 8		\n"
++#else
+ "	.popsection				\n"
++#endif
+ );
+ 
+ #ifdef CONFIG_IKCONFIG_PROC

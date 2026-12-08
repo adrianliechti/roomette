@@ -14,8 +14,8 @@
  *
  * A socket stays in the guest when its program bound it to a loopback
  * address itself, which no packet leaves the guest from, and when it has
- * the mark of kwbox's own relays, which bring the host's connections to the
- * guest's loopback and must not send them back.
+ * the priority of kwbox's own relays, which bring the host's connections to
+ * the guest's loopback and must not send them back.
  *
  * Only the guest's own network namespace shares its loopback. A container
  * with a network of its own (Docker's bridge) has a loopback of its own,
@@ -82,8 +82,8 @@ static u64 (*const get_netns_cookie)(void *ctx) = (void *)122;
 #define HOST6_3 IP4(0, 0, 0, 0xfe)
 #define MAPPED_2 IP4(0, 0, 0xff, 0xff)	    /* ::ffff:a.b.c.d, an IPv4 address of an IPv6 socket */
 
-/* KWBOX_MARK of kwbox.c: SO_MARK of the relays' sockets. */
-#define MARK 0x6b77626f
+/* KWBOX_PRIORITY of kwbox.c: SO_PRIORITY of the relays' sockets. */
+#define PRIORITY 0x6b77626f
 
 /*
  * bound is whether a socket of the guest takes what is sent to the port of
@@ -155,7 +155,7 @@ INLINE int stays(struct bpf_sock_addr *ctx)
 		return 1;
 	if (nested(ctx))
 		return 1;
-	if (!sk || sk->mark == MARK)
+	if (!sk || sk->priority == PRIORITY)
 		return 1;
 	if (sk->src_ip4 == LOOP4)
 		return 1;
