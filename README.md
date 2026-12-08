@@ -302,6 +302,8 @@ disk := roomette.Disk{Overlay: overlay}
 
 The delta is a sparse file: a header, a map with a bit for each block of 4 KiB, and the blocks that the guest wrote, each where it is on the disk. It takes space only for those blocks, a block that the guest writes again is written in place, and a discard frees the block and marks it, so that it reads as zeros and not as the image. There is no table of where blocks are, as in qcow2: the host's file system keeps it, as it does for a data disk. The first write of part of a block also reads the rest of the block from the image. Requests for different blocks are served at the same time, from every queue. The map takes 32 KiB of memory for each GiB of the disk, and a flush writes the blocks first and then the parts of the map that changed, so that with `SyncFull` and `SyncOrdered` each block reads after a power failure as the guest last flushed it or as it wrote it since. `Run` flushes an overlay when the guest stops; what the guest wrote since its last flush is lost if the process is killed while the guest runs. Only one guest may use a delta at a time, and the image must not change.
 
+In the disk workloads of the bench example, `go run ./examples/bench -overlay disk` beside `go run ./examples/bench disk`, overlays of the two files took as long as the files themselves, within the noise of a shared host, except for flushes that change the map: writing and flushing 200 small ext4 files one at a time took 0.31 s instead of 0.24 s.
+
 `Disk.Sync` selects what a guest flush, such as `fsync`, does to the backing file. Data the guest wrote to a file survives the guest and the process in every mode.
 
 | Mode | After a power failure or host crash |
