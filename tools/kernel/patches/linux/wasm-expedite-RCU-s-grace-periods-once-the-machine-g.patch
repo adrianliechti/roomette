@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Mon, 7 Dec 2026 23:59:16 +0000
+Subject: [PATCH] wasm: expedite RCU's grace periods once the machine goes down
+
+A poweroff of a guest with two CPUs took 140 ms from the reboot system
+call to the host's exit, against 6 ms with one. Nearly all of it was
+device_shutdown() waiting for RCU: the balloon's shutdown unregisters
+its free page reporting, which waits for a grace period, and other
+drivers wait the same way. With one CPU a grace period is over at once.
+With several, a normal one lasts a few ticks, and a tick is 10 ms here.
+
+A reboot notifier, which kernel_shutdown_prepare() and
+kernel_restart_prepare() call before device_shutdown(), makes every
+later grace period an expedited one, as 1 in /sys/kernel/rcu_expedited
+does. It is the first notifier of the chain. A restart and a halt take
+the same path.
+
+diff --git a/arch/wasm/kernel/reboot.c b/arch/wasm/kernel/reboot.c
+--- a/arch/wasm/kernel/reboot.c
++++ b/arch/wasm/kernel/reboot.c
+@@ -3,6 +3,7 @@
+ #include <linux/reboot.h>
+ #include <linux/irqflags.h>
+ #include <linux/printk.h>
++#include <linux/rcupdate.h>
+ #include <asm/wasm.h>
+ 
+ void machine_restart(char *cmd)
+@@ -37,10 +38,34 @@ static int wasm_power_off(struct sys_off_data *data)
+ 	return NOTIFY_DONE;
+ }
+ 
++#ifndef CONFIG_TINY_RCU
++/*
++ * Once the machine goes down, every grace period is an expedited one, as
++ * 1 in /sys/kernel/rcu_expedited makes it. device_shutdown() waits for
++ * grace periods, the balloon's page reporting for one, and with several
++ * CPUs a normal grace period lasts a few ticks of 10 ms: a poweroff took
++ * twenty times as long on two CPUs as on one.
++ */
++static int wasm_reboot_expedite(struct notifier_block *nb,
++				unsigned long action, void *data)
++{
++	WRITE_ONCE(rcu_expedited, 1);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block wasm_reboot_nb = {
++	.notifier_call = wasm_reboot_expedite,
++	.priority = INT_MAX,	/* before the other notifiers */
++};
++#endif
++
+ static int __init wasm_power_off_init(void)
+ {
+ 	register_sys_off_handler(SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_DEFAULT,
+ 				 wasm_power_off, NULL);
++#ifndef CONFIG_TINY_RCU
++	register_reboot_notifier(&wasm_reboot_nb);
++#endif
+ 	return 0;
+ }
+ device_initcall(wasm_power_off_init);
