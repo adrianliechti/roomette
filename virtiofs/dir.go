@@ -15,13 +15,18 @@ import (
 // out of the directory, whatever links there are in it.
 //
 // The files are the host's and what the host's file system can hold of them
-// is in it: their data, names, times and, where the host has them, their
-// permission bits and links. What it cannot hold, a Dir keeps for as long
-// as it is in use, by the file's name:
+// is in it: their data, names, times, permission bits and links. What it
+// cannot hold, a Dir keeps for as long as it is in use, by the file's name:
 //
 //   - A file's owner. The files belong to Owner, except those that a
 //     program of the guest made as another user, or gave to another with
-//     chown.
+//     chown. On Windows, NTFS holds the owner, in the extended attributes
+//     that WSL keeps it in.
+//   - On Windows, a file's mode where the file system has no extended
+//     attributes, such as FAT. NTFS holds it with the owner, and Windows
+//     holds of it, as of every file, whether the file may be written. A
+//     file without a mode of the guest's has 644, or 444 if it may not be
+//     written, and a directory 755.
 //   - FIFOs, sockets and devices that programs of the guest make. The host
 //     has an empty file for each until Close, and the guest's kernel does
 //     the rest, as it does for those of a disk.
@@ -61,14 +66,35 @@ type Dir struct {
 	marks map[string]mark
 }
 
-// A mark is the owner of a file that is not the Dir's Owner's, and the type
-// and device number of a file that the host has an empty file for.
+// A mark is what the host does not keep of a file: an owner that is not
+// the Dir's Owner, a mode (permission bits, set-user-ID, set-group-ID and
+// sticky), and the type and device number of a file that the host has an
+// empty file for.
 type mark struct {
 	owned bool
 	owner Owner
+	moded bool
+	mode  uint32
 	typ   uint32
 	rdev  uint32
 }
+
+// A keep is what the host keeps of a file for the guest where it has no
+// place of its own for it: on Windows the owner and mode (keep_windows.go).
+// has says which of them there are. The mode has the type of the host's
+// file.
+type keep struct {
+	has      uint8
+	uid, gid uint32
+	mode     uint32
+}
+
+const (
+	keepUID = 1 << iota
+	keepGID
+	keepMode
+	keepOwner = keepUID | keepGID
+)
 
 // NewDir returns the FS of a directory of the host. Close it after the
 // guest.
@@ -118,8 +144,9 @@ func fileMode(mode uint32) fs.FileMode {
 	return m
 }
 
-// attr is a file's attributes: the host's, and the file's mark.
-func (d *Dir) attr(name string, fi fs.FileInfo) Attr {
+// attr is a file's attributes: the host's, what the host keeps for the
+// guest (k), and the file's mark.
+func (d *Dir) attr(name string, fi fs.FileInfo, k keep) Attr {
 	a := Attr{
 		Mode:  Mode(fi.Mode()),
 		Size:  uint64(fi.Size()),
@@ -127,7 +154,13 @@ func (d *Dir) attr(name string, fi fs.FileInfo) Attr {
 		UID:   d.Owner.UID,
 		GID:   d.Owner.GID,
 	}
-	hostAttr(fi, &a)
+	hostAttr(fi, &a, k)
+	if k.has&keepUID != 0 {
+		a.UID = k.uid
+	}
+	if k.has&keepGID != 0 {
+		a.GID = k.gid
+	}
 	if a.Atime.IsZero() {
 		a.Atime = a.Mtime
 	}
@@ -137,6 +170,9 @@ func (d *Dir) attr(name string, fi fs.FileInfo) Attr {
 	if m, ok := d.mark(name); ok {
 		if m.owned {
 			a.UID, a.GID = m.owner.UID, m.owner.GID
+		}
+		if m.moded && a.Mode&ModeType != ModeSymlink {
+			a.Mode = a.Mode&ModeType | m.mode
 		}
 		if m.typ != 0 && a.Mode&ModeType == ModeRegular {
 			a.Mode = m.typ | a.Mode&^ModeType
@@ -163,6 +199,9 @@ func (d *Dir) setMark(name string, change func(m *mark)) {
 	if !m.owned || m.owner == d.Owner {
 		m.owned, m.owner = false, Owner{}
 	}
+	if !m.moded {
+		m.mode = 0
+	}
 	if m == (mark{}) {
 		delete(d.marks, name)
 		return
@@ -173,10 +212,11 @@ func (d *Dir) setMark(name string, change func(m *mark)) {
 	d.marks[name] = m
 }
 
-// Owners returns the owners of the files that are not Owner's, by the
-// files' names: what programs of the guest made as another user or gave
-// away. A program that wants them to outlast the Dir keeps them, and gives
-// them to the next one with SetOwner.
+// Owners returns the owners of the files that are not Owner's and that the
+// host does not keep, by the files' names: what programs of the guest made
+// as another user or gave away. A program that wants them to outlast the
+// Dir keeps them, and gives them to the next one with SetOwner. On Windows,
+// NTFS keeps them all.
 func (d *Dir) Owners() map[string]Owner {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -192,16 +232,53 @@ func (d *Dir) Owners() map[string]Owner {
 // SetOwner gives a file an owner, as chown in the guest does. The host's
 // file stays whose it is.
 func (d *Dir) SetOwner(name string, owner Owner) {
-	d.setMark(name, func(m *mark) { m.owned, m.owner = true, owner })
+	d.keep(top(name), nil, keep{has: keepOwner, uid: owner.UID, gid: owner.GID})
+}
+
+// keep has the host keep what k has of a file where it can, and the file's
+// mark the rest. f is the file open, if it is, else nil.
+func (d *Dir) keep(a at, f *os.File, k keep) {
+	kept := d.hostKeep(a, f, k)
+	if a.path != "" {
+		d.setMark(a.path, func(m *mark) { m.rest(k, kept) })
+	}
+}
+
+// hostKeep has the host keep what k has of a file, and says what it kept.
+func (d *Dir) hostKeep(a at, f *os.File, k keep) uint8 {
+	if f != nil {
+		return hostKeepOpen(f, k)
+	}
+	r, name := d.in(a)
+	return hostKeep(r, name, k)
+}
+
+// rest has a mark what the host did not keep of k.
+func (m *mark) rest(k keep, kept uint8) {
+	if k.has&keepOwner != 0 {
+		m.owned, m.owner = kept&keepOwner != keepOwner, Owner{UID: k.uid, GID: k.gid}
+	}
+	if k.has&keepMode != 0 {
+		m.moded, m.mode = kept&keepMode == 0, k.mode&0o7777
+	}
 }
 
 // made is for a file that a program of the guest made: it is that user's.
-// typ and rdev are those of a FIFO, socket or device. The file's mode is
+// f is the file, if it is open. mode, with the type of the host's file, is
 // the guest's, which its kernel has masked already: whoever makes the file
 // sets it once more, because the host made the file with less, by this
-// process's own mask and without the bits above the permissions.
-func (d *Dir) made(name string, as Owner, typ, rdev uint32) {
-	d.setMark(name, func(m *mark) { *m = mark{owned: true, owner: as, typ: typ, rdev: rdev} })
+// process's own mask and without the bits above the permissions. A link
+// has no mode (0). typ and rdev are those of a FIFO, socket or device.
+func (d *Dir) made(a at, f *os.File, as Owner, mode, typ, rdev uint32) {
+	k := keep{has: keepOwner, uid: as.UID, gid: as.GID, mode: mode}
+	if mode != 0 {
+		k.has |= keepMode
+	}
+	kept := d.hostKeep(a, f, k)
+	d.setMark(a.path, func(m *mark) {
+		*m = mark{typ: typ, rdev: rdev}
+		m.rest(k, kept)
+	})
 }
 
 // moveMarks has the marks follow a rename: the file's, and those of the
@@ -256,7 +333,7 @@ func (d *Dir) hold(a at) (*os.Root, Attr, error) {
 		dir.Close()
 		return nil, Attr{}, err
 	}
-	return dir, d.attr(a.path, fi), nil
+	return dir, d.attr(a.path, fi, hostKept(r, name)), nil
 }
 
 func (d *Dir) Stat(name string) (Attr, error) { return d.statAt(top(name)) }
@@ -266,11 +343,11 @@ func (d *Dir) statAt(a at) (Attr, error) {
 		return Attr{}, ENOENT
 	}
 	r, name := d.in(a)
-	fi, err := r.Lstat(name)
+	fi, k, err := hostLstat(r, name)
 	if err != nil {
 		return Attr{}, err
 	}
-	return d.attr(a.path, fi), nil
+	return d.attr(a.path, fi, k), nil
 }
 
 func (d *Dir) ReadDir(name string) ([]Entry, error) { return d.readDirAt(top(name)) }
@@ -409,7 +486,7 @@ func (d *Dir) createAt(a at, flags OpenFlags, mode uint32, as Owner) (File, erro
 		return nil, err
 	}
 	f.Chmod(fileMode(mode))
-	d.made(a.path, as, 0, 0)
+	d.made(a, f, as, ModeRegular|mode&0o7777, 0, 0)
 	return d.opened(a, f, flags), nil
 }
 
@@ -456,7 +533,7 @@ func (d *Dir) mkdirAt(a at, mode uint32, as Owner) error {
 		return err
 	}
 	r.Chmod(name, fileMode(mode))
-	d.made(a.path, as, 0, 0)
+	d.made(a, nil, as, ModeDir|mode&0o7777, 0, 0)
 	return nil
 }
 
@@ -474,12 +551,12 @@ func (d *Dir) mknodAt(a at, mode, rdev uint32, as Owner) error {
 		return err
 	}
 	f.Chmod(fileMode(mode))
-	f.Close()
 	typ := mode & ModeType
 	if typ == ModeRegular {
 		typ, rdev = 0, 0
 	}
-	d.made(a.path, as, typ, rdev)
+	d.made(a, f, as, ModeRegular|mode&0o7777, typ, rdev)
+	f.Close()
 	return nil
 }
 
@@ -495,7 +572,7 @@ func (d *Dir) symlinkAt(target string, a at, as Owner) error {
 	if err := r.Symlink(filepath.FromSlash(target), name); err != nil {
 		return err
 	}
-	d.made(a.path, as, 0, 0)
+	d.made(a, nil, as, 0, 0, 0)
 	return nil
 }
 
@@ -604,6 +681,7 @@ func (d *Dir) setAttrAt(a at, file File, set SetAttr) error {
 				if err := r.Chmod(name, fileMode(*set.Mode)); err != nil {
 					return err
 				}
+				d.keep(a, nil, keep{has: keepMode, mode: Mode(fi.Mode())&ModeType | *set.Mode&0o7777})
 			}
 			var atime, mtime time.Time
 			if set.Atime != nil {
@@ -620,19 +698,37 @@ func (d *Dir) setAttrAt(a at, file File, set SetAttr) error {
 		}
 	}
 	if set.UID != nil || set.GID != nil {
-		d.setMark(a.path, func(m *mark) {
-			if !m.owned {
-				m.owned, m.owner = true, d.Owner
-			}
-			if set.UID != nil {
-				m.owner.UID = *set.UID
-			}
-			if set.GID != nil {
-				m.owner.GID = *set.GID
-			}
-		})
+		var o Owner
+		if set.UID == nil || set.GID == nil {
+			o = d.owner(a)
+		}
+		if set.UID != nil {
+			o.UID = *set.UID
+		}
+		if set.GID != nil {
+			o.GID = *set.GID
+		}
+		d.keep(a, nil, keep{has: keepOwner, uid: o.UID, gid: o.GID})
 	}
 	return nil
+}
+
+// owner is a file's owner: its mark's, else the one that the host keeps
+// for the guest, else Owner.
+func (d *Dir) owner(a at) Owner {
+	if m, ok := d.mark(a.path); ok && m.owned {
+		return m.owner
+	}
+	o := d.Owner
+	r, name := d.in(a)
+	k := hostKept(r, name)
+	if k.has&keepUID != 0 {
+		o.UID = k.uid
+	}
+	if k.has&keepGID != 0 {
+		o.GID = k.gid
+	}
+	return o
 }
 
 // truncate truncates the file of a name in a directory.
@@ -702,7 +798,7 @@ func (f *dirFile) Stat() (Attr, error) {
 	if err != nil {
 		return Attr{}, err
 	}
-	a := f.d.attr("", fi)
+	a := f.d.attr("", fi, hostKeptOpen(f.f))
 	if owner := f.owner.Load(); owner != nil {
 		a.UID, a.GID = owner.UID, owner.GID
 	}
@@ -722,7 +818,7 @@ func (f *dirFile) Link(name string) error {
 		return err
 	}
 	if owner := f.owner.Load(); owner != nil {
-		f.d.made(name, *owner, 0, 0)
+		f.d.made(top(name), f.f, *owner, 0, 0, 0)
 	}
 	return nil
 }

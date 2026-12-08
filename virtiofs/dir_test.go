@@ -44,8 +44,9 @@ func TestDirOwners(t *testing.T) {
 	if a.UID != 1000 || a.GID != 1000 || a.Size != 4 || a.Mode&ModeType != ModeRegular {
 		t.Fatalf("a file of the host: %+v", a)
 	}
-	if runtime.GOOS != "windows" && a.Mode&0o777 != 0o640 {
-		t.Errorf("mode %o", a.Mode)
+	// Windows keeps of the host's modes whether the file may be written.
+	if want := map[bool]uint32{false: 0o640, true: 0o644}[runtime.GOOS == "windows"]; a.Mode&0o7777 != want {
+		t.Errorf("mode %o, not %o", a.Mode&0o7777, want)
 	}
 	if err := d.Mkdir("dir", 0o755, Owner{UID: 0, GID: 0}); err != nil {
 		t.Fatal(err)
@@ -81,8 +82,12 @@ func TestDirOwners(t *testing.T) {
 		t.Errorf("another name of the file: %d", a.UID)
 	}
 	// What the Dir keeps of owners goes to another Dir of the directory.
-	owners := d.Owners()
-	if want := map[string]Owner{"host": {42, 1000}, "moved": {}, "moved/file": {7, 8}, "link": {7, 8}}; !maps.Equal(owners, want) {
+	// On Windows the host keeps them, and the other Dir has them from it.
+	owners, want := d.Owners(), map[string]Owner{"host": {42, 1000}, "moved": {}, "moved/file": {7, 8}, "link": {7, 8}}
+	if runtime.GOOS == "windows" {
+		want = map[string]Owner{}
+	}
+	if !maps.Equal(owners, want) {
 		t.Errorf("owners %v, want %v", owners, want)
 	}
 	next, err := NewDir(path)
@@ -98,7 +103,7 @@ func TestDirOwners(t *testing.T) {
 		t.Errorf("the file in another Dir: %d:%d", a.UID, a.GID)
 	}
 	next.SetOwner("host", next.Owner)
-	if a, kept := stat(t, next, "host"), next.Owners(); a.UID != 1000 || len(kept) != 3 {
+	if a, kept := stat(t, next, "host"), next.Owners(); a.UID != 1000 || len(kept) != max(len(want)-1, 0) {
 		t.Errorf("a file given back to the Dir's owner: %d, kept %v", a.UID, kept)
 	}
 	// Back to the Dir's owner, a file has no mark.
@@ -247,7 +252,7 @@ func TestDirFiles(t *testing.T) {
 	if err := d.SetAttr("link", nil, SetAttr{Mtime: &when, Mode: &mode}); err != nil {
 		t.Fatal(err)
 	}
-	if a := stat(t, d, "target"); a.Mtime.Equal(when) || runtime.GOOS != "windows" && a.Mode&0o777 != 0o644 {
+	if a := stat(t, d, "target"); a.Mtime.Equal(when) || a.Mode&0o777 != 0o644 {
 		t.Errorf("the file behind the link changed: %+v", a)
 	}
 	if err := d.SetAttr("target", nil, SetAttr{Mtime: &when}); err != nil {
@@ -349,5 +354,44 @@ func TestDirAppend(t *testing.T) {
 	defer plain.Close()
 	if plain.(*dirFile).end != nil || f.(*dirFile).end == nil {
 		t.Fatal("the second open file is for appending alone")
+	}
+}
+
+// A file's attributes three directories down: the host's own lookup, and a
+// Dir's, which on Windows reads what the host keeps for the guest too, of
+// a file of the host's and of one that the guest made.
+func BenchmarkDirStat(b *testing.B) {
+	path := b.TempDir()
+	if err := os.MkdirAll(filepath.Join(path, "a", "b", "c"), 0o755); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "a", "b", "c", "host"), nil, 0o644); err != nil {
+		b.Fatal(err)
+	}
+	d, err := NewDir(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer d.Close()
+	f, err := d.Create("a/b/c/guest", WriteOnly, 0o640, Owner{UID: 7, GID: 8})
+	if err != nil {
+		b.Fatal(err)
+	}
+	f.Close()
+	b.Run("lookup", func(b *testing.B) {
+		for b.Loop() {
+			if _, err := d.root.Lstat("a/b/c/host"); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	for _, name := range []string{"host", "guest"} {
+		b.Run(name, func(b *testing.B) {
+			for b.Loop() {
+				if _, err := d.Stat("a/b/c/" + name); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
