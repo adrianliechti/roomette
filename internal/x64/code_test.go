@@ -129,6 +129,50 @@ func TestSharedCode(t *testing.T) {
 	}
 }
 
+// An engine of code that several run takes the blocks of a page for its
+// jump cache under the code's lock, and puts them there after it let go
+// (led): not if it took the page out of the jump cache in between.
+func TestSharedCodeLead(t *testing.T) {
+	cpus, m, _ := sharedCPUs(t, 2)
+	copy(m.page[0][:], calls)
+	setFunction(m, 7)
+	for _, c := range cpus {
+		runCalls(t, c)
+	}
+	e := cpus[1].eng
+	v := e.views[key(m.page[0][:])]
+	if v == nil || len(v.pg.blocks) < 2 {
+		t.Fatal("too few blocks in the page")
+	}
+	listed := func() (n int) {
+		for _, b := range v.pg.blocks {
+			pc := uint64(b.off)
+			if j := &e.st.jc[jcIndex(pc)]; j.host != 0 && -j.neg == pc {
+				n++
+			}
+		}
+		return n
+	}
+	e.unseen(v)
+	v.note(0)
+	e.lead(v, 0)
+	if n := listed(); n != 0 {
+		t.Fatalf("lead put %d blocks in the jump cache", n)
+	}
+	e.led()
+	if n := listed(); n != len(v.pg.blocks) {
+		t.Fatalf("led put %d of %d blocks in the jump cache", n, len(v.pg.blocks))
+	}
+	e.unseen(v)
+	v.note(0)
+	e.lead(v, 0)
+	e.unseen(v)
+	e.led()
+	if n := listed(); n != 0 {
+		t.Errorf("led put %d blocks of a page that went out of the jump cache", n)
+	}
+}
+
 // A CPU that hears of a store into code after another CPU dropped the
 // blocks that it changed does not run them, though the page has by then
 // what the blocks that are left were made from. Nor does it make the new

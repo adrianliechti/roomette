@@ -130,6 +130,48 @@ func TestSharedCodeOpened(t *testing.T) {
 	}
 }
 
+// An engine of code that several run takes the blocks of a page for its
+// jump cache under the code's lock, and puts them there after it let go
+// (led): not if it took the page out of the jump cache in between.
+func TestSharedCodeLead(t *testing.T) {
+	ms := sharedMachines(t, 2)
+	a, b := ms[0], ms[1]
+	a.run(counting...)
+	b.run(counting...)
+	e, vpn := b.e, uint64(codeVA>>12)
+	v := e.views[b.phys(codeVA)>>12]
+	listed := func() (n int) {
+		for _, blk := range v.pg.blocks {
+			pc := codeVA | uint64(blk.key)&0xfff
+			if j := &e.st.jc[jcIndex(pc)]; j.pc == pc && j.host != 0 || j.pc2 == pc && j.host2 != 0 {
+				n++
+			}
+		}
+		return n
+	}
+	if len(v.pg.blocks) < 2 {
+		t.Fatalf("%d blocks in the page", len(v.pg.blocks))
+	}
+	e.unseen(v)
+	v.note(vpn)
+	e.lead(v, codeVA)
+	if n := listed(); n != 0 {
+		t.Fatalf("lead put %d blocks in the jump cache", n)
+	}
+	e.led()
+	if n := listed(); n != len(v.pg.blocks) {
+		t.Fatalf("led put %d of %d blocks in the jump cache", n, len(v.pg.blocks))
+	}
+	e.unseen(v)
+	v.note(vpn)
+	e.lead(v, codeVA)
+	e.unseen(v)
+	e.led()
+	if n := listed(); n != 0 {
+		t.Errorf("led put %d blocks of a page that went out of the jump cache", n)
+	}
+}
+
 // Code that fills up starts again once no CPU runs it, and each engine
 // forgets what it knew of it before it runs again.
 func TestSharedCodeReset(t *testing.T) {

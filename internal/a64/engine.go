@@ -295,6 +295,11 @@ type Engine struct {
 	// linking says that the block that translate makes may branch
 	// straight to the other blocks of its page.
 	linking bool
+	// leading is the blocks of a page that lead took for the jump cache,
+	// at the guest page leadAt, which find puts there once it has let go
+	// of the code's lock (led).
+	leading []*block
+	leadAt  uint64
 
 	// The address spaces that ran before, whose tables the engine keeps,
 	// and how often code that their tables may lead to changed (unseen).
@@ -454,6 +459,7 @@ func (e *Engine) jcEmpty(i uint32) bool { j := &e.st.jc[i]; return j.host == 0 &
 func (e *Engine) forgetCode() {
 	e.gens++
 	e.jcGen = e.gens
+	e.leading = e.leading[:0]
 	for _, i := range e.jcUsed.at {
 		e.st.jc[i] = emptySet(uint64(i))
 	}
@@ -896,6 +902,9 @@ func (e *Engine) unmap(vpn uint64) {
 	if x := &e.xtab[vpn&(xSize-1)]; x.vpn == vpn {
 		x.vpn = noPage
 	}
+	if vpn == e.leadAt>>12 {
+		e.leading = e.leading[:0]
+	}
 	// Each of the page's thousand places for an instruction has one set
 	// of the jump cache.
 	for pc := vpn << 12; pc < (vpn+1)<<12; pc += 4 {
@@ -941,8 +950,16 @@ func (e *Engine) find(pc uint64) (b *block, once bool) {
 	// owner says of that it may ask the other CPUs, who take the lock.
 	keep := !v.loose || e.keep(ppn)
 	e.lock()
-	defer e.unlock()
-	pg := v.pg
+	b, once = e.findIn(pc, v, fresh, keep)
+	e.unlock()
+	e.led()
+	return b, once
+}
+
+// findIn is find in the view v of the page of pc, under the code's lock.
+func (e *Engine) findIn(pc uint64, v *view, fresh, keep bool) (b *block, once bool) {
+	vpn, pg := pc>>12, v.pg
+	ppn := pg.ppn
 	// A block is made from what the page was last found to have, so the
 	// page is looked at before a new one is made: the kernel may have put
 	// the code there, and says so only where it changed code.
@@ -1018,12 +1035,33 @@ func (e *Engine) roomy() bool {
 // lead puts the blocks of the view's page in the jump cache, for the guest
 // page of pc: code gets to them next, and they are good too, so that it need
 // not come to find for each. They take no place that another block has.
+// With several engines it only takes the blocks, and find puts them there
+// once it has let go of the code's lock (led): a page has a hundred.
 func (e *Engine) lead(v *view, pc uint64) {
 	v.led = e.jcGen
-	for _, b := range v.pg.blocks {
-		at := pc&^0xfff | uint64(b.key)&0xfff
-		if j := &e.st.jc[jcIndex(at)]; b.entry != 0 && j.host2 == 0 {
-			e.jump(at, b.entry)
+	if !e.several {
+		e.put(v.pg.blocks, pc&^0xfff)
+		return
+	}
+	e.leading, e.leadAt = append(e.leading[:0], v.pg.blocks...), pc&^0xfff
+}
+
+// led puts the blocks that lead took in the jump cache. Another engine may
+// drop some of them first, for bytes of the page that changed: this one
+// hears of the store too.
+func (e *Engine) led() {
+	if len(e.leading) > 0 {
+		e.put(e.leading, e.leadAt)
+		e.leading = e.leading[:0]
+	}
+}
+
+// put puts blocks in the jump cache for the guest page at.
+func (e *Engine) put(blocks []*block, at uint64) {
+	for _, b := range blocks {
+		pc := at | uint64(b.key)&0xfff
+		if j := &e.st.jc[jcIndex(pc)]; b.entry != 0 && j.host2 == 0 {
+			e.jump(pc, b.entry)
 		}
 	}
 }

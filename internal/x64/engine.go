@@ -236,6 +236,11 @@ type engine struct {
 	// linking says that the block that translate makes may jump
 	// straight to the other blocks of its page.
 	linking bool
+	// leading is the blocks of a page that lead took for the jump cache,
+	// at the guest page leadAt, which find puts there once it has let go
+	// of the code's lock (led).
+	leading []*block
+	leadAt  uint64
 	// following is a page that blocks end in, which the engine is to
 	// follow once find lets go of the code's lock (follow).
 	following []byte
@@ -362,6 +367,7 @@ func ranBit(vpn uint64) (word, bit uint64) {
 func (e *engine) forgetCode() {
 	e.gens++
 	e.jcGen = e.gens
+	e.leading = e.leading[:0]
 	for _, i := range e.jcUsed.at {
 		e.st.jc[i] = jcEntry{neg: emptyNeg(uint64(i))}
 	}
@@ -835,6 +841,9 @@ func (e *engine) unmap(vpn uint64) {
 	if x := &e.xtab[vpn&(xSize-1)]; x.vpn == vpn {
 		*x = xEntry{vpn: noPage}
 	}
+	if vpn == e.leadAt>>12 {
+		e.leading = e.leading[:0]
+	}
 	// Each of the page's places for an instruction has one entry of the
 	// jump cache.
 	for off := range uint64(1 << 12) {
@@ -915,6 +924,7 @@ func (e *engine) find(pc uint64) (b *block, once bool) {
 	e.lock()
 	b, once = e.findIn(pc, v, fresh, keep)
 	e.unlock()
+	e.led()
 	e.follow()
 	return b, once
 }
@@ -1047,13 +1057,34 @@ func (e *engine) tailHolds(b *block, next uint64) bool {
 // page of pc: code gets to them next, and they are good too, but for one
 // that ends in a page after which is not what it was made from. They take
 // no place that another block has.
+// With several engines it only takes the blocks, and find puts them there
+// once it has let go of the code's lock (led): a page has a hundred.
 func (e *engine) lead(v *view, pc uint64) {
 	v.led = e.jcGen
-	next := pc&^0xfff + 1<<12
-	for _, b := range v.pg.blocks {
-		at := pc&^0xfff | uint64(b.off)
-		if j := &e.st.jc[jcIndex(at)]; b.entry != 0 && j.host == 0 && e.tailHolds(b, next) {
-			e.jump(at, b.entry)
+	if !e.several {
+		e.put(v.pg.blocks, pc&^0xfff)
+		return
+	}
+	e.leading, e.leadAt = append(e.leading[:0], v.pg.blocks...), pc&^0xfff
+}
+
+// led puts the blocks that lead took in the jump cache. Another engine may
+// drop some of them first, for bytes of the page that changed: this one
+// hears of the store too.
+func (e *engine) led() {
+	if len(e.leading) > 0 {
+		e.put(e.leading, e.leadAt)
+		e.leading = e.leading[:0]
+	}
+}
+
+// put puts blocks in the jump cache for the guest page at.
+func (e *engine) put(blocks []*block, at uint64) {
+	next := at + 1<<12
+	for _, b := range blocks {
+		pc := at | uint64(b.off)
+		if j := &e.st.jc[jcIndex(pc)]; b.entry != 0 && j.host == 0 && e.tailHolds(b, next) {
+			e.jump(pc, b.entry)
 		}
 	}
 }
