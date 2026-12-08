@@ -33,6 +33,28 @@
 // What does not go: cookies, which a service worker can neither read nor
 // set, and the WebSockets of a page's workers. A response's body is the
 // guest's as it sent it, so the request asks for no content encoding.
+//
+// A script that imports this one may say more first, as self.roomette:
+//
+//	self.roomette = { root: 8080, own: ["vm/"], home: "vm/" };
+//	importScripts("roomette/sw.js");
+//
+// root is a port of the guest that answers for the scope itself: every
+// address of the scope that is not port/N/... is that port's, at the same
+// path, so that the guest's server is the origin's as it would be on a host
+// of its own. own is what stays the page's then, by the beginnings of the
+// addresses within the scope: the page that runs the guest and its files,
+// which root must not hide. home is where a window goes that asks for the
+// guest while no page serves one: the page that runs it. ports: false
+// leaves root as the guest's only port here: port/N/... is a path of it
+// like any other, and an address of the guest's localhost is not led
+// anywhere, so that nothing of the guest is reached past the server that
+// root is, which may be its gate.
+//
+// Another site's page can send a window here, and a form with it. A form
+// is sent on only for a page of this origin, by its referrer: the guest's
+// server sees its own origin on what this sends, and would take the other
+// site's form for its own page's.
 
 // The directory that the scope is, and an address of the guest's in it:
 // port/8080/index.html is /index.html of port 8080.
@@ -41,6 +63,19 @@ const GUEST = new RegExp("^" + BASE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "po
 
 // The script that a page of the guest's has its WebSockets from.
 const SHIM = BASE + "port/ws.js";
+
+// What the importing script said (self.roomette).
+const CONFIG = self.roomette || {};
+const ROOT = Number.isInteger(CONFIG.root) && CONFIG.root > 0 && CONFIG.root < 65536 ? CONFIG.root : null;
+const within = (path) => BASE + String(path).replace(/^\/+/, "");
+const OWN = ROOT === null ? [] : (Array.isArray(CONFIG.own) ? CONFIG.own : []).map(within);
+const HOME = typeof CONFIG.home === "string" ? within(CONFIG.home) : null;
+// Whether the guest's other ports have addresses here.
+const PORTS = ROOT === null || CONFIG.ports !== false;
+
+// The address of a path of a port of the guest's: port/N/..., or for the
+// root's port the path itself.
+const address = (port, path) => (port === ROOT ? BASE.slice(0, -1) : `${BASE}port/${port}`) + path;
 
 // How long a page has to answer for its guest.
 const ANSWER_MS = 3000;
@@ -58,15 +93,33 @@ const decoder = new TextDecoder();
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 
-// The guest's port that an address of this origin names, or null.
-function portOf(address) {
+// Where an address of this origin is in the guest: {port, path}, or null
+// for one that is none of the guest's.
+function inGuest(address) {
   try {
     const url = new URL(address);
-    const m = url.origin === location.origin && url.pathname.match(GUEST);
-    const port = m && Number(m[1]);
-    return port > 0 && port < 65536 ? port : null;
+    if (url.origin !== location.origin) return null;
+    const m = PORTS && url.pathname.match(GUEST);
+    if (m) {
+      const port = Number(m[1]);
+      return port > 0 && port < 65536 ? { port, path: m[2] || "" } : null;
+    }
+    if (ROOT === null || !url.pathname.startsWith(BASE) || OWN.some((own) => url.pathname.startsWith(own))) return null;
+    return { port: ROOT, path: url.pathname.slice(BASE.length - 1) };
   } catch {
     return null;
+  }
+}
+
+// The guest's port that an address of this origin names, or null.
+const portOf = (address) => inGuest(address)?.port ?? null;
+
+// Whether an address is a page's of this origin.
+function here(address) {
+  try {
+    return new URL(address).origin === location.origin;
+  } catch {
+    return false;
   }
 }
 
@@ -75,12 +128,14 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== location.origin) return;
   if (url.pathname === SHIM) {
-    event.respondWith(new Response(`(${shim})(${JSON.stringify(BASE)});\n`, {
+    event.respondWith(new Response(`(${shim})(${JSON.stringify(BASE)}, ${ROOT}, ${JSON.stringify(OWN)}, ${PORTS});\n`, {
       headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-cache" },
     }));
     return;
   }
-  const m = url.pathname.match(GUEST);
+  const m = PORTS ? url.pathname.match(GUEST) : null;
+  // The page's own, which the root's port does not answer for.
+  if (!m && OWN.some((own) => url.pathname.startsWith(own))) return;
   if (m) {
     const port = Number(m[1]);
     if (!(port > 0 && port < 65536)) return;
@@ -89,12 +144,20 @@ self.addEventListener("fetch", (event) => {
     else event.respondWith(guest(port, m[2] + url.search, req));
     return;
   }
+  // An address of the scope that names no port: the root's, at its own
+  // path, unless a page of another port asks for it.
+  const path = url.pathname.slice(BASE.length - 1) + url.search;
+  const rooted = ROOT !== null && url.pathname.startsWith(BASE);
   // A root-relative address of a page of the guest's.
   const from = portOf(req.referrer);
-  if (from !== null) {
+  if (from !== null && from !== ROOT) {
     // A page goes where its relative addresses resolve as the guest's.
     if (req.mode === "navigate") event.respondWith(Response.redirect(`${BASE}port/${from}${url.pathname}${url.search}`, 302));
     else event.respondWith(guest(from, url.pathname + url.search, req));
+    return;
+  }
+  if (rooted && (from === ROOT || !event.clientId)) {
+    event.respondWith(guest(ROOT, path, req));
     return;
   }
   // A page of the guest's whose referrer does not say so: a stylesheet's
@@ -102,9 +165,12 @@ self.addEventListener("fetch", (event) => {
   // remembered, so that the others' requests are the browser's own again
   // after their first.
   const known = event.clientId ? asked.get(event.clientId) : null;
-  if (known === null) return;
+  if (known === null) {
+    if (rooted) event.respondWith(guest(ROOT, path, req));
+    return;
+  }
   if (known !== undefined) {
-    event.respondWith(guest(known, url.pathname + url.search, req));
+    event.respondWith(guest(known, known === ROOT ? path : url.pathname + url.search, req));
     return;
   }
   event.respondWith((async () => {
@@ -112,7 +178,8 @@ self.addEventListener("fetch", (event) => {
     const port = client ? portOf(client.url) : null;
     if (asked.size >= 1000) asked.clear();
     asked.set(event.clientId, port);
-    return port !== null ? guest(port, url.pathname + url.search, req) : fetch(req);
+    if (port !== null && port !== ROOT) return guest(port, url.pathname + url.search, req);
+    return rooted ? guest(ROOT, path, req) : fetch(req);
   })());
 });
 
@@ -122,15 +189,24 @@ const asked = new Map();
 
 // guest answers a request with what port of the guest answers for path.
 async function guest(port, path, req) {
+  // A form that a page of another site sends a window here with.
+  if (req.mode === "navigate" && req.method !== "GET" && req.method !== "HEAD" && !here(req.referrer)) {
+    return failure(403, "A form is sent to the guest only for a page of this address.");
+  }
   const stream = await dial(port);
-  if (!stream) return failure(503, `No page serves a guest here: open the <a href="${BASE}">page that runs it</a>, and then this again.`);
+  if (!stream) {
+    // A window goes to the page that runs the guest; a frame or a script
+    // of a page is told.
+    if (HOME !== null && req.mode === "navigate" && req.destination === "document") return Response.redirect(HOME, 302);
+    return failure(503, `No page serves a guest here: open the <a href="${HOME ?? BASE}">page that runs it</a>, and then this again.`);
+  }
   const body = req.method === "GET" || req.method === "HEAD" ? null : new Uint8Array(await req.arrayBuffer());
   const host = `localhost:${port}`;
   let head = `${req.method} ${path} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\nAccept-Encoding: identity\r\n`;
   for (const [name, value] of req.headers) if (!HOP.has(name)) head += `${name}: ${value}\r\n`;
   // The guest's server sees its own origin, as for a browser on its host.
-  const referrer = portOf(req.referrer) === port ? new URL(req.referrer).pathname.replace(GUEST, "$2") : null;
-  if (referrer !== null) head += `Referer: http://${host}${referrer || "/"}\r\n`;
+  const from = inGuest(req.referrer);
+  if (from && from.port === port) head += `Referer: http://${host}${from.path || "/"}\r\n`;
   if (body) head += `Origin: http://${host}\r\nContent-Length: ${body.length}\r\n`;
   head += "\r\n";
 
@@ -198,7 +274,7 @@ self.addEventListener("message", (event) => {
     // A page of the guest's wants a stream of its own, for a WebSocket.
     const page = event.source;
     const answer = async () => {
-      const channel = Number.isInteger(m.port) && m.port > 0 && m.port < 65536 ? await channelTo(m.port) : null;
+      const channel = Number.isInteger(m.port) && m.port > 0 && m.port < 65536 && (PORTS || m.port === ROOT) ? await channelTo(m.port) : null;
       if (channel) page.postMessage({ type: "roomette:dialed", id: m.id }, [channel]);
       else page.postMessage({ type: "roomette:dialed", id: m.id, error: "no page serves a guest here" });
     };
@@ -443,11 +519,12 @@ async function* inject(parts, tag) {
 // root-relative address, or one of the guest's own localhost, whose other
 // ports are here too.
 function relocate(location, port) {
-  if (location.startsWith("/") && !location.startsWith("//")) return `${BASE}port/${port}${location}`;
+  if (location.startsWith("/") && !location.startsWith("//")) return address(port, location);
   try {
     const url = new URL(location);
     if (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
-      return `${BASE}port/${Number(url.port || 80)}${url.pathname}${url.search}${url.hash}`;
+      const to = Number(url.port || 80);
+      if (PORTS || to === ROOT) return address(to, `${url.pathname}${url.search}${url.hash}`);
     }
   } catch {
     // Relative to the request's address, which is here as in the guest.
@@ -472,8 +549,11 @@ function failure(status, html) {
 // is the browser's own WebSocket.
 //
 // It runs in the page, so it stands alone: nothing of this file is in it
-// but base, the service worker's directory.
-function shim(base) {
+// but base, the service worker's directory, and the port that answers for
+// the directory itself, if one does, with the addresses that stay the
+// page's own and whether the other ports have addresses (root, own and
+// ports of self.roomette).
+function shim(base, root, own, ports) {
   const Native = globalThis.WebSocket;
   if (!Native || Native.roomette || !navigator.serviceWorker) return;
   const guest = new RegExp("^" + base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "port/(\\d{1,5})(/.*)?$");
@@ -487,13 +567,16 @@ function shim(base) {
   // address that is none of the guest's.
   function target(url) {
     if (url.host === location.host) {
-      const there = url.pathname.match(guest);
+      const there = ports && url.pathname.match(guest);
       if (there) return { port: Number(there[1]), path: (there[2] || "/") + url.search };
-      const here = location.pathname.match(guest);
-      return here ? { port: Number(here[1]), path: url.pathname + url.search } : null;
+      const here = ports && location.pathname.match(guest);
+      if (here) return { port: Number(here[1]), path: url.pathname + url.search };
+      if (root === null || !url.pathname.startsWith(base) || own.some((prefix) => url.pathname.startsWith(prefix))) return null;
+      return { port: root, path: url.pathname.slice(base.length - 1) + url.search };
     }
     if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return null;
-    return { port: Number(url.port || (url.protocol === "wss:" ? 443 : 80)), path: url.pathname + url.search };
+    const to = Number(url.port || (url.protocol === "wss:" ? 443 : 80));
+    return ports || to === root ? { port: to, path: url.pathname + url.search } : null;
   }
 
   // The service worker's streams, by what was asked.

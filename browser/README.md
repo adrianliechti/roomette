@@ -154,6 +154,29 @@ A service worker does not see WebSockets, so a page of the guest's has them anot
 
 What does not go: cookies, which a service worker can neither read nor set, the WebSockets of a page's workers, and a page whose content security policy admits no script of its origin (one with a nonce is given the nonce).
 
+A server that expects to be at the root of its origin, as most web applications do, can be the origin's. The page's own script says so before it imports the SDK's:
+
+```js
+// sw.js
+self.roomette = { root: 8080, own: ["vm/"], home: "vm/", ports: false };
+importScripts("roomette/sw.js");
+```
+
+| | |
+| --- | --- |
+| `root` | A port of the guest that answers for the scope itself: every address of the scope that is not `port/N/…` is that port's, at the same path. |
+| `own` | What stays the page's: the beginnings, within the scope, of the addresses of the page that runs the guest and of its files, which the guest's server must not hide. |
+| `home` | Where a window goes that asks for the guest while no page serves one: the page that runs it. |
+| `ports` | `false` leaves `root` as the guest's only port here: `port/N/…` is a path of it like any other, and an address of the guest's `localhost` leads nowhere. For a guest whose `root` is a gate that the rest is to be reached through. |
+
+The page that runs the guest is then one of `own`, and registers the service worker for the scope above itself, which the server has to allow with the response header `Service-Worker-Allowed`:
+
+```js
+await vm.serve({ serviceWorker: "/vm/sw.js", scope: "/" });
+```
+
+Another site can send a window to an address of the guest's, and a form with it. The service worker sends a form on only for a page of its own origin: the guest's server sees its own origin on every request, and would take the other site's form for one of its own pages'.
+
 ## What a guest in a page does not have
 
 - A network: there is no `eth0`. The guest reaches nothing outside itself but what the page relays for it (`listen`), and the page reaches the guest's ports as above.
