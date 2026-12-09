@@ -263,6 +263,7 @@ type Stats struct {
 	Flushes, FullFlushes uint64
 	CodeFlushes          uint64 // flushes of pages that code may have run from
 	Switches, Kept       uint64 // switches to another address space, and of them those to one whose entries were kept
+	Trims                uint64 // times the tables' memory went back to the host (Trim)
 	Finds, Sums          uint64
 	// Entries of the jump cache and of the page table that made room for
 	// another while they were still good.
@@ -370,8 +371,17 @@ func NewWith(ram []byte, code *Code) *Engine {
 	return e
 }
 
-// Close gives up the engine's code, which the last engine of a Code unmaps.
-func (e *Engine) Close() { e.Code.close() }
+// Close gives up the engine's code, which the last engine of a Code unmaps,
+// and its tables.
+func (e *Engine) Close() {
+	e.Code.close()
+	e.tables.free()
+	for i := range e.kept {
+		if t := e.kept[i].t; t != nil {
+			t.free()
+		}
+	}
+}
 
 // reset forgets every block: of the engine's own code, which no other
 // engine runs.

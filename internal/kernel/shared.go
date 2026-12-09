@@ -15,23 +15,101 @@ import (
 // what each has for the instructions that the runtime answers itself.
 
 // waiters are those who wait for a notification at an address of a memory,
-// in the order they came. With look they look for it before they sleep.
+// in the order they came.
 type waiters struct {
 	sync.Mutex
-	at   map[uint64][]*waiter
-	look bool
+	at map[uint64][]*waiter
+	// procs is how many goroutines the host runs at once (GOMAXPROCS), and
+	// c counts the instances that may take one of them, and those that
+	// sleep. A waiter looks for its notification before it sleeps (Look)
+	// only while, with it, no more are awake than procs: where it would
+	// take a processor from nobody.
+	procs int32
+	c     *counts
+	own   counts
+	n     atomic.Int32 // the instances of the memory that c counts
+	// all is every waiter, which the end of the instances' goroutines
+	// (Options.Done) wakes once it has come.
+	all   []*waiter
+	ended atomic.Bool
+}
+
+// counts are of instances that run on goroutines of their own, as a guest's
+// CPUs do: how many there are, and how many of them sleep. Those of every
+// memory whose instances end (Options.Done), as every guest's do, count
+// among the process's, so that a host that runs several guests looks and
+// sleeps as their CPUs together make it best to. Those of another count
+// among their memory's own.
+type counts struct{ instances, sleeping atomic.Int32 }
+
+var process counts
+
+func (c *counts) awake() int32 { return c.instances.Load() - c.sleeping.Load() }
+
+func (w *waiters) mayLook() bool { return w.c.awake() <= w.procs }
+
+// A waiter's goroutine says when it sleeps, and when it is awake again.
+func (w *waiters) sleeps() { w.c.sleeping.Add(1) }
+func (w *waiters) wakes()  { w.c.sleeping.Add(-1) }
+
+// join counts another instance of the memory, which runs.
+func (w *waiters) join() {
+	w.n.Add(1)
+	w.c.instances.Add(1)
 }
 
 // A waiter is one instance, or the host for it, while it waits. Its
 // channel holds at most the one notification that took it out of the
-// line.
+// line. Where the system has futexes (hasFutex), and the host runs as many
+// goroutines at once as there are waiters, a wait of the instance's sleeps
+// in one at notified instead, which the notification sets and wakes: the
+// thread that waits is the one that the system wakes, where a channel's
+// receiver waits for the Go scheduler to find it a thread, and for that
+// thread to wake. With more waiters than that, the threads that wake from
+// futexes would each wait for a turn of the host's processors besides,
+// which a channel's receiver gets from the scheduler as it wakes.
 type waiter struct {
-	wake  chan struct{}
-	timer *time.Timer
-	look  Look
+	wake        chan struct{}
+	notified    uint32 // atomic
+	futex       bool   // the wait sleeps at notified
+	timer, idle *time.Timer
+	look        Look
 }
 
-func newWaiter() *waiter { return &waiter{wake: make(chan struct{}, 1)} }
+func (w *waiters) newWaiter() *waiter {
+	x := &waiter{wake: make(chan struct{}, 1)}
+	w.Lock()
+	w.all = append(w.all, x)
+	w.Unlock()
+	return x
+}
+
+// woken says whether a notification took the waiter out of the line.
+func (x *waiter) woken() bool {
+	if x.futex {
+		return atomic.LoadUint32(&x.notified) != 0
+	}
+	return len(x.wake) != 0
+}
+
+// end counts the instances no longer once done is closed, and wakes every
+// waiter that sleeps in a futex, which sees that the instances end. One
+// that was about to sleep then misses the wake: it sleeps a second at
+// most, and then sees it.
+func (w *waiters) end(done <-chan struct{}) {
+	<-done
+	w.ended.Store(true)
+	w.c.instances.Add(-w.n.Load())
+	if !hasFutex {
+		return
+	}
+	w.Lock()
+	all := w.all
+	w.Unlock()
+	for _, x := range all {
+		futexWake(&x.notified, 1<<31-1)
+	}
+}
 
 func (w *waiters) add(at uint64, x *waiter) {
 	if w.at == nil {
@@ -56,9 +134,11 @@ func (w *waiters) leave(at uint64, x *waiter) (waiting bool) {
 			return true
 		}
 	}
-	select {
-	case <-x.wake:
-	default:
+	if !x.futex {
+		select {
+		case <-x.wake:
+		default:
+		}
 	}
 	return false
 }
@@ -66,17 +146,27 @@ func (w *waiters) leave(at uint64, x *waiter) (waiting bool) {
 // notify takes up to count waiters out of the line at an address and wakes
 // them.
 func (w *waiters) notify(at uint64, count uint32) uint32 {
+	var buf [8]*waiter
+	sleeping := buf[:0]
 	w.Lock()
-	defer w.Unlock()
 	line := w.at[at]
 	n := int(min(uint64(count), uint64(len(line))))
 	for _, x := range line[:n] {
-		x.wake <- struct{}{}
+		if x.futex {
+			atomic.StoreUint32(&x.notified, 1)
+			sleeping = append(sleeping, x)
+		} else {
+			x.wake <- struct{}{}
+		}
 	}
 	if n == len(line) {
 		delete(w.at, at)
 	} else {
 		w.at[at] = line[n:]
+	}
+	w.Unlock()
+	for _, x := range sleeping {
+		futexWake(&x.notified, 1)
 	}
 	return uint32(n)
 }
@@ -110,20 +200,33 @@ func (inst *Instance) wait(at uint64, width int, expected uint64, timeout int64)
 		return waitTimeout
 	}
 	self := inst.waiter
+	self.futex = hasFutex && w.c.instances.Load() <= w.procs
+	atomic.StoreUint32(&self.notified, 0)
 	w.add(at, self)
 	w.Unlock()
 	left := time.Duration(timeout)
 	var start time.Time
-	if w.look {
+	look := w.mayLook()
+	if look {
 		// Not past the wait's own time, which then has passed.
 		start = time.Now()
 		look := self.look.For()
 		if timeout > 0 {
 			look = min(look, left)
 		}
-		for len(self.wake) == 0 && time.Since(start) < look {
+		for !self.woken() && time.Since(start) < look {
 		}
 		left -= time.Since(start)
+	}
+	if self.futex {
+		found := inst.sleep(at, timeout < 0, left)
+		if look {
+			self.look.Waited(time.Since(start), found)
+		}
+		if !found {
+			return waitTimeout
+		}
+		return waitWoken
 	}
 	var late <-chan time.Time
 	if timeout > 0 {
@@ -134,19 +237,45 @@ func (inst *Instance) wait(at uint64, width int, expected uint64, timeout int64)
 		}
 		late = self.timer.C
 	}
-	found := true
-	select {
-	case <-self.wake:
-		if late != nil {
-			self.timer.Stop()
+	var idle <-chan time.Time
+	if inst.idle != nil && !self.woken() {
+		inst.idle()
+		if timeout < 0 || left > inst.idleAfter {
+			if self.idle == nil {
+				self.idle = time.NewTimer(inst.idleAfter)
+			} else {
+				self.idle.Reset(inst.idleAfter)
+			}
+			idle = self.idle.C
 		}
-	case <-late:
-		found = !w.leave(at, self)
-	case <-inst.done:
-		w.leave(at, self)
-		runtime.Goexit()
 	}
-	if w.look {
+	found := true
+	w.sleeps()
+	defer w.wakes()
+	for {
+		select {
+		case <-self.wake:
+			if late != nil {
+				self.timer.Stop()
+			}
+		case <-late:
+			found = !w.leave(at, self)
+		case <-idle:
+			w.wakes()
+			inst.idle()
+			w.sleeps()
+			self.idle.Reset(inst.idleAfter)
+			continue
+		case <-inst.done:
+			w.leave(at, self)
+			runtime.Goexit()
+		}
+		break
+	}
+	if idle != nil {
+		self.idle.Stop()
+	}
+	if look {
 		self.look.Waited(time.Since(start), found)
 	}
 	if !found {
@@ -155,12 +284,78 @@ func (inst *Instance) wait(at uint64, width int, expected uint64, timeout int64)
 	return waitWoken
 }
 
+// sleep is where a wait sleeps in a futex, for at most left unless it waits
+// for ever: it says whether a notification ended it.
+func (inst *Instance) sleep(at uint64, ever bool, left time.Duration) bool {
+	w, self := inst.waiters, inst.waiter
+	now := time.Now()
+	deadline := now.Add(left)
+	var idle time.Time
+	if inst.idle != nil {
+		inst.idle()
+		idle = now.Add(inst.idleAfter)
+	}
+	for !self.woken() {
+		if w.ended.Load() {
+			w.leave(at, self)
+			runtime.Goexit()
+		}
+		// A second at most at a time: what end may miss.
+		d := time.Second
+		if !ever {
+			if d = min(d, time.Until(deadline)); d <= 0 {
+				return !w.leave(at, self)
+			}
+		}
+		if !idle.IsZero() {
+			if until := time.Until(idle); until > 0 {
+				d = min(d, until)
+			} else {
+				inst.idle()
+				idle = time.Now().Add(inst.idleAfter)
+				continue
+			}
+		}
+		w.sleeps()
+		futexWait(&self.notified, 0, d)
+		w.wakes()
+	}
+	return true
+}
+
+// WhenIdle has f run on the instance's goroutine whenever a wait of the
+// instance (memory.atomic.wait, or Sleep) is about to sleep, and again each
+// time it has slept for d more without a notification, while the wait goes
+// on: for what a CPU that is idle may give back. f returns at once unless
+// it gives something back, and a notification while it runs ends the wait
+// once it returns.
+func (inst *Instance) WhenIdle(d time.Duration, f func()) { inst.idle, inst.idleAfter = f, d }
+
+// Asleep runs f, in which the instance's goroutine sleeps for the host
+// (in an idle loop of its own, say): meanwhile the instance counts as one
+// that sleeps, as it does in a wait.
+func (inst *Instance) Asleep(f func()) {
+	inst.waiters.sleeps()
+	defer inst.waiters.wakes()
+	f()
+}
+
+// Sleep has the host wait as memory.atomic.wait does at a 32-bit word,
+// while it holds expected, for at most d (none if it is negative), with a
+// look first as the instance's own waits have: it says whether a
+// notification ended the wait, or the word held another value.
+func (inst *Instance) Sleep(at uint64, expected uint32, d time.Duration) bool {
+	// Not for ever, as a negative timeout of memory.atomic.wait is.
+	return inst.wait(at, 4, uint64(expected), int64(max(d, 0))) != waitTimeout
+}
+
 // Listen has the host wait as memory.atomic.wait does, for whatever else
 // it waits for besides: the channel gets the notification that wakes it.
 // The host says with Unlisten that it waits no longer, notified or not. One
 // goroutine at a time listens for an instance: the one that runs it.
 func (inst *Instance) Listen(at uint64) <-chan struct{} {
 	inst.waiters.Lock()
+	inst.waiter.futex = false
 	inst.waiters.add(at, inst.waiter)
 	inst.waiters.Unlock()
 	return inst.waiter.wake
@@ -243,7 +438,7 @@ func (inst *Instance) Clone(imports func(module, name string, ft FuncType) HostF
 	}
 	c := &Instance{Module: m, mem: inst.mem, table: inst.table, starts: inst.starts, resume: inst.resume, task: inst.task,
 		host: inst.host, hooks: inst.hooks, stack: inst.stack, detached: inst.detached,
-		waiters: inst.waiters, waiter: newWaiter(), done: inst.done, dropped: make([]bool, len(m.Datas))}
+		waiters: inst.waiters, waiter: inst.waiters.newWaiter(), done: inst.done, dropped: make([]bool, len(m.Datas))}
 	if imports != nil {
 		host, err := resolve(m, imports)
 		if err != nil {
@@ -257,6 +452,7 @@ func (inst *Instance) Clone(imports func(module, name string, ft FuncType) HostF
 	if err := c.begin(); err != nil {
 		return nil, err
 	}
+	c.waiters.join()
 	return c, nil
 }
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -290,14 +291,17 @@ func TestDetached(t *testing.T) {
 }
 
 func TestWaitAndNotify(t *testing.T) {
-	t.Run("sleep", func(t *testing.T) { testWaitAndNotify(t, 0) })
-	// With Options.Look a goroutine looks for its notification before it
-	// sleeps: for longer than any wait here takes, so that each ends
-	// while it looks.
-	t.Run("look", func(t *testing.T) { testWaitAndNotify(t, time.Minute) })
+	// Waits sleep in futexes, where the system has them, while the host
+	// runs as many goroutines at once as there are instances, and in
+	// channels with more instances than that.
+	t.Run("sleep", func(t *testing.T) { testWaitAndNotify(t, 1<<20, 0) })
+	t.Run("channel", func(t *testing.T) { testWaitAndNotify(t, 0, 0) })
+	// A goroutine looks for its notification before it sleeps: for longer
+	// than any wait here takes, so that each ends while it looks.
+	t.Run("look", func(t *testing.T) { testWaitAndNotify(t, 1<<20, time.Minute) })
 }
 
-func testWaitAndNotify(t *testing.T, look time.Duration) {
+func testWaitAndNotify(t *testing.T, procs int32, look time.Duration) {
 	i32, i64 := []ValType{I32}, []ValType{I64}
 	m := tmod{shared: true, funcs: []tfunc{
 		{name: "wait32", params: []ValType{I32, I32, I64}, results: i32, body: cat(get(0), get(1), get(2), atom(1, 4))},
@@ -311,11 +315,12 @@ func testWaitAndNotify(t *testing.T, look time.Duration) {
 		t.Fatal(err)
 	}
 	stop := make(chan struct{})
-	inst, err := Instantiate(mod, Options{Memory: make([]byte, pageSize), Detached: true, Done: stop, Look: look > 0})
+	inst, err := Instantiate(mod, Options{Memory: make([]byte, pageSize), Detached: true, Done: stop})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer inst.Close()
+	inst.waiters.procs = procs
 	inst.waiter.look.d = look
 	const never = 1<<64 - 1
 	run(t, inst, "set", 64, 5)
@@ -366,16 +371,35 @@ func testWaitAndNotify(t *testing.T, look time.Duration) {
 	if n := waiting(72); n != 1 {
 		t.Errorf("%d still wait, want 1", n)
 	}
-	// The host listens as an instance waits.
-	wake := inst.Listen(72)
+	// The host sleeps as an instance waits.
+	word := uint32(run(t, inst, "get", 64)) // at 72
+	if inst.Sleep(72, word+1, time.Minute) != true {
+		t.Errorf("Sleep for another value ended with its time")
+	}
+	slept := make(chan bool)
+	go func() { slept <- inst.Sleep(72, word, time.Minute) }()
+	for waiting(72) < 2 {
+		time.Sleep(time.Millisecond)
+	}
 	if got := others[0].Notify(72, 9); got != 2 {
 		t.Errorf("notify of all = %d", got)
 	}
-	<-wake
-	inst.Unlisten(72)
+	if !<-slept {
+		t.Errorf("notified Sleep ended with its time")
+	}
 	if got := <-results; uint32(got) != waitWoken {
 		t.Errorf("woken wait32 = %d", uint32(got))
 	}
+	if inst.Sleep(72, word, time.Millisecond) {
+		t.Errorf("Sleep ended before its time")
+	}
+	// The host listens as an instance waits.
+	wake := inst.Listen(72)
+	if got := others[0].Notify(72, 9); got != 1 {
+		t.Errorf("notify of the listener = %d", got)
+	}
+	<-wake
+	inst.Unlisten(72)
 	inst.Listen(72)
 	inst.Unlisten(72)
 	if n := waiting(72); n != 0 {
@@ -401,6 +425,59 @@ func testWaitAndNotify(t *testing.T, look time.Duration) {
 	}
 	close(stop)
 	<-ended
+}
+
+// WhenIdle runs as a wait goes to sleep, in a futex or on a channel, and
+// again each time it has slept that much longer, until a notification or
+// its time ends it.
+func TestWhenIdle(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		procs int32
+	}{{"sleep", 1 << 20}, {"channel", 0}} {
+		t.Run(c.name, func(t *testing.T) {
+			m := tmod{shared: true, funcs: []tfunc{
+				{name: "wait32", params: []ValType{I32, I32, I64}, results: []ValType{I32}, body: cat(get(0), get(1), get(2), atom(1, 0))},
+			}}
+			mod, err := Decode(m.bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			stop := make(chan struct{})
+			defer close(stop)
+			inst, err := Instantiate(mod, Options{Memory: make([]byte, pageSize), Detached: true, Done: stop})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer inst.Close()
+			inst.waiters.procs = c.procs
+			var idle atomic.Int32
+			inst.WhenIdle(40*time.Millisecond, func() { idle.Add(1) })
+			// Once as it sleeps, and not for a wait that does not.
+			if got := run(t, inst, "wait32", 64, 1, 5e6); uint32(got) != waitOther || idle.Load() != 0 {
+				t.Errorf("wait for another value = %d with %d idle", uint32(got), idle.Load())
+			}
+			if got := run(t, inst, "wait32", 64, 0, 5e6); uint32(got) != waitTimeout || idle.Load() != 1 {
+				t.Errorf("short wait = %d with %d idle", uint32(got), idle.Load())
+			}
+			// And after 40 and 80 ms of a wait of 100.
+			if got := run(t, inst, "wait32", 64, 0, 100e6); uint32(got) != waitTimeout || idle.Load() != 4 {
+				t.Errorf("long wait = %d with %d idle, want 3 more", uint32(got), idle.Load()-1)
+			}
+			// One for ever, until a notification.
+			done := make(chan uint64)
+			go func() { done <- run(t, inst, "wait32", 64, 0, 1<<64-1) }()
+			for idle.Load() < 6 {
+				time.Sleep(time.Millisecond)
+			}
+			if n := inst.Notify(64, 1); n != 1 {
+				t.Errorf("notify = %d", n)
+			}
+			if got := <-done; uint32(got) != waitWoken {
+				t.Errorf("notified wait = %d", uint32(got))
+			}
+		})
+	}
 }
 
 // A module with passive data: its start function writes them to the

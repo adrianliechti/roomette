@@ -220,3 +220,79 @@ func TestTurnsDoNotTidy(t *testing.T) {
 		t.Errorf("the lists of places in use were tidied %d times in 100 switches", n)
 	}
 }
+
+// Trim gives the memory of every table back and forgets every address
+// space: each looks its pages and its code up again, and runs as before.
+func TestTrim(t *testing.T) {
+	m := newMachine(t)
+	pgdB := m.next
+	m.next += 0x1000
+	m.mapIn(pgdB, codeVA, pteR|pteX)
+	m.mapIn(pgdB, dataVA, pteR|pteW|pteD)
+	m.mapIn(pgdB, stackVA, pteR|pteW|pteD)
+	// Each stores to its data page, which has an entry in the table of
+	// pages, and has a block in the jump cache.
+	program := func(v uint32) []uint32 {
+		return []uint32{
+			0xd2800003 | v<<5, // mov x3, #v
+			0x90002002,        // adrp x2, dataVA
+			0xf9000443,        // str x3, [x2, #8]
+			svc}
+	}
+	m.codeIn(testPGD, codeVA, program(1)...)
+	m.codeIn(pgdB, codeVA, program(2)...)
+	m.in(testPGD, codeVA)
+	m.in(pgdB, codeVA)
+	var used []*tables
+	for _, k := range m.e.kept {
+		if k.t != nil && len(k.t.jcUsed.at) > 0 {
+			used = append(used, k.t)
+		}
+	}
+	used = append(used, m.e.tables)
+	if len(used) != 2 || used[0].mem == nil {
+		t.Fatalf("%d tables in use, want 2 of the host's memory", len(used))
+	}
+	var entries [][2]uint32 // of tlb and jc
+	for _, tb := range used {
+		for _, i := range tb.tlbUsed.at {
+			entries = append(entries, [2]uint32{i, 0})
+		}
+		for _, i := range tb.jcUsed.at {
+			entries = append(entries, [2]uint32{0, i})
+		}
+	}
+	excl := m.e.st.pre[slotExcl]
+	m.e.Trim()
+	if m.e.Stats.Trims != 1 || m.e.st.pre[slotExcl] != excl {
+		t.Errorf("%d trims, the slots changed: %v", m.e.Stats.Trims, m.e.st.pre[slotExcl] != excl)
+	}
+	for _, tb := range used {
+		if len(tb.tlbUsed.at)+len(tb.jcUsed.at)+len(tb.xUsed.at) != 0 {
+			t.Errorf("entries in use after a trim")
+		}
+		for _, e := range entries {
+			if !noTag(tb.st.tlb[e[0]].rtag, uint64(e[0])) || tb.st.jc[e[1]].host != 0 || tb.st.jc[e[1]].host2 != 0 {
+				t.Fatalf("tables not empty after a trim")
+			}
+		}
+		if tb.st.tlb[0].rtag != noPage || tb.st.tlb[tlbSize-1].wtag != noPage || tb.st.jc[0] != emptySet(0) {
+			t.Errorf("first and last entries not empty after a trim")
+		}
+	}
+	for _, at := range []struct {
+		pgd  uint64
+		want uint64
+	}{{testPGD, 1}, {pgdB, 2}, {testPGD, 1}} {
+		finds := m.e.Stats.Finds
+		m.in(at.pgd, codeVA)
+		m.want("x3 after a trim", m.reg(3), at.want)
+		if at.want == 2 && m.e.Stats.Finds == finds {
+			t.Errorf("%#x ran code that it knew from before a trim", at.pgd)
+		}
+	}
+	m.e.Close()
+	if used[0].mem != nil || used[1].mem != nil {
+		t.Errorf("tables still mapped after Close")
+	}
+}

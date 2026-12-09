@@ -288,6 +288,15 @@ func (c *CPU) Close() {
 	c.memo = nil
 }
 
+// Trim has the translator forget what it knew of every address space, and
+// give the memory of its tables back to the host: for a CPU that is idle,
+// as the AArch64 translator's (a64.Engine.Trim).
+func (c *CPU) Trim() {
+	if c.eng != nil {
+		c.eng.trim()
+	}
+}
+
 // Flush tells the translator that the kernel changed the mappings in
 // [start, end), or all of them if end is 0.
 func (c *CPU) Flush(start, end uint64) {

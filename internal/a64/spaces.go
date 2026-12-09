@@ -2,6 +2,12 @@
 
 package a64
 
+import (
+	"unsafe"
+
+	"github.com/adrianliechti/roomette/internal/host"
+)
+
 // keptSpaces is how many address spaces besides the one that runs an engine
 // keeps the tables of. The kernel switches back to one of them and says
 // whether anything of it changed meanwhile (kw_switch_pgd), and if nothing
@@ -13,9 +19,11 @@ const keptSpaces = 7
 
 // tables are what the engine knows of the mappings of one address space:
 // the state that translated code reads, with its table of pages and its
-// jump cache, and the engine's own records of where code is.
+// jump cache, and the engine's own records of where code is. The state is
+// mem, outside of the Go heap, where the host has such memory.
 type tables struct {
 	st      *state
+	mem     []byte
 	jcUsed  usedList      // entries of jc that may hold something
 	tlbUsed usedList      // and of tlb
 	xtab    [xSize]xEntry // executable pages of the mappings
@@ -29,18 +37,81 @@ type tables struct {
 // memory in use and much code finds what it looks for, and most of them is
 // never touched: memory that is still zero is empty everywhere but in the
 // first entry of each, where zero is the guest's page 0 and the code at
-// address 0. The last entry of the table has no zero either: an access
-// from the last page of the address space to page 0 has the tag of page 0
-// for its last byte, and translated code looks it up in that entry.
+// address 0 (begin). Memory of the host's own (host.MapTable) takes none
+// for what is never touched, and none at all once trim has given it back.
 func newTables() *tables {
-	t := &tables{st: new(state)}
-	t.st.tlb[0] = tlbEntry{rtag: noPage, wtag: noPage}
-	t.st.tlb[tlbSize-1] = tlbEntry{rtag: noPage, wtag: noPage}
-	t.st.jc[0] = emptySet(0)
+	t := &tables{}
+	if mem, err := host.MapTable(int(unsafe.Sizeof(state{}))); err == nil {
+		t.st, t.mem = (*state)(unsafe.Pointer(&mem[0])), mem
+	} else {
+		t.st = new(state)
+	}
+	t.st.begin()
 	for i := range t.xtab {
 		t.xtab[i].vpn = noPage
 	}
 	return t
+}
+
+// begin makes the entries of state that is all zero empty where zero is
+// not: the first of each table. The last entry of the table of pages has no
+// zero either: an access from the last page of the address space to page 0
+// has the tag of page 0 for its last byte, and translated code looks it up
+// in that entry.
+func (st *state) begin() {
+	st.tlb[0] = tlbEntry{rtag: noPage, wtag: noPage}
+	st.tlb[tlbSize-1] = tlbEntry{rtag: noPage, wtag: noPage}
+	st.jc[0] = emptySet(0)
+}
+
+// trim empties the tables and gives the memory of their state back to the
+// host, all but the slots, which are the engine's while the tables are the
+// ones that run. Tables whose state is of the Go heap are left as they are.
+func (t *tables) trim() {
+	if t.mem == nil {
+		return
+	}
+	for _, i := range t.xUsed.at {
+		t.xtab[i].vpn = noPage
+	}
+	t.xUsed.reset()
+	for _, w := range t.ranUsed {
+		t.ran[w] = 0
+	}
+	t.ranUsed = t.ranUsed[:0]
+	t.jcUsed.reset()
+	t.tlbUsed.reset()
+	pre := t.st.pre
+	host.EmptyTable(t.mem)
+	t.st.pre = pre
+	t.st.begin()
+}
+
+// free gives the memory of the tables' state back for good.
+func (t *tables) free() {
+	if t.mem != nil {
+		host.UnmapTable(t.mem)
+		t.st, t.mem = nil, nil
+	}
+}
+
+// Trim forgets what the engine knew of every address space, as SetPGD does,
+// and gives the memory of its tables back to the host: what an address
+// space that ran used of them stays in use until then, though each table
+// takes memory for each page of the guest and each block of code that it
+// found, wherever those fell in it, and by the time that many address
+// spaces ran there, most of it. The engine looks everything up again as it
+// meets it. It is for a CPU that is idle, which gives back what it no
+// longer uses; one that is busy keeps it.
+func (e *Engine) Trim() {
+	e.Stats.Trims++
+	e.forgetAll()
+	e.tables.trim()
+	for i := range e.kept {
+		if t := e.kept[i].t; t != nil {
+			t.trim()
+		}
+	}
 }
 
 // A keptSpace is an address space that does not run, and its tables, which
