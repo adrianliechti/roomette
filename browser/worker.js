@@ -102,9 +102,17 @@ let guest = null;
 // report tells the page of what stopped the guest, or kept it from
 // starting: the error's message, its stack and, if a disk is why, which.
 function report(err) {
-  closeDisks();
-  flushOutput();
+  halt();
   postMessage({ type: "error", message: String(err && err.message || err), stack: err && err.stack, disk: err && err.disk });
+}
+
+// halt is the guest's end for what is outside it: its disks hold what it
+// wrote, its streams fail, also those that are not this page's (sw.js),
+// and the page has all that the console printed.
+function halt() {
+  closeDisks();
+  guest?.sockets?.stopped("the guest is over");
+  flushOutput();
 }
 
 // closeDisks has the disks' files hold what the guest wrote, and lets
@@ -126,21 +134,27 @@ function closeDisks() {
 const describe = (d) => ({ device: d.device, name: d.label, size: d.size, readOnly: !!d.readOnly, ...d.info() });
 
 // relay has a MessagePort be a stream's other end: {type: "data", data}
-// both ways, {type: "end"} from the port's end for the end of what it
-// sends, {type: "close"} for both directions, and {type: "end"} or {type:
-// "error", message} from the guest's.
+// both ways, {type: "end"} from either end for the end of what it sends,
+// {type: "close"} for a stream that either end closed, and {type: "error",
+// message} for one that failed. After the last two nothing more comes.
 //
 // With flow each side waits for the other: the port's end says {type:
 // "took", n} once its reader has n of the bytes that came, and the guest
 // sends no more than a buffer's worth ahead of that; and it hears {type:
 // "sent", n} once the guest has n of the bytes that it wrote, which is
 // when it may write as many again. Without flow everything is taken as
-// it comes, which a port's end that says neither relies on.
+// it comes, which a port's end that says neither relies on. refused is
+// what a stream that the guest did not take says.
 function relay(c, channel, flow, refused) {
   c.manual = !!flow;
   c.ondata = (d) => channel.postMessage({ type: "data", data: d }, [d.buffer]);
   c.onend = () => channel.postMessage({ type: "end" });
-  c.onerror = (why) => channel.postMessage({ type: "error", message: why === "refused" ? refused : why });
+  const last = (m) => {
+    channel.postMessage(m);
+    channel.close();
+  };
+  c.onerror = (why) => last({ type: "error", message: why === "refused" ? refused : why });
+  c.onclose = () => last({ type: "close" });
   if (flow) {
     // Told in batches: a packet has a few KiB.
     let sent = 0;
@@ -185,7 +199,7 @@ function connect(port, vsock, flow, channel) {
 function listen(port) {
   guest?.sockets?.listen(port, (c) => {
     const { port1, port2 } = new MessageChannel();
-    relay(c, port1, true, "refused");
+    relay(c, port1, true);
     postMessage({ type: "accept", port }, [port2]);
   });
 }
@@ -224,8 +238,7 @@ onmessage = async (e) => {
     case "stop":
       // The page ends the guest: as a machine whose power goes, with what
       // its disks were told to keep.
-      closeDisks();
-      flushOutput();
+      halt();
       postMessage({ type: "stopped" });
       break;
   }
@@ -523,8 +536,7 @@ async function boot({
       yielder.port2.postMessage(0);
     })),
     proc_exit: new WebAssembly.Suspending((code) => {
-      closeDisks();
-      flushOutput();
+      halt();
       postMessage({ type: "exit", code });
       return new Promise(() => {}); // the kernel stops here
     }),

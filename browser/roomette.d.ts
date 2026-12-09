@@ -119,9 +119,11 @@ export interface Connection {
    * stream, or is over. */
   readable: ReadableStream<Uint8Array>;
   /** What the page sends. Closing it ends the page's direction: the
-   * guest's program reads the end, and may go on writing. */
+   * guest's program reads the end, and may go on writing. A write fails
+   * once the stream is closed, by the page or by the guest's program. */
   writable: WritableStream<Uint8Array | ArrayBuffer | string>;
-  /** Ends both directions. */
+  /** Ends both directions: readable ends, and the guest's program reads
+   * the end of what was written. */
   close(): void;
 }
 

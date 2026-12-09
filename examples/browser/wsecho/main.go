@@ -13,7 +13,8 @@
 // "fragments" (a text message in three frames), "binary N" (N bytes, each
 // its index's low byte), "close" (the server's close, 4001 "bye"). As a
 // browser's own would, it wants the page's origin to be its own host, and
-// takes the subprotocol "echo" where it is offered.
+// takes the subprotocol "echo" where it is offered. It logs the code of
+// each close of the page's.
 package main
 
 import (
@@ -111,6 +112,9 @@ func echo(r *bufio.Reader, w net.Conn) error {
 		}
 		switch op {
 		case 8: // The page's close, which is answered with the same.
+			if len(payload) >= 2 {
+				log.Printf("the page closed: %d", binary.BigEndian.Uint16(payload))
+			}
 			return write(w, true, 8, payload)
 		case 9:
 			if err := write(w, true, 10, payload); err != nil {

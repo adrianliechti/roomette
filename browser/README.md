@@ -132,7 +132,7 @@ vm.listen(5000, async ({ readable, writable }) => {
 kwbox vsock open 0,1=5000 -- /bin/sh -c 'echo "hello from the guest"'
 ```
 
-Each side of a stream waits for the other: the guest's program sends on as `readable` is read, and a write to `writable` takes as long as the guest needs to have room for it, so a stream that is piped keeps no more in the page than a buffer's worth.
+Each side of a stream waits for the other: the guest's program sends on as `readable` is read, and a write to `writable` takes as long as the guest needs to have room for it, so a stream that is piped keeps no more in the page than a buffer's worth. A stream is over once either side closed it: `close()` ends both directions, and after the guest's program closed its end, `readable` ends and a write fails.
 
 `serve()` makes the guest's ports addresses that a frame, a window or `fetch` can open: `port/8080/` of the service worker's scope is port 8080 of the guest.
 
@@ -186,7 +186,7 @@ Another site can send a window to an address of the guest's, and a form with it.
 ## Tests
 
 ```sh
-cd browser && node --test                       # the disks' store, against a file in memory
+cd browser && node --test                       # the disks' store against a file in memory, and the service worker against a guest of the test's
 go run ./examples/browser &
 node examples/browser/e2e.cjs                   # the example and the SDK in headless Chromium (Playwright)
 ```

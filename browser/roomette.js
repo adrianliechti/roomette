@@ -37,23 +37,42 @@ const TOOK = 64 << 10;
 // worker.js): {readable, writable, close}, and fail for a guest that is
 // over. Each side waits for the other: the guest sends on as readable is
 // read, and a write to writable takes as long as the guest needs to have
-// room for it.
+// room for it. The stream is over once the page or the guest closed it, or
+// it failed: readable ends after what came, or fails, and a write fails.
 function stream(port, what, over) {
   const chunks = []; // what came and was not read yet
-  let closed = false, done = false, failure = null;
+  let done = false; // the guest sends no more
+  let closed = false; // the stream is over
+  let failure = null;
   let wanted = null; // gives readable what it waits for
+  let resume = null; // lets the write go on that waits for the guest
   let took = 0, ahead = 0;
-  let writers = []; // the writes that wait for the guest
-  const release = () => {
-    for (const resume of writers.splice(0)) resume();
+  const arrived = () => {
+    const give = wanted;
+    wanted = null;
+    if (give) give();
   };
-  const close = () => {
+  const release = () => {
+    const go = resume;
+    resume = null;
+    if (go) go();
+  };
+  const finish = () => {
     if (closed) return;
     closed = true;
-    port.postMessage({ type: "close" });
     port.close();
     release();
+    arrived();
     over();
+  };
+  const close = () => {
+    if (!closed) port.postMessage({ type: "close" });
+    finish();
+  };
+  const fail = (message) => {
+    if (closed) return;
+    failure = new Error(`roomette: ${what}: ${message}`);
+    finish();
   };
   // The next of what there is for readable, if there is something.
   const feed = (controller) => {
@@ -65,23 +84,10 @@ function stream(port, what, over) {
         port.postMessage({ type: "took", n: took });
         took = 0;
       }
-    } else if (failure) {
-      controller.error(failure);
-      close();
-    } else if (done) controller.close();
+    } else if (failure) controller.error(failure);
+    else if (done || closed) controller.close();
     else return false;
     return true;
-  };
-  const arrived = () => {
-    const give = wanted;
-    wanted = null;
-    if (give) give();
-  };
-  const fail = (message) => {
-    if (closed || failure) return;
-    failure = new Error(`roomette: ${what}: ${message}`);
-    release();
-    arrived();
   };
   port.onmessage = (e) => {
     const m = e.data;
@@ -89,6 +95,7 @@ function stream(port, what, over) {
     if (m.type === "data") chunks.push(new Uint8Array(m.data));
     else if (m.type === "end") done = true;
     else if (m.type === "error") return fail(m.message);
+    else if (m.type === "close") return finish();
     else if (m.type === "sent") {
       ahead -= m.n;
       if (ahead <= AHEAD) release();
@@ -106,17 +113,22 @@ function stream(port, what, over) {
         };
       });
     },
-    cancel: close,
+    // Nothing is given to a reader that left.
+    cancel() {
+      wanted = null;
+      close();
+    },
   });
+  // One write at a time, which is how a WritableStream writes.
   const writable = new WritableStream({
     write(chunk) {
       if (failure) throw failure;
-      if (closed) throw new Error("roomette: the stream is closed");
+      if (closed) throw new Error(`roomette: ${what}: the stream is closed`);
       const data = typeof chunk === "string" ? encoder.encode(chunk)
         : chunk instanceof ArrayBuffer ? new Uint8Array(chunk.slice(0)) : new Uint8Array(chunk);
       ahead += data.length;
       port.postMessage({ type: "data", data }, [data.buffer]);
-      return ahead > AHEAD ? new Promise((resolve) => writers.push(resolve)) : undefined;
+      return ahead > AHEAD ? new Promise((resolve) => (resume = resolve)) : undefined;
     },
     close() {
       if (!closed) port.postMessage({ type: "end" });
@@ -381,8 +393,9 @@ export class Machine extends EventTarget {
    * AF_VSOCK socket. What the guest sends is readable, a stream of
    * Uint8Arrays, which fails if the guest refuses or resets the stream.
    * Closing writable ends the page's direction, and the guest's goes on;
-   * close ends both. Each side waits for the other: the guest's program
-   * for readable to be read, and a write for the guest to have room.
+   * close ends both, as the guest's program does when it closes its end.
+   * Each side waits for the other: the guest's program for readable to be
+   * read, and a write for the guest to have room.
    */
   connect(port, { vsock = false } = {}) {
     if (!(Number.isInteger(port) && port > 0 && port < (vsock ? 2 ** 32 - 1 : 65536))) throw new RangeError(`roomette: port ${port}`);

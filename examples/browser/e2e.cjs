@@ -6,11 +6,11 @@
 // console. Then what the SDK has besides (../../browser): the console's
 // size, streams to the guest's TCP ports and to its AF_VSOCK sockets,
 // streams that the guest's programs open to a port of the page, each side
-// of a stream waiting for the other, a disk in the browser's private file
-// system that is there again after the page is loaded again and that a
-// second page cannot have, an image as a read-only disk, and a guest of
-// the SDK alone, with files of its own in its initramfs and a disk in
-// memory:
+// of a stream waiting for the other, how a stream ends for both, a disk in
+// the browser's private file system that is there again after the page is
+// loaded again and that a second page cannot have, an image as a read-only
+// disk, a guest of the SDK alone, with files of its own in its initramfs
+// and a disk in memory, and what waits for a guest when it ends:
 //
 //	go run ./examples/browser -addr 127.0.0.1:8080 &
 //	node examples/browser/e2e.cjs http://127.0.0.1:8080/
@@ -210,7 +210,18 @@ async function sockets(page, lap) {
     other: [true, false],
     redirected: ["/port/8091/there?from=8090", "<h1>port 8091, from 8090</h1>"],
   }, null, 1));
-  lap("a page of the guest's with WebSockets, and a redirect to another of the guest's ports");
+  // A page that goes takes its WebSockets with it, as it does the
+  // browser's own: the guest's server reads that it went away (1001).
+  await page.locator("#frame").evaluate(async (f) => {
+    const s = new f.contentWindow.WebSocket("/ws");
+    await new Promise((resolve, reject) => {
+      s.onopen = resolve;
+      s.onerror = () => reject(new Error("no WebSocket at /ws"));
+    });
+    f.src = "about:blank";
+  });
+  expect("the WebSocket of a page that went", await run(page, "sleep 0.5; grep -c 'the page closed: 1001' /tmp/wsecho.log"), "1");
+  lap("a page of the guest's with WebSockets, which end with it, and a redirect to another of the guest's ports");
 }
 
 // sdk checks what the SDK does besides the console and the ports' pages,
@@ -317,6 +328,45 @@ async function sdk(page, browser, url, lap) {
   if (!(paced.early >= 0 && paced.early < 4 << 20)) throw new Error(`the page wrote ${paced.early} bytes in 1.5 s to a program of the guest that reads none`);
   expect("how much the guest read of the page's 16 MiB", paced.counted, 16 << 20);
   lap(`streams whose ends wait for each other: 16 MiB each way, ${(paced.early / 1024).toFixed(0)} KiB of the page's ahead of a guest that does not read`);
+
+  // How a stream ends. One that the page closes is over for the guest's
+  // program too, also where each waits for the other to read: an echo
+  // whose answers the page does not read, and which then reads no more.
+  await run(page, "rm -f /tmp/echoed; kwbox vsock listen -d 7003 -- /bin/sh -c 'cat; touch /tmp/echoed'");
+  await page.evaluate(async () => {
+    const s = window.roomette.vm.connect(7003, { vsock: true });
+    const w = s.writable.getWriter();
+    const chunk = new Uint8Array(65536);
+    (async () => {
+      for (let i = 0; i < 64; i++) await w.write(chunk);
+    })().catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    s.close();
+  });
+  let echo = "";
+  for (let i = 0; i < 20 && echo !== "over"; i++) echo = await run(page, "sleep 0.25; [ -e /tmp/echoed ] && echo over || echo waiting");
+  expect("an echo of the guest's whose stream the page closed unread", echo, "over");
+  // A read that waits ends when the page closes its stream,
+  await run(page, "kwbox vsock listen -d 7004 -- /bin/sh -c 'sleep 5'");
+  const left = await page.evaluate(async () => {
+    const s = window.roomette.vm.connect(7004, { vsock: true });
+    const read = s.readable.getReader().read().then((r) => (r.done ? "ended" : "read"), (err) => err.message);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    s.close();
+    return Promise.race([read, new Promise((resolve) => setTimeout(resolve, 2000, "waits"))]);
+  });
+  expect("a read that waited when the page closed its stream", left, "ended");
+  // and a write fails once the guest closed it.
+  await run(page, "kwbox vsock listen -d 7005 -- /bin/sh -c 'echo bye'");
+  const late = await page.evaluate(async () => {
+    const s = window.roomette.vm.connect(7005, { vsock: true });
+    const said = await window.all(s.readable);
+    // The guest's close follows the end of what it sent.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return said + (await s.writable.getWriter().write("more").then(() => "written", (err) => err.message));
+  });
+  expect("a write to a stream that the guest closed", late, /^bye\n.*the stream is closed$/);
+  lap("streams that the page closed, unread and while it read, and one that the guest closed");
 
   if ((await run(page, "[ -x /wsecho ] && echo there || echo none")) === "there") await sockets(page, lap);
   else console.log("no /wsecho in the guest: the WebSockets of the guest's pages are not checked");
@@ -439,13 +489,22 @@ exec poweroff -f
   expect("a guest with a kernel that is none", refused[3], /./);
   lap("guests of the SDK alone: its own init and a disk in memory, an image that the page stored, and four that cannot start");
 
-  // The disk is gone when the page forgets it.
-  await page.evaluate(async () => {
+  // The guest's end is that of what waits for it: a stream of the page's,
+  // and a request whose answer the guest's server has not finished. And
+  // the disk is gone when the page forgets it.
+  await run(page, String.raw`printf '#!/bin/sh\nread -r l\nprintf "HTTP/1.1 200 OK\\r\\n\\r\\nstart"\nsleep 60\n' > /tmp/slow; chmod +x /tmp/slow; nc -lk -p 8082 -e /tmp/slow & true`);
+  await page.waitForFunction(() => window.roomette.ports().includes(8082), null, { timeout: 60000, polling: 100 });
+  const waited = await page.evaluate(async () => {
+    const stream = window.roomette.vm.connect(8082).readable.getReader().read().then(() => "read", (err) => err.message);
+    const body = (await fetch("port/8082/")).text().then((text) => `all of it: ${text}`, () => "failed");
+    await new Promise((resolve) => setTimeout(resolve, 300));
     await window.roomette.vm.terminate();
     await window.roomette.disks.remove("data");
+    return Promise.race([Promise.all([stream, body]), new Promise((resolve) => setTimeout(resolve, 3000, ["still waiting"]))]);
   });
+  expect("a stream and a request that waited when the guest ended", waited.join(", "), /the guest is over, failed$/);
   expect("the disks after the data disk was removed", JSON.stringify(await page.evaluate(() => window.roomette.disks.list())), "[]");
-  lap("the guest terminated and its disk removed");
+  lap("the guest terminated with a stream and a request waiting, and its disk removed");
 }
 
 (async () => {

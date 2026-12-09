@@ -134,8 +134,6 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   const m = PORTS ? url.pathname.match(GUEST) : null;
-  // The page's own, which the root's port does not answer for.
-  if (!m && OWN.some((own) => url.pathname.startsWith(own))) return;
   if (m) {
     const port = Number(m[1]);
     if (!(port > 0 && port < 65536)) return;
@@ -144,33 +142,30 @@ self.addEventListener("fetch", (event) => {
     else event.respondWith(guest(port, m[2] + url.search, req));
     return;
   }
-  // An address of the scope that names no port: the root's, at its own
-  // path, unless a page of another port asks for it.
-  const path = url.pathname.slice(BASE.length - 1) + url.search;
-  const rooted = ROOT !== null && url.pathname.startsWith(BASE);
-  // A root-relative address of a page of the guest's.
-  const from = portOf(req.referrer);
-  if (from !== null && from !== ROOT) {
-    // A page goes where its relative addresses resolve as the guest's.
-    if (req.mode === "navigate") event.respondWith(Response.redirect(`${BASE}port/${from}${url.pathname}${url.search}`, 302));
-    else event.respondWith(guest(from, url.pathname + url.search, req));
-    return;
-  }
-  if (rooted && (from === ROOT || !event.clientId)) {
-    event.respondWith(guest(ROOT, path, req));
-    return;
-  }
-  // A page of the guest's whose referrer does not say so: a stylesheet's
+  // The page's own, which the root's port does not answer for.
+  if (OWN.some((own) => url.pathname.startsWith(own))) return;
+  // An address that names no port is the guest's for a page of one of its
+  // ports, whose root-relative address it is, and else where the root's
+  // port answers for the scope. answer is the guest's response for a page
+  // of port from (null for a page that is none of the guest's), or null
+  // for a request that is the browser's own.
+  const answer = (from) => {
+    if (from !== null && from !== ROOT) {
+      // A page goes where its relative addresses resolve as the guest's.
+      return req.mode === "navigate" ? Response.redirect(`${BASE}port/${from}${url.pathname}${url.search}`, 302)
+        : guest(from, url.pathname + url.search, req);
+    }
+    if (ROOT === null || !url.pathname.startsWith(BASE)) return null;
+    return guest(ROOT, url.pathname.slice(BASE.length - 1) + url.search, req);
+  };
+  // Whose page asks, the referrer says, or else the client: a stylesheet's
   // images, or a page without referrers. Which pages are the guest's is
   // remembered, so that the others' requests are the browser's own again
   // after their first.
-  const known = event.clientId ? asked.get(event.clientId) : null;
-  if (known === null) {
-    if (rooted) event.respondWith(guest(ROOT, path, req));
-    return;
-  }
+  const known = portOf(req.referrer) ?? (event.clientId ? asked.get(event.clientId) : null);
   if (known !== undefined) {
-    event.respondWith(guest(known, known === ROOT ? path : url.pathname + url.search, req));
+    const response = answer(known);
+    if (response) event.respondWith(response);
     return;
   }
   event.respondWith((async () => {
@@ -178,8 +173,7 @@ self.addEventListener("fetch", (event) => {
     const port = client ? portOf(client.url) : null;
     if (asked.size >= 1000) asked.clear();
     asked.set(event.clientId, port);
-    if (port !== null && port !== ROOT) return guest(port, url.pathname + url.search, req);
-    return rooted ? guest(ROOT, path, req) : fetch(req);
+    return answer(port) ?? fetch(req);
   })());
 });
 
@@ -398,7 +392,7 @@ async function response(stream, port, method, page) {
     }
     if (chunked) headers.delete("content-length");
     if (code < 200 || code > 599) throw new Error(`status ${code}`);
-    const empty = method === "HEAD" || code === 204 || code === 304;
+    const empty = method === "HEAD" || code === 204 || code === 205 || code === 304;
     let parts = chunks(buf, stream, empty ? "none" : chunked ? "chunked" : length >= 0 ? "length" : "eof", length);
     // A page of the guest's has its WebSockets from the script that goes
     // first in it.
@@ -612,6 +606,17 @@ function shim(base, root, own, ports) {
     static [Symbol.hasInstance](v) {
       return v instanceof Native || Function.prototype[Symbol.hasInstance].call(this, v);
     }
+    // Those with a stream. A page that goes takes them with it, as it
+    // does the browser's own: the guest's server is not told otherwise.
+    static #live = new Set();
+    static {
+      addEventListener("pagehide", () => {
+        for (const s of [...WebSocket.#live]) {
+          if (s.#state === OPEN) s.#control(8, new Uint8Array([1001 >> 8, 1001 & 0xff]));
+          s.#finish(1001, "", true);
+        }
+      });
+    }
 
     #state = CONNECTING;
     #url;
@@ -676,6 +681,7 @@ function shim(base, root, own, ports) {
         return;
       }
       this.#port = port;
+      WebSocket.#live.add(this);
       port.onmessage = (e) => {
         try {
           this.#message(e.data);
@@ -822,7 +828,7 @@ function shim(base, root, own, ports) {
           let data;
           if (kind === 1) {
             try {
-              data = new TextDecoder("utf-8", { fatal: true }).decode(parts.length === 1 ? parts[0] : new Uint8Array(joined(parts)));
+              data = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(parts.length === 1 ? parts[0] : new Uint8Array(joined(parts)));
             } catch {
               return this.#broken(1007);
             }
@@ -836,7 +842,7 @@ function shim(base, root, own, ports) {
           const code = payload.length >= 2 ? (payload[0] << 8) | payload[1] : 1005;
           let reason = "";
           try {
-            reason = new TextDecoder("utf-8", { fatal: true }).decode(payload.subarray(2));
+            reason = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(payload.subarray(2));
           } catch {
             // Without a reason.
           }
@@ -953,6 +959,7 @@ function shim(base, root, own, ports) {
       if (this.#state === CLOSED) return;
       this.#state = CLOSED;
       clearTimeout(this.#closeTimer);
+      WebSocket.#live.delete(this);
       if (this.#port) {
         this.#port.postMessage({ type: "close" });
         this.#port.close();

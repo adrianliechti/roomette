@@ -13,11 +13,12 @@ const HEADER = 44;
 const OP_REQUEST = 1, OP_RESPONSE = 2, OP_RESET = 3, OP_SHUTDOWN = 4, OP_DATA = 5, OP_CREDIT_UPDATE = 6, OP_CREDIT_REQUEST = 7;
 const SHUT_RECEIVE = 1, SHUT_SEND = 2;
 // How much the guest may send that the host has not taken (buf_alloc).
-// The host takes everything as it comes, so this only paces the guest.
 const BUFFER = 1 << 20;
 
-// A stream: write, end and close for the host's end, and ondata, onend
-// and onerror for what the guest does with its own.
+// A stream: write, end and close for the host's end, and for what the
+// guest does with its own ondata, onend for the end of what it sends, and
+// then one of onerror, for a stream that failed, and onclose, for one that
+// the guest closed: the stream is gone.
 //
 // A stream paces neither side by itself: what the host writes waits here
 // until the guest has room, and what the guest sends is taken as it comes.
@@ -34,7 +35,7 @@ export class Stream {
       open: false, dialing: false, ending: false, shut: false, closing: false, gone: false, ended: false,
       asked: false, crediting: false, queued: false,
       manual: false, held: 0, // what the guest sent that the host's reader still has to take
-      ondata: () => {}, onend: () => {}, onerror: () => {}, onsent: () => {},
+      ondata: () => {}, onend: () => {}, onerror: () => {}, onclose: () => {}, onsent: () => {},
     });
   }
   // The host's reader has n more of the bytes that the guest sent: the
@@ -62,10 +63,14 @@ export class Stream {
     this.ending = true;
     if (this.open) this.sockets.ready(this);
   }
-  // Ends both directions, once what was written went.
+  // Ends both directions, once what was written went. Nobody reads what
+  // the guest still sends, so it is taken as it comes: a guest that waits
+  // for room to write is one that does not read what was written.
   close() {
     if (this.gone || this.closing) return;
     this.closing = true;
+    this.took(this.held);
+    this.manual = false;
     if (this.open) this.sockets.ready(this);
     else if (this.dialing) this.sockets.reset(this);
   }
@@ -143,11 +148,12 @@ export class Sockets extends Device {
     if (q === 1) this.receive();
     this.pump();
   }
-  // The driver reset the device: the streams are gone.
-  stopped() {
+  // The driver reset the device, or the guest is over: the streams are
+  // gone.
+  stopped(why = "the guest's sockets were reset") {
     for (const c of this.conns.values()) {
       c.gone = true;
-      c.onerror("the guest's sockets were reset");
+      c.onerror(why);
     }
     this.conns.clear();
     this.ctl = [];
@@ -230,15 +236,17 @@ export class Sockets extends Device {
         break;
       case OP_RESET:
         this.drop(c);
-        if (c.dialing && !c.open) c.onerror("refused");
-        else if (c.closing || c.ended) c.finish();
-        else c.onerror("reset");
+        if (c.dialing && !c.open) return c.onerror("refused");
+        if (!c.closing && !c.ended) return c.onerror("reset");
+        c.finish();
         break;
       default:
         return this.fail(c, "unknown operation " + h.op);
     }
-    // A writer that waited for the guest, or for room, has its turn again.
-    if (!c.gone && (c.out.length || c.parting())) this.ready(c);
+    // The guest closed the stream; or a writer that waited for the guest,
+    // or for room, has its turn again.
+    if (c.gone) c.onclose();
+    else if (c.out.length || c.parting()) this.ready(c);
   }
   fail(c, why) {
     this.reset(c);
