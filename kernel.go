@@ -12,7 +12,6 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/adrianliechti/roomette/internal/kernel"
 	"github.com/adrianliechti/roomette/internal/virtio"
 	"github.com/adrianliechti/roomette/vsock"
 )
@@ -218,10 +217,8 @@ type machine struct {
 	mem   ram
 	disks []*disk
 	// spin has the first CPU look for a while, where it would idle, for a
-	// request that a disk's worker is about to finish (awaitDisks), and
-	// for another CPU that is about to wake it (look, in poll).
+	// request that a disk's worker is about to finish (awaitDisks).
 	spin bool
-	look kernel.Look
 	// The virtio devices, and what wakes the idle loop for them where the
 	// kernel's memory is the kernel goroutine's alone.
 	vio      *virtio.Bus
@@ -250,11 +247,14 @@ func (m *machine) device(name string, s []uint64) {
 	}
 }
 
-// A listener waits as the kernel's CPUs wait for each other: for a
-// notification at an address of the memory.
+// A listener is the instance of a CPU, which waits as the kernel's CPUs
+// wait for each other: for a notification at a word of the memory, while
+// the word holds a value, for at most a while. It says whether a
+// notification ended the wait. Asleep runs f, in which the CPU sleeps
+// otherwise.
 type listener interface {
-	Listen(at uint64) <-chan struct{}
-	Unlisten(at uint64)
+	Sleep(at uint64, expected uint32, d time.Duration) bool
+	Asleep(f func())
 }
 
 // raise sets bits in the kernel's word of interrupts from the host, which

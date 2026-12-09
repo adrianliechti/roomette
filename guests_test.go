@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -71,9 +72,11 @@ $B ip -o -4 addr show dev eth0
 $B nslookup db
 $B nslookup store.internal | $B grep -q "Address: ` + db.IP() + `" && echo SECOND-NAME-OK
 $B nslookup web | $B grep -q "Address: ` + web.IP() + `" && echo OWN-NAME-OK
-# The other guest boots meanwhile.
-i=0; until [ "$($B nc db 5432 < /dev/null 2> /dev/null)" = DB-OK ] || [ $i -ge 300 ]; do i=$((i+1)); $B sleep 0.1; done
-echo "tcp: $($B nc db 5432 < /dev/null)"
+# The other guest boots meanwhile. Its answer is not asked for a second
+# time: the program that gave it is started anew for the next, and is not
+# there for a moment.
+i=0; until tcp=$($B nc db 5432 < /dev/null 2> /dev/null); [ "$tcp" = DB-OK ] || [ $i -ge 300 ]; do i=$((i+1)); $B sleep 0.1; done
+echo "tcp: $tcp"
 echo "tcp v6: $($B nc ` + db.IPv6() + ` 5436 < /dev/null)"
 echo "udp: $(echo datagram | $B nc -u -w 2 db 5353)"
 echo "udp v6: $(echo datagram6 | $B nc -u -w 2 ` + db.IPv6() + ` 5354)"
@@ -199,7 +202,7 @@ func TestNetworkGuestAgain(t *testing.T) {
 	serverCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	served := make(chan error, 1)
-	var serverOut bytes.Buffer
+	var serverOut liveConsole
 	go func() {
 		served <- Run(serverCtx, Config{Kernel: Bundle, Network: server, Console: &serverOut, InitFiles: map[string][]byte{
 			"etc/inittab": []byte("::sysinit:/kw/lib/sysinit\n::sysinit:/bin/sh /test\n"),
@@ -219,8 +222,10 @@ done
 			"test": []byte(`trap '/bin/busybox halt -f' EXIT
 B=/bin/busybox
 $B ip -o -4 addr show dev eth0
-i=0; until [ "$($B nc server 5432 < /dev/null 2> /dev/null)" = SERVER-OK ] || [ $i -ge 300 ]; do i=$((i+1)); $B sleep 0.1; done
-echo "server: $($B nc server 5432 < /dev/null)"
+# The answer is not asked for a second time: the server's program is started
+# anew for the next, and is not there for a moment.
+i=0; until got=$($B nc server 5432 < /dev/null 2> /dev/null); [ "$got" = SERVER-OK ] || [ $i -ge 300 ]; do i=$((i+1)); $B sleep 0.1; done
+echo "server: $got"
 # The server reaches this guest by its name, once.
 $B nc -l -p 8080 -e /bin/echo CLIENT-OK
 exec $B poweroff -f
@@ -230,9 +235,34 @@ exec $B poweroff -f
 			t.Fatalf("run %d of the client: %v\n%s", run, err, got)
 		}
 	}
+	// The client is gone as soon as it has answered, and the server says
+	// so a moment later: it runs until then.
+	reached := func() int { return strings.Count(serverOut.String(), "the client served") }
+	for until := time.Now().Add(30 * time.Second); reached() < 2 && time.Now().Before(until); {
+		time.Sleep(10 * time.Millisecond)
+	}
 	stop()
 	<-served
-	if n := strings.Count(serverOut.String(), "the client served"); n != 2 {
+	if n := reached(); n != 2 {
 		t.Fatalf("the server reached the client %d times, not with each of its runs\n%s", n, serverOut.String())
 	}
+}
+
+// A liveConsole is the output of a guest that the test reads while the guest
+// runs.
+type liveConsole struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (c *liveConsole) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.b.Write(p)
+}
+
+func (c *liveConsole) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.b.String()
 }

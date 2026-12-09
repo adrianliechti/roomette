@@ -13,6 +13,9 @@ const (
 	openDirectory = 0
 )
 
+// hostTakesSetID: not known of this host (Dir.setID).
+const hostTakesSetID = false
+
 // holdDirs: the server names files by the directories that it holds
 // (at.go).
 const holdDirs = false

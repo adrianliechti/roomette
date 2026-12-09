@@ -5,6 +5,7 @@ import (
 	"os"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -15,6 +16,10 @@ const (
 	openNoWait    = syscall.O_NONBLOCK
 	openDirectory = syscall.O_DIRECTORY | syscall.O_NONBLOCK
 )
+
+// hostTakesSetID: the host takes set-user-ID and set-group-ID from a file
+// that a process without privileges writes or truncates (Dir.setID).
+const hostTakesSetID = true
 
 // holdDirs: the server names files by the directories that it holds
 // (at.go).
@@ -126,6 +131,23 @@ const (
 	xattrReplace = unix.XATTR_REPLACE
 	noXattr      = unix.ENOATTR
 )
+
+// fsetxattr is fsetxattr(2) with its options, that an attribute is to be
+// new or to be there already: unix.Fsetxattr leaves them out on macOS.
+func fsetxattr(fd int, attr string, value []byte, flags int) error {
+	name, err := unix.BytePtrFromString(attr)
+	if err != nil {
+		return err
+	}
+	var data *byte
+	if len(value) > 0 {
+		data = &value[0]
+	}
+	if _, _, e := unix.Syscall6(unix.SYS_FSETXATTR, uintptr(fd), uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(data)), uintptr(len(value)), 0, uintptr(flags)); e != 0 {
+		return e
+	}
+	return nil
+}
 
 // macOS says when a file was made in what stat(2) has (hostAttr).
 func hostBirth(*os.File) time.Time           { return time.Time{} }

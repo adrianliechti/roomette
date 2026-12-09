@@ -23,6 +23,15 @@ import (
 // failed with ENOMEM: with 16 CPUs from about 100 pods on, with 8 at times
 // from about 500. The kernel now takes such a block outside that lock from
 // a range it empties (alloc_contig_pages()), and keeps one made ahead.
+//
+// A run in about 60 with 16 CPUs still lost a few pods. A chunk has a table
+// of the memory cgroups that own its areas, 136 KiB, which vmalloc
+// allocates: one block of 256 KiB here, which the page allocator does not
+// insist on, so that it failed within 0.1 ms while compaction was put off.
+// Such an allocation now takes a range that it empties as well. And the
+// 63rd cgroup's id needs a new node of the tree of ids, which was allocated
+// under a lock without the nodes preloaded for it, and failed while free
+// memory was under the min watermark; the tree now uses the preload.
 func TestGuestPodsUnderPageCache(t *testing.T) {
 	if testing.Short() {
 		t.Skip("guest boot")

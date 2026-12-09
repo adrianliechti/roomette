@@ -60,6 +60,15 @@ jobs:
         if: ${{ !cancelled() }}
         run: go build ./...
 
+      # The guest CPU of the browser is this code built for WebAssembly,
+      # with the files of hosts that have no translator, which no host of
+      # the matrix builds otherwise.
+      - name: Build the browser's guest CPU
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p ci-out
+          GOOS=js GOARCH=wasm go build -o ci-out/cpu.wasm ./browser/cpu
+
       # Two short guests first, which say at once whether a guest runs on
       # this host at all: an ARM64 one, and an x86-64 program, the Go
       # assembler built as a static Linux executable.

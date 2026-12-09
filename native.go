@@ -747,6 +747,15 @@ func newTier(ram []byte, clock func() uint64, others *siblings) (*native, error)
 // translated: unless ROOMETTE_NATIVE_SHARE is 0.
 func shareCode() bool { return os.Getenv("ROOMETTE_NATIVE_SHARE") != "0" }
 
+// trim gives back the memory of the translators' tables, for a CPU that is
+// idle (vcpu.idle).
+func (n *native) trim() {
+	if n.fast != nil {
+		n.fast.Trim()
+	}
+	n.x86.Trim()
+}
+
 func (n *native) close() {
 	if n.timed {
 		reportX64(n.x86.Translated())

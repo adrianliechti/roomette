@@ -18,3 +18,10 @@ func PreferHuge(b []byte) {
 		unix.Madvise(b, unix.MADV_HUGEPAGE)
 	}
 }
+
+// avoidHuge has the system back b with small pages only.
+func avoidHuge(b []byte) {
+	if b = pages(b); len(b) > 0 {
+		unix.Madvise(b, unix.MADV_NOHUGEPAGE)
+	}
+}

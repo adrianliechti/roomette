@@ -392,7 +392,7 @@ func TestPollClockAtAddressZero(t *testing.T) {
 		if tc.n == 1 {
 			m.mem.WriteUint64Le(24, 0)
 		}
-		if status := m.poll(t.Context(), nil, 0, event, tc.n, count); status != 0 || binary.LittleEndian.Uint32(m.mem[count:]) != 1 || binary.LittleEndian.Uint64(m.mem[event:]) != tc.want {
+		if status := m.poll(t.Context(), nil, false, func() {}, 0, event, tc.n, count); status != 0 || binary.LittleEndian.Uint32(m.mem[count:]) != 1 || binary.LittleEndian.Uint64(m.mem[event:]) != tc.want {
 			t.Fatalf("%d subscriptions: status %d, event %x", tc.n, status, m.mem[event:count+4])
 		}
 	}

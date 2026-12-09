@@ -35,8 +35,14 @@ func (m *machine) awaitDisks() {
 // poll_oneoff is the kernel idle loop. A device interrupt wakes it even
 // when the requested clock timeout has not expired, a finished disk request
 // among them, and so does, with idle, another CPU's interrupt for the one
-// that is idle: what it notifies the kernel's word of interrupts of.
-func (m *machine) poll(ctx context.Context, idle listener, subs, events, n, count uint64) uint32 {
+// that is idle: with several CPUs, devices and CPUs alike set a bit in the
+// first CPU's word of interrupts and notify it. With one, a device wakes it
+// by m.vioWake, of a kernel for several CPUs too.
+//
+// A single CPU does what it does when it is idle (trim) as it sleeps there,
+// and every idleAfter that it sleeps: with several, their waits do it
+// (kernel.Instance.WhenIdle).
+func (m *machine) poll(ctx context.Context, cpu listener, several bool, trim func(), subs, events, n, count uint64) uint32 {
 	if n == 0 {
 		return wasiInvalid
 	}
@@ -74,48 +80,49 @@ func (m *machine) poll(ctx context.Context, idle listener, subs, events, n, coun
 		return 0
 	}
 	if shortest > 0 {
-		var wake <-chan struct{}
-		var start time.Time
-		if idle != nil {
-			wake = idle.Listen(m.irq)
-			defer idle.Unlisten(m.irq)
-			if m.pending() {
+		if several {
+			// Until another CPU or a device sets a bit in the word, which
+			// it then notifies, or until the timer. The wait looks for
+			// that first where the host has a processor to spare, as the
+			// other CPUs' waits do (kernel.Look).
+			if m.pending() || cpu.Sleep(m.irq, 0, shortest) {
 				return 0
 			}
-		}
-		waited := func(found bool) {
-			if !start.IsZero() {
-				m.look.Waited(time.Since(start), found)
+		} else {
+			trim()
+			t := time.NewTimer(shortest)
+			defer t.Stop()
+			var again <-chan time.Time
+			if shortest > idleAfter {
+				ti := time.NewTicker(idleAfter)
+				defer ti.Stop()
+				again = ti.C
 			}
-		}
-		// Another CPU may be about to wake this one: look for that first,
-		// as the others do (kernel.Look). It sets the word before it
-		// notifies, so the word is what to look at: to sleep between the
-		// two would be to sleep for nothing.
-		if idle != nil && m.spin {
-			start = time.Now()
-			for look := min(m.look.For(), shortest); len(m.vioWake) == 0 && time.Since(start) < look; {
-				if m.pending() {
-					waited(true)
-					return 0
+			woken := false
+			sleep := func() {
+				for {
+					select {
+					case <-ctx.Done():
+						runtime.Goexit()
+					case <-m.vioWake:
+						woken = true
+						return
+					case <-again:
+						trim()
+					case <-t.C:
+						return
+					}
 				}
 			}
-			shortest -= time.Since(start)
-		}
-		t := time.NewTimer(shortest)
-		defer t.Stop()
-		select {
-		case <-ctx.Done():
-			runtime.Goexit()
-		case <-m.vioWake:
-			waited(true)
-			m.pollVirtio()
-			return 0
-		case <-wake:
-			waited(true)
-			return 0
-		case <-t.C:
-			waited(false)
+			if cpu != nil {
+				cpu.Asleep(sleep)
+			} else {
+				sleep()
+			}
+			if woken {
+				m.pollVirtio()
+				return 0
+			}
 		}
 	}
 	if clock != nil {

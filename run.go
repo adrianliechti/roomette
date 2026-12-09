@@ -13,6 +13,7 @@ import (
 	"maps"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -171,14 +172,43 @@ type vcpu struct {
 	// does when the first of them does.
 	ran       bool
 	firstUser func()
+	// What idle needs: how many times the CPU entered user code, and how
+	// many when it last looked, since when that is, and whether it gave
+	// back the memory of its translators' tables since.
+	entered, seen uint64
+	quiet         time.Time
+	trimmed       bool
 }
 
 // userCode is where the CPU runs user code. The kernel has set up its
 // devices by then.
 func (v *vcpu) userCode() {
+	v.entered++
 	if !v.ran {
 		v.ran = true
 		v.firstUser()
+	}
+}
+
+// idleAfter is how long a CPU runs no user code before it gives back the
+// memory of its translators' tables (idle): as long as Linux waits before
+// it reports the pages that it freed (balloon.go).
+const idleAfter = 2 * time.Second
+
+// idle gives back the memory of the CPU's translators' tables once it has
+// run no user code for idleAfter: what the address spaces that ran on it
+// used of them, which with many programs that come and go grows to most of
+// them, megabytes each. It runs whenever the CPU goes to sleep, and every
+// idleAfter that it sleeps (kernel.Instance.WhenIdle). A CPU that is busy
+// keeps the tables, and one that was idle looks up what it runs again, as
+// after a switch to an address space that it had not kept.
+func (v *vcpu) idle() {
+	switch {
+	case v.entered != v.seen:
+		v.seen, v.quiet, v.trimmed = v.entered, time.Now(), false
+	case !v.trimmed && time.Since(v.quiet) >= idleAfter:
+		v.trimmed = true
+		v.tier.trim()
 	}
 }
 
@@ -338,8 +368,9 @@ func Run(parent context.Context, c Config) error {
 		return err
 	}
 	// A disk's worker and the first CPU look for each other's work for a
-	// while before they sleep, where the host has processors to spare, and
-	// so does a CPU for another one that is about to wake it.
+	// while before they sleep, where the host has processors to spare. A
+	// CPU that waits for another looks for it while the host has one to
+	// spare at the time (kernel.Look).
 	m.spin = runtime.GOMAXPROCS(0) > cpus+1
 	for _, d := range disks {
 		d.spin = m.spin
@@ -476,7 +507,14 @@ func Run(parent context.Context, c Config) error {
 		}
 	}()
 	// The guest's first program: its console's input may go to it now.
-	firstUser := sync.OnceFunc(cons.begin)
+	// What compiling the kernel took of the Go heap is garbage by then,
+	// tens of megabytes that would stay with the process until the heap
+	// grew enough for the next collection: it goes back to the host,
+	// beside the program.
+	firstUser := sync.OnceFunc(func() {
+		cons.begin()
+		go debug.FreeOSMemory()
+	})
 	newCPU := func(id int) (*vcpu, error) {
 		tier, err := newTier(mem, m.monotonic, others)
 		if err != nil {
@@ -578,6 +616,7 @@ func Run(parent context.Context, c Config) error {
 			v.tier.close()
 			return noMemory
 		}
+		v.inst.WhenIdle(idleAfter, v.idle)
 		task := v.inst.NewTask()
 		if err := task.Go(entry, idle); err != nil {
 			v.tier.close()
@@ -733,12 +772,8 @@ func Run(parent context.Context, c Config) error {
 		}
 		switch name {
 		case "poll_oneoff":
-			var idle listener
 			return adapt(ft, func(s []uint64) {
-				if smp && idle == nil {
-					idle = v.inst
-				}
-				s[0] = uint64(m.poll(ctx, idle, s[0], s[1], s[2], s[3]))
+				s[0] = uint64(m.poll(ctx, v.inst, cpus > 1, v.idle, s[0], s[1], s[2], s[3]))
 			})
 		case "sched_yield":
 			return adapt(ft, func(s []uint64) {
@@ -835,12 +870,13 @@ func Run(parent context.Context, c Config) error {
 	// comes between the parts of one, as long as the host changes the
 	// kernel's memory only from the kernel's own goroutine.
 	inst, err := kernel.Instantiate(mod, kernel.Options{Memory: mem, Import: resolver(imports(first), timed), Hooks: hooks,
-		Alone: cpus == 1, Detached: cpus > 1, Done: ctx.Done(), Look: m.spin})
+		Alone: cpus == 1, Detached: cpus > 1, Done: ctx.Done()})
 	if err != nil {
 		return fmt.Errorf("compile guest kernel: %w", err)
 	}
 	defer inst.Close()
 	first.inst = inst
+	inst.WhenIdle(idleAfter, first.idle)
 	start, ok1 := inst.Func("_start")
 	fork, ok2 := inst.Func("ret_from_fork")
 	irq, ok3 := inst.Global("wasm_host_irqs")

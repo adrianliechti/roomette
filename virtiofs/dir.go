@@ -64,6 +64,9 @@ type Dir struct {
 	// marks is what the guest gave files that the host's cannot hold.
 	mu    sync.RWMutex
 	marks map[string]mark
+	// setIDs says that a file of the directory had set-user-ID or
+	// set-group-ID when the guest last heard of it (setID).
+	setIDs atomic.Bool
 }
 
 // A mark is what the host does not keep of a file: an owner that is not
@@ -167,6 +170,9 @@ func (d *Dir) attr(name string, fi fs.FileInfo, k keep) Attr {
 	if a.Ctime.IsZero() {
 		a.Ctime = a.Mtime
 	}
+	if hostTakesSetID && a.Mode&0o6000 != 0 && a.Mode&ModeType == ModeRegular && !d.setIDs.Load() {
+		d.setIDs.Store(true)
+	}
 	if m, ok := d.mark(name); ok {
 		if m.owned {
 			a.UID, a.GID = m.owner.UID, m.owner.GID
@@ -180,6 +186,37 @@ func (d *Dir) attr(name string, fi fs.FileInfo, k keep) Attr {
 		}
 	}
 	return a
+}
+
+// setID is the mode of a regular file that has set-user-ID or
+// set-group-ID, and 0 of any other, before this process writes or truncates
+// the file: the host takes the two from a file that a process without
+// privileges changes, whoever changes it in the guest. Which of the guest's
+// programs loses them is for the guest's kernel to say, and it has the
+// server take them where one does (request.kill): what the host took
+// besides, the file gets back afterwards (kept). A guest hears of a file's
+// mode before it changes the file, so a Dir that has reported no such file
+// has none to look for.
+func (d *Dir) setID(stat func() (fs.FileInfo, error)) fs.FileMode {
+	if !hostTakesSetID || !d.setIDs.Load() {
+		return 0
+	}
+	fi, err := stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode()&(fs.ModeSetuid|fs.ModeSetgid) == 0 {
+		return 0
+	}
+	return fi.Mode()
+}
+
+// kept gives an open file the mode back that setID found before a change,
+// if the change took of it.
+func kept(f *os.File, mode fs.FileMode) {
+	if mode == 0 {
+		return
+	}
+	if fi, err := f.Stat(); err == nil && fi.Mode() != mode {
+		f.Chmod(mode)
+	}
 }
 
 func (d *Dir) mark(name string) (mark, bool) {
@@ -424,6 +461,10 @@ func (d *Dir) openAt(a at, flags OpenFlags) (File, error) {
 		return nil, ENOENT
 	}
 	r, name := d.in(a)
+	var mode fs.FileMode
+	if flags&Truncate != 0 {
+		mode = d.setID(func() (fs.FileInfo, error) { return r.Lstat(name) })
+	}
 	f, err := r.OpenFile(name, hostFlags(flags), 0)
 	if err != nil {
 		return nil, err
@@ -434,6 +475,7 @@ func (d *Dir) openAt(a at, flags OpenFlags) (File, error) {
 		f.Close()
 		return nil, ESTALE
 	}
+	kept(f, mode)
 	return d.opened(a, f, flags), nil
 }
 
@@ -640,7 +682,7 @@ func (d *Dir) setAttrAt(a at, file File, set SetAttr) error {
 		if f, ok := file.(interface{ Truncate(int64) error }); ok {
 			err = f.Truncate(int64(*set.Size))
 		} else if a.path != "" {
-			err = truncate(r, name, int64(*set.Size))
+			err = d.truncate(r, name, int64(*set.Size))
 		}
 		if err != nil {
 			return err
@@ -732,13 +774,16 @@ func (d *Dir) owner(a at) Owner {
 }
 
 // truncate truncates the file of a name in a directory.
-func truncate(r *os.Root, name string, size int64) error {
+func (d *Dir) truncate(r *os.Root, name string, size int64) error {
 	f, err := r.OpenFile(name, os.O_WRONLY|openNoWait, 0)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	return f.Truncate(size)
+	mode := d.setID(f.Stat)
+	err = f.Truncate(size)
+	kept(f, mode)
+	return err
 }
 
 func (d *Dir) StatFS() (StatFS, error) { return hostStatFS(d.root.Name()) }
@@ -759,10 +804,17 @@ type dirFile struct {
 
 func (f *dirFile) ReadAt(p []byte, offset int64) (int, error) { return f.f.ReadAt(p, offset) }
 
-func (f *dirFile) WriteAt(p []byte, offset int64) (int, error) { return f.f.WriteAt(p, offset) }
+func (f *dirFile) WriteAt(p []byte, offset int64) (int, error) {
+	mode := f.d.setID(f.f.Stat)
+	n, err := f.f.WriteAt(p, offset)
+	kept(f.f, mode)
+	return n, err
+}
 
 // Append writes p at the file's end, wherever the host has it by now.
 func (f *dirFile) Append(p []byte) (int, error) {
+	mode := f.d.setID(f.f.Stat)
+	defer kept(f.f, mode)
 	if f.end != nil {
 		return f.end.Write(p)
 	}
@@ -823,7 +875,12 @@ func (f *dirFile) Link(name string) error {
 	return nil
 }
 
-func (f *dirFile) Truncate(size int64) error { return f.f.Truncate(size) }
+func (f *dirFile) Truncate(size int64) error {
+	mode := f.d.setID(f.f.Stat)
+	err := f.f.Truncate(size)
+	kept(f.f, mode)
+	return err
+}
 
 func (f *dirFile) Chmod(mode fs.FileMode) error { return f.f.Chmod(mode) }
 

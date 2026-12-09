@@ -15,6 +15,7 @@ type Stats struct {
 	Finds, Compares      uint64
 	Flushes, FullFlushes uint64
 	Switches, Kept       uint64            // switches to another address space, and of them those to one whose entries were kept
+	Trims                uint64            // times the tables' memory went back to the host (CPU.Trim)
 	Turns                uint64            // accesses left to the interpreter because two pages took turns at one place of the table
 	Straddles            uint64            // accesses that reach into two pages, left to the interpreter but for Spans
 	Spans                uint64            // of those, the ones that the engine made itself (span)

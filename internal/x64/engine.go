@@ -314,6 +314,7 @@ func (e *engine) close() {
 	if e.Code != nil {
 		e.Code.close()
 	}
+	e.free()
 }
 
 // space says which address space the task that runs next has: the tables

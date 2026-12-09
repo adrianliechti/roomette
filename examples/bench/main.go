@@ -99,6 +99,18 @@ var workloads = []workload{
 	{"smp", "4x pipe", 1024, `for j in 1 2 3 4; do ($B dd if=/dev/zero bs=64k count=4096 status=none | $B cat > /dev/null) & done; wait`},
 	{"smp", "4x fault x33k", 512, `for j in 1 2 3 4; do $B dd if=/dev/zero of=/dev/null bs=128M count=1 status=none & done; wait`},
 	{"smp", "4x tmpfs", 512, `for j in 1 2 3 4; do ($B dd if=/dev/zero of=/tmp/f$j bs=1M count=128 status=none; $B cat /tmp/f$j > /dev/null; $B rm /tmp/f$j) & done; wait`},
+	// The two programs of ping-pong on two CPUs, each held to its own by
+	// a cpuset: each turn hands over to the other CPU, which sleeps until
+	// it is woken, or looks for the turn while the host has a processor to
+	// spare.
+	{"smp", "2-CPU ping-pong x20k", 0, `($B mountpoint -q /sys || $B mount -t sysfs sys /sys
+		$B mountpoint -q /sys/fs/cgroup || $B mount -t cgroup2 cgroup /sys/fs/cgroup
+		echo +cpuset > /sys/fs/cgroup/cgroup.subtree_control
+		for c in 0 1; do $B mkdir /sys/fs/cgroup/on$c; echo $c > /sys/fs/cgroup/on$c/cpuset.cpus; done
+		$B mkfifo /tmp/a /tmp/b
+		$B sh -c 'echo $$ > /sys/fs/cgroup/on1/cgroup.procs; exec 3</tmp/a 4>/tmp/b; while read -r x <&3; do echo $x >&4; done' &
+		$B sh -c 'echo $$ > /sys/fs/cgroup/on0/cgroup.procs; exec 5>/tmp/a 6</tmp/b; i=0; while [ $i -lt 20000 ]; do echo $i >&5; read -r x <&6; i=$((i+1)); done'
+		wait; $B rm /tmp/a /tmp/b; $B rmdir /sys/fs/cgroup/on0 /sys/fs/cgroup/on1)`},
 
 	// Pods as a container runtime makes them: each a cgroup with the
 	// memory and pids controllers, which holds a process in mount and
@@ -150,11 +162,14 @@ var workloads = []workload{
 	{"rng", "urandom", 256, `$B dd if=/dev/urandom of=/dev/null bs=1M count=256 status=none`},
 	{"rng", "hwrng", 4, `[ -e /dev/hwrng ] && $B dd if=/dev/hwrng of=/dev/null bs=4k count=1024 status=none || echo "no /dev/hwrng"`},
 
-	// The host's memory: after a boot, with a gibibyte in the page cache,
-	// and after a gibibyte that the guest freed. The disk stays open from
-	// the second on: the kernel drops the pages of a disk that no program
-	// has open.
+	// The host's memory: after a boot, after many programs, with a gibibyte
+	// in the page cache, and after a gibibyte that the guest freed. The
+	// disk stays open from the third on: the kernel drops the pages of a
+	// disk that no program has open.
 	{"reclaim", "rss boot", 0, `host rss`},
+	// Many programs that come and go, and then a while with none: what
+	// the translators keep of the address spaces that ran goes back.
+	{"reclaim", "programs x2000, idle", 0, `i=0; while [ $i -lt 2000 ]; do $B true; i=$((i+1)); done; $B sleep 4; host rss`},
 	{"reclaim", "page cache 1 GiB", 1024, `exec 9< /dev/vda; $B dd if=/dev/vda of=/dev/null bs=1M count=1024 status=none; host rss`},
 	{"reclaim", "tmpfs 1 GiB freed", 0, `$B dd if=/dev/zero of=/tmp/r bs=1M count=1024 status=none; $B rm /tmp/r; $B sleep 4; host rss`},
 }

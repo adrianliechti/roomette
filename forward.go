@@ -46,6 +46,9 @@ const (
 	copyBuffer = 64 << 10
 )
 
+// forwardDial opens the guest's connections to the host's network.
+var forwardDial = net.Dialer{Timeout: forwardTimeout}
+
 var copyBuffers = sync.Pool{New: func() any { b := make([]byte, copyBuffer); return &b }}
 
 // forwardTCP makes a connection of the guest to an address one of this
@@ -58,6 +61,7 @@ func (l *lan) forwardTCP(loopback map[tcpip.Address][]string) *tcp.Forwarder {
 	const inFlight = 128 // connections that the guest has opening at once
 	return tcp.NewForwarder(l.stack, 0, inFlight, func(r *tcp.ForwarderRequest) {
 		id := r.ID()
+		dial := &forwardDial
 		to := loopback[id.LocalAddress]
 		if to == nil {
 			if !reachable(id.LocalAddress) {
@@ -65,7 +69,7 @@ func (l *lan) forwardTCP(loopback map[tcpip.Address][]string) *tcp.Forwarder {
 				return
 			}
 			to = []string{id.LocalAddress.String()}
-		} else if l.mirrored(id.RemoteAddress, false, id.LocalPort) {
+		} else if dial = &toLoopback; l.mirrored(id.RemoteAddress, false, id.LocalPort) {
 			// The port on the host's loopback is the guest's own
 			// (Config.Loopback), and nothing in the guest has it now.
 			r.Complete(true)
@@ -74,7 +78,7 @@ func (l *lan) forwardTCP(loopback map[tcpip.Address][]string) *tcp.Forwarder {
 		var outbound net.Conn
 		var err error
 		for _, ip := range to {
-			if outbound, err = net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(int(id.LocalPort))), forwardTimeout); err == nil {
+			if outbound, err = dial.Dial("tcp", net.JoinHostPort(ip, strconv.Itoa(int(id.LocalPort)))); err == nil {
 				break
 			}
 		}
@@ -114,6 +118,7 @@ func (l *lan) forwardUDP(loopback map[tcpip.Address]tcpip.Address) func(stack.Tr
 		if err != nil {
 			return false // refused: the stack answers that the port is unreachable
 		}
+		hearRefusals(host)
 		var wq waiter.Queue
 		ep, e := r.CreateEndpoint(&wq)
 		if e != nil {

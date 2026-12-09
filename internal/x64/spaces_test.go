@@ -105,6 +105,31 @@ func TestEngineAddressSpaces(t *testing.T) {
 			t.Errorf("%#x ran code that it knew from before a flush of everything", pgd)
 		}
 	}
+
+	// A trim gives the memory of every table back, and forgets every
+	// address space too: each runs as before.
+	in(pgdB, 0, 0)
+	in(pgdA, 0, 0)
+	slots := e.st.slot
+	c.Trim()
+	if e.stats.Trims != 1 || e.st.slot != slots || len(e.tlbUsed.at)+len(e.jcUsed.at)+len(e.xUsed.at) != 0 {
+		t.Errorf("after a trim: %d trims, slots kept %v, %d entries in use", e.stats.Trims, e.st.slot == slots, len(e.tlbUsed.at)+len(e.jcUsed.at)+len(e.xUsed.at))
+	}
+	for _, k := range e.kept {
+		if k.t != nil && (k.pgd != noPage || len(k.t.tlbUsed.at)+len(k.t.jcUsed.at)+len(k.t.xUsed.at) != 0) {
+			t.Errorf("tables of an address space kept after a trim")
+		}
+	}
+	for _, want := range []struct{ pgd, rax uint64 }{{pgdB, 21}, {pgdA, 30}, {pgdB, 21}} {
+		finds := e.stats.Finds
+		if rax := in(want.pgd, 0, 0); rax != want.rax {
+			t.Errorf("rax %d in %#x after a trim, want %d", rax, want.pgd, want.rax)
+		}
+		if want.pgd == pgdA && e.stats.Finds == finds {
+			t.Errorf("%#x ran code that it knew from before a trim", want.pgd)
+		}
+	}
+	c.Close()
 }
 
 // Two programs that take turns, as a database server and its clients do on

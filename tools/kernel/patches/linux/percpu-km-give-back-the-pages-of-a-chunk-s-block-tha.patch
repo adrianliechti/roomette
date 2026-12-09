@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Wed, 9 Dec 2026 16:00:00 +0000
+Subject: [PATCH] percpu-km: give back the pages of a chunk's block that lie
+ past the chunk
+
+A percpu-km chunk is every CPU's unit in one block of contiguous
+pages, and the block is a power of two of pages: alloc_pages() makes
+no other, and alloc_contig_pages() was asked for the same. A unit is
+17 pages here, so a chunk of 16 CPUs is 272 pages in a block of 512,
+one of 8 CPUs 136 in 256, one of a single CPU 17 in 32. percpu-km
+says so at boot ("wasting 240 pages per chunk"), and /proc/meminfo's
+Percpu counts the chunk alone.
+
+Split the block that alloc_pages() made, and free the pages past the
+chunk. A chunk's pages are then single pages whichever way its block
+was made: freeing them is one loop, and a chunk no longer records
+where its block came from.
+
+600 pods on 16 CPUs take 47 chunks: 44 MiB that nothing used.
+
+diff --git a/mm/percpu-internal.h b/mm/percpu-internal.h
+--- a/mm/percpu-internal.h
++++ b/mm/percpu-internal.h
+@@ -71,10 +71,6 @@ struct pcpu_chunk {
+ 	bool			immutable;	/* no [de]population allowed */
+ 	bool			isolated;	/* isolated from active chunk
+ 						   slots */
+-#if defined(CONFIG_NEED_PER_CPU_KM) && defined(CONFIG_SMP) && \
+-	defined(CONFIG_CONTIG_ALLOC)
+-	bool			contig_pages;	/* from alloc_contig_pages() */
+-#endif
+ 	int			start_offset;	/* the overlap with the previous
+ 						   region to have a page aligned
+ 						   base_addr */
+diff --git a/mm/percpu-km.c b/mm/percpu-km.c
+--- a/mm/percpu-km.c
++++ b/mm/percpu-km.c
+@@ -20,10 +20,10 @@
+  *   @cpu_distance_fn should be NULL or report all CPUs to be nearer
+  *   than or at LOCAL_DISTANCE.
+  *
+- * - It's best if the chunk size is power of two multiple of
+- *   PAGE_SIZE.  Because each chunk is allocated as a contiguous
+- *   kernel memory block using alloc_pages(), memory will be wasted if
+- *   chunk size is not aligned.  percpu-km code will whine about it.
++ * - The chunk size need not be a power of two multiple of PAGE_SIZE.
++ *   Each chunk is allocated as a contiguous kernel memory block of such
++ *   a size, and the pages of the block that lie past the chunk are given
++ *   back.
+  */
+ 
+ #if defined(CONFIG_SMP) && defined(CONFIG_NEED_PER_CPU_PAGE_FIRST_CHUNK)
+@@ -63,8 +63,7 @@ enum pcpu_km_from {
+  * @nowait: the caller may hold a locked folio in the range, so migration must
+  * not wait for one (PF_MEMALLOC, as in direct compaction)
+  */
+-static struct page *pcpu_km_alloc_contig(struct pcpu_chunk *chunk, int order,
+-					 bool nowait)
++static struct page *pcpu_km_alloc_contig(int order, bool nowait)
+ {
+ 	unsigned int noreclaim = 0;
+ 	struct page *pages;
+@@ -75,37 +74,29 @@ static struct page *pcpu_km_alloc_contig(struct pcpu_chunk *chunk, int order,
+ 				   numa_mem_id(), NULL);
+ 	if (nowait)
+ 		memalloc_noreclaim_restore(noreclaim);
+-	if (pages)
+-		chunk->contig_pages = true;
+ 	return pages;
+ }
+-
+-static void pcpu_km_free_pages(struct pcpu_chunk *chunk, struct page *pages,
+-			       int order)
+-{
+-	if (chunk->contig_pages)
+-		free_contig_range(page_to_pfn(pages), 1UL << order);
+-	else
+-		__free_pages(pages, order);
+-}
+ #else
+-static struct page *pcpu_km_alloc_contig(struct pcpu_chunk *chunk, int order,
+-					 bool nowait)
++static struct page *pcpu_km_alloc_contig(int order, bool nowait)
+ {
+ 	return NULL;
+ }
++#endif
+ 
+-static void pcpu_km_free_pages(struct pcpu_chunk *chunk, struct page *pages,
+-			       int order)
++/* a chunk's pages are single pages, whichever way its block was made */
++static void pcpu_km_free_pages(struct page *pages, int nr_pages)
+ {
+-	__free_pages(pages, order);
++	int i;
++
++	for (i = 0; i < nr_pages; i++)
++		__free_page(pages + i);
+ }
+-#endif
+ 
+ static struct pcpu_chunk *__pcpu_create_chunk(gfp_t gfp,
+ 					      enum pcpu_km_from from)
+ {
+ 	const int nr_pages = pcpu_group_sizes[0] >> PAGE_SHIFT;
++	const int order = order_base_2(nr_pages);
+ 	struct pcpu_chunk *chunk;
+ 	struct page *pages;
+ 	unsigned long flags;
+@@ -115,16 +106,26 @@ static struct pcpu_chunk *__pcpu_create_chunk(gfp_t gfp,
+ 	if (!chunk)
+ 		return NULL;
+ 
+-	if (from == PCPU_KM_FREE_LISTS)
+-		pages = alloc_pages(gfp, order_base_2(nr_pages));
+-	else
+-		pages = pcpu_km_alloc_contig(chunk, order_base_2(nr_pages),
++	if (from == PCPU_KM_FREE_LISTS) {
++		pages = alloc_pages(gfp, order);
++		if (pages)
++			split_page(pages, order);
++	} else {
++		pages = pcpu_km_alloc_contig(order,
+ 					     from == PCPU_KM_RANGE_NOWAIT);
++	}
+ 	if (!pages) {
+ 		pcpu_free_chunk(chunk);
+ 		return NULL;
+ 	}
+ 
++	/*
++	 * The block is a power of two of pages and the chunk every CPU's
++	 * unit: 272 pages of 512 with 16 CPUs of 17-page units. Give the rest
++	 * back.
++	 */
++	pcpu_km_free_pages(pages + nr_pages, (1 << order) - nr_pages);
++
+ 	for (i = 0; i < nr_pages; i++)
+ 		pcpu_set_page_chunk(pages + i, chunk);
+ 
+@@ -163,7 +164,7 @@ static void pcpu_destroy_chunk(struct pcpu_chunk *chunk)
+ 		/* clear chunk info from each page before free them */
+ 		for (i = 0; i < nr_pages; i++)
+ 			pcpu_set_page_chunk(pages + i, NULL);
+-		pcpu_km_free_pages(chunk, chunk->data, order_base_2(nr_pages));
++		pcpu_km_free_pages(chunk->data, nr_pages);
+ 	}
+ 	pcpu_free_chunk(chunk);
+ }
+@@ -175,21 +176,12 @@ static struct page *pcpu_addr_to_page(void *addr)
+ 
+ static int __init pcpu_verify_alloc_info(const struct pcpu_alloc_info *ai)
+ {
+-	size_t nr_pages, alloc_pages;
+-
+ 	/* all units must be in a single group */
+ 	if (ai->nr_groups != 1) {
+ 		pr_crit("can't handle more than one group\n");
+ 		return -EINVAL;
+ 	}
+ 
+-	nr_pages = (ai->groups[0].nr_units * ai->unit_size) >> PAGE_SHIFT;
+-	alloc_pages = roundup_pow_of_two(nr_pages);
+-
+-	if (alloc_pages > nr_pages)
+-		pr_warn("wasting %zu pages per chunk\n",
+-			alloc_pages - nr_pages);
+-
+ 	return 0;
+ }
+ 

@@ -15,7 +15,8 @@ func fallbackExpected(w, fpcr uint32) bool {
 
 // TestFPCRWithoutHostAFP runs a guest that sets AH and NEP, as on a
 // processor with FEAT_AFP and as on one without it: there MSR FPCR and what
-// follows it are the interpreter's, and FPCR keeps the guest's bits.
+// follows it are the interpreter's, and FPCR keeps the guest's bits. Only a
+// processor that has FEAT_AFP runs translated code with the two.
 func TestFPCRWithoutHostAFP(t *testing.T) {
 	saved := hostHas
 	defer func() { hostHas = saved }()
@@ -30,6 +31,9 @@ func TestFPCRWithoutHostAFP(t *testing.T) {
 		svc,
 	}
 	for _, afp := range []bool{true, false} {
+		if afp && saved.fp&IsaAFP == 0 {
+			continue
+		}
 		hostHas.fp = saved.fp &^ IsaAFP
 		if afp {
 			hostHas.fp = saved.fp | IsaAFP

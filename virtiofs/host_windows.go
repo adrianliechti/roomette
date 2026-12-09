@@ -17,6 +17,10 @@ const (
 	openDirectory = 0
 )
 
+// hostTakesSetID: the modes are the Dir's own to keep here, and a write
+// takes nothing of them (Dir.setID).
+const hostTakesSetID = false
+
 // holdDirs: the server names files by the directories that it holds
 // (at.go). Not on Windows, which renames no directory that has something
 // open below it: the host's renames, and the guest's, would fail.

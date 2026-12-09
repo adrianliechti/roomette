@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
+	"time"
 	"unsafe"
 
 	"github.com/adrianliechti/roomette/internal/host"
@@ -50,10 +52,6 @@ type Options struct {
 	// Done, when it is closed, ends the goroutine of an instance that
 	// waits for another (memory.atomic.wait).
 	Done <-chan struct{}
-	// Look has an instance that waits for another look for the
-	// notification before its goroutine sleeps (Look). It is for a host
-	// with processors to spare.
-	Look bool
 }
 
 // A HookFunc is the host's side of a hook. With CanReturn it may answer for
@@ -94,6 +92,9 @@ type Instance struct {
 	detached bool
 	alone    bool // no Clone: the code's atomic accesses are plain ones
 	done     <-chan struct{}
+	// What runs once a wait has slept for idleAfter (WhenIdle).
+	idle      func()
+	idleAfter time.Duration
 }
 
 // A Task is a thread of control in an instance, with a stack of its own.
@@ -144,8 +145,13 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	if p := hostProblem(); p != "" {
 		return nil, errors.New("kernel: " + p)
 	}
+	w := &waiters{procs: int32(runtime.GOMAXPROCS(0))}
+	w.c = &w.own
+	if o.Done != nil {
+		w.c = &process
+	}
 	inst := &Instance{Module: m, mem: o.Memory, stack: o.StackSize, alone: o.Alone, detached: o.Detached, done: o.Done,
-		waiters: &waiters{look: o.Look}, waiter: newWaiter(), dropped: make([]bool, len(m.Datas))}
+		waiters: w, waiter: w.newWaiter(), dropped: make([]bool, len(m.Datas))}
 	if inst.stack == 0 {
 		inst.stack = 512 << 10
 	} else if inst.stack < 0 {
@@ -238,6 +244,10 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	}
 	if err := inst.begin(); err != nil {
 		return nil, err
+	}
+	w.join()
+	if o.Done != nil {
+		go w.end(o.Done)
 	}
 	return inst, nil
 }

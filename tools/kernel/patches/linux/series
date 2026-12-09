@@ -33,3 +33,6 @@ wasm-an-x86-64-task-s-segfault-line-names-its-ip-and.patch
 wasm-expedite-RCU-s-grace-periods-once-the-machine-g.patch
 sched-a-new-process-begins-on-its-parent-s-CPU-where.patch
 wasm-yield-to-the-host-from-cond_resched-every-20-ms.patch
+mm-with-a-flat-vmalloc-a-large-kmalloc-empties-a-ran.patch
+percpu-km-give-back-the-pages-of-a-chunk-s-block-tha.patch
+radix-tree-a-task-that-only-disabled-bottom-halves-u.patch
