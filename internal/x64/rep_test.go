@@ -3,6 +3,7 @@
 package x64
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand/v2"
 	"testing"
@@ -12,6 +13,25 @@ import (
 var repOps = [][]byte{
 	{0xf3, 0xaa}, {0x66, 0xf3, 0xab}, {0xf3, 0xab}, {0xf3, 0x48, 0xab}, // STOS
 	{0xf3, 0xa4}, {0x66, 0xf3, 0xa5}, {0xf3, 0xa5}, {0xf3, 0x48, 0xa5}, // MOVS
+}
+
+func TestSharedSTOSWidths(t *testing.T) {
+	const value = 0x8877665544332211
+	var word [8]byte
+	le.PutUint64(word[:], value)
+	for _, n := range []int{1, 2, 4, 8} {
+		for off := range 64 {
+			for count := range 70 {
+				got := bytes.Repeat([]byte{0xcc}, off+count*n+16)
+				want := bytes.Clone(got)
+				copy(want[off:], bytes.Repeat(word[:n], count))
+				sharedSTOS(got[off:off+count*n], value, n)
+				if !bytes.Equal(got, want) {
+					t.Fatalf("width %d, offset %d, count %d: incorrect fill or changed guard bytes", n, off, count)
+				}
+			}
+		}
+	}
 }
 
 // repPair is an interpreter and a processor that translates, with the

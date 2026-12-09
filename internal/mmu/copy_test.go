@@ -39,6 +39,18 @@ func TestCopy(t *testing.T) {
 	}
 }
 
+// A partial vector may end exactly at the end of either allocation.
+func TestCopyAtAllocationEnd(t *testing.T) {
+	src := bytes.Repeat([]byte{0x5a}, 4096)
+	dst := bytes.Repeat([]byte{0}, len(src))
+	for n := 1; n <= 64; n++ {
+		start := len(src) - n
+		if Copy(dst[start:], src[start:]) != n || !bytes.Equal(dst[start:], src[start:]) {
+			t.Fatalf("copy of the final %d bytes", n)
+		}
+	}
+}
+
 // What Copy costs beside copy, for the accesses that an interpreter makes
 // most.
 func BenchmarkCopy(b *testing.B) {
