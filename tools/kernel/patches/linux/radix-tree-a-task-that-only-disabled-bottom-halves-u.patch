@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Wed, 9 Dec 2026 16:00:00 +0000
+Subject: [PATCH] radix tree: a task that only disabled bottom halves uses its
+ preloaded nodes
+
+radix_tree_node_alloc() takes one of the nodes that its caller
+preloaded only if !in_interrupt(): the preload is per CPU and not safe
+against interrupts. in_interrupt() is also true for a task that has
+disabled bottom halves, and that is what a caller does that preloads
+and then takes its lock with spin_lock_bh(), as cgroup_idr_alloc()
+does for the ids of the cgroup subsystems' states. Its nodes were
+allocated with the gfp that it passes for use under the lock,
+GFP_KERNEL without direct reclaim, and the preloaded ones were never
+used.
+
+Such an allocation fails when the zone is under its min watermark.
+With the page cache filling memory and a reader keeping it full,
+mkdir of the 63rd cgroup, whose id of 64 needs a new node, failed
+with -ENOMEM:
+
+  SLUB: Unable to allocate memory on CPU 8 (of node 0) on node -1, gfp=0x8c0(__GFP_IO|__GFP_FS|__GFP_KSWAPD_RECLAIM)
+    cache: radix_tree_node, object size: 576, buffer size: 584, default order: 2, min order: 0
+
+Ask in_task() instead. The handlers of hard and soft interrupts leave
+the preload alone as before, and a task that has disabled bottom
+halves, which nothing preempts, takes the nodes that it preloaded.
+
+diff --git a/lib/radix-tree.c b/lib/radix-tree.c
+--- a/lib/radix-tree.c
++++ b/lib/radix-tree.c
+@@ -241,8 +241,14 @@ radix_tree_node_alloc(gfp_t gfp_mask, struct radix_tree_node *parent,
+ 	 * Preload code isn't irq safe and it doesn't make sense to use
+ 	 * preloading during an interrupt anyway as all the allocations have
+ 	 * to be atomic. So just do normal allocation when in interrupt.
++	 *
++	 * A task that has only disabled bottom halves is not in one, though
++	 * in_interrupt() says so: it preloaded and then took a lock with
++	 * spin_lock_bh(), as cgroup_idr_alloc() does. Without its preloaded
++	 * nodes its allocation is one that may not reclaim, and fails
++	 * whenever the zone is below its min watermark.
+ 	 */
+-	if (!gfpflags_allow_blocking(gfp_mask) && !in_interrupt()) {
++	if (!gfpflags_allow_blocking(gfp_mask) && in_task()) {
+ 		struct radix_tree_preload *rtp;
+ 
+ 		/*

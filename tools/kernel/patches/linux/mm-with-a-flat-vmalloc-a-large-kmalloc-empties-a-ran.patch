@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Wed, 9 Dec 2026 16:00:00 +0000
+Subject: [PATCH] mm: with a flat vmalloc, a large kmalloc empties a range when
+ no block is free
+
+With a flat vmalloc, vmalloc() is a large kmalloc(): one block of
+contiguous pages. Its callers count on what vmalloc() is elsewhere,
+single pages, which are there as long as memory can be reclaimed. Once
+the page cache fills memory, the free lists have a block above
+PAGE_ALLOC_COSTLY_ORDER only if compaction makes one, and the page
+allocator does not insist on those orders: it fails after a few
+rounds, and at once while compaction is deferred after a failure.
+
+A percpu chunk's table of the memory cgroups that own its areas
+(obj_exts) is such a block: 136 KiB for a unit of 17 pages, order 6,
+with every chunk. While reads kept the page cache full, mkdir of a
+cgroup, fork, exec and unshare failed with -ENOMEM when a chunk had to
+be made: the table's allocation failed, within 9 to 96 us and for
+several tasks in a row, with compaction deferred. The chunk's own
+block never did: it is a range that alloc_contig_pages() empties.
+
+So when the free lists have no block for a request above the costly
+order, from a caller that may reclaim with IO and FS and did not ask
+to fail early, take the block from alloc_contig_frozen_pages(), which
+isolates an aligned range, drops its clean page cache and migrates the
+rest. That is what direct compaction does for the ranges its scanners
+find, and it runs under PF_MEMALLOC as there, so migration does not
+wait for a folio that the caller may hold locked. The block is a
+frozen compound page like the page allocator's and is charged to the
+memory cgroup like it, so kfree() frees it as any other.
+
+Not for __GFP_NORETRY, which is kvmalloc()'s first try and is followed
+by vmalloc(), not for a caller in a NOIO or NOFS scope, and not from
+reclaim itself. Only the failure of the free lists leads here: an
+allocation that they serve is as before.
+
+600 pods (a memory cgroup, a process in new mount and network
+namespaces) on 16 CPUs and 1 GiB, with a reader that keeps the page
+cache of a 2 GiB file full and the kernel's warnings on the console:
+4 of 24 runs lost up to 9 pods before, none of 23 after, and in 6 of
+those a range made a block that the free lists did not have.
+
+diff --git a/mm/slub.c b/mm/slub.c
+--- a/mm/slub.c
++++ b/mm/slub.c
+@@ -42,6 +42,7 @@
+ #include <linux/stacktrace.h>
+ #include <linux/prefetch.h>
+ #include <linux/memcontrol.h>
++#include <linux/sched/mm.h>
+ #include <linux/random.h>
+ #include <linux/prandom.h>
+ #include <kunit/test.h>
+@@ -5414,6 +5415,70 @@ unsigned int kmem_cache_sheaf_size(struct slab_sheaf *sheaf)
+ {
+ 	return sheaf->size;
+ }
++#if defined(CONFIG_VMALLOC_FLAT) && defined(CONFIG_CONTIG_ALLOC)
++/*
++ * With a flat vmalloc, vmalloc() is a large kmalloc(): one block of
++ * contiguous pages, where its callers count on single pages, which are there
++ * as long as memory can be reclaimed. Once the page cache fills memory the
++ * free lists have a block above PAGE_ALLOC_COSTLY_ORDER only if compaction
++ * makes one, and the page allocator does not insist on those orders: it
++ * fails after a few rounds, and at once while compaction is deferred after
++ * a failure.
++ *
++ * May such a block come from a range that is emptied for it instead? Not for
++ * a caller that asked to fail early (kvmalloc()'s first try), not for one
++ * that may not reclaim with IO and FS, and not from reclaim itself.
++ */
++static bool kmalloc_large_may_empty_range(gfp_t flags, unsigned int order)
++{
++	flags = current_gfp_context(flags);
++
++	return order > PAGE_ALLOC_COSTLY_ORDER && order <= MAX_PAGE_ORDER &&
++	       (flags & GFP_KERNEL) == GFP_KERNEL && !(flags & __GFP_NORETRY) &&
++	       !(current->flags & PF_MEMALLOC);
++}
++
++/*
++ * Empty an aligned range: its clean page cache is dropped, the rest
++ * migrated. This is what direct compaction does for the ranges its scanners
++ * find, and it runs under PF_MEMALLOC as there, so that migration does not
++ * wait for a folio that the caller may hold locked. The block is a frozen
++ * compound page like the page allocator's, so kfree() needs to know nothing
++ * of where it came from.
++ */
++static struct page *kmalloc_large_empty_range(gfp_t flags, unsigned int order,
++					      int node)
++{
++	unsigned int noreclaim = memalloc_noreclaim_save();
++	struct page *page;
++
++	page = alloc_contig_frozen_pages_noprof(1UL << order,
++			GFP_KERNEL | __GFP_COMP | __GFP_NOWARN |
++			(flags & __GFP_ZERO),
++			node == NUMA_NO_NODE ? numa_mem_id() : node, NULL);
++	memalloc_noreclaim_restore(noreclaim);
++
++	/* as the page allocator charges a block of its own */
++	if (page && memcg_kmem_online() && (flags & __GFP_ACCOUNT) &&
++	    unlikely(__memcg_kmem_charge_page(page, flags, order))) {
++		free_frozen_pages(page, order);
++		page = NULL;
++	}
++	return page;
++}
++#else
++static bool kmalloc_large_may_empty_range(gfp_t flags, unsigned int order)
++{
++	return false;
++}
++
++static struct page *kmalloc_large_empty_range(gfp_t flags, unsigned int order,
++					      int node)
++{
++	return NULL;
++}
++#endif
++
+ /*
+  * To avoid unnecessary overhead, we pass through large allocation requests
+  * directly to the page allocator. We use __GFP_COMP, because we will need to
+@@ -5424,18 +5489,32 @@ static void *___kmalloc_large_node(size_t size, gfp_t flags, int node)
+ 	struct page *page;
+ 	void *ptr = NULL;
+ 	unsigned int order = get_order(size);
++	bool empty_range;
++	gfp_t lists;
+ 
+ 	if (unlikely(flags & GFP_SLAB_BUG_MASK))
+ 		flags = kmalloc_fix_flags(flags);
+ 
+ 	flags |= __GFP_COMP;
+ 
++	/* the free lists first; their failure is none if a range is next */
++	empty_range = kmalloc_large_may_empty_range(flags, order);
++	lists = empty_range ? flags | __GFP_NOWARN : flags;
++
+ 	if (node == NUMA_NO_NODE)
+-		page = alloc_frozen_pages_noprof(flags, order);
++		page = alloc_frozen_pages_noprof(lists, order);
+ 	else
+-		page = __alloc_frozen_pages_noprof(flags, order, node, NULL,
++		page = __alloc_frozen_pages_noprof(lists, order, node, NULL,
+ 						   ALLOC_DEFAULT);
+ 
++	if (unlikely(!page) && empty_range) {
++		page = kmalloc_large_empty_range(flags, order, node);
++		if (!page)
++			warn_alloc(flags, NULL,
++				   "kmalloc: no block of order %u, free or in a range to empty",
++				   order);
++	}
++
+ 	if (page) {
+ 		ptr = page_address(page);
+ 		mod_lruvec_page_state(page, NR_SLAB_UNRECLAIMABLE_B,
