@@ -218,7 +218,8 @@ func TestBalloonReclaimSettles(t *testing.T) {
 func TestBalloonReports(t *testing.T) {
 	var bal balloon
 	d := virtiotest.New(t, &bal, 1<<20)
-	bal.attach(d.Mem, host.Discard)
+	var released []byte
+	bal.attach(d.Mem, func(b []byte) { released = b })
 	r := d.Add(balloonReports, nil, 3*balloonPage)
 	for i := range r.In[0] {
 		r.In[0][i] = 1
@@ -231,6 +232,9 @@ func TestBalloonReports(t *testing.T) {
 	}
 	if bal.givenBytes() != 0 {
 		t.Fatal("reported memory counts as given")
+	}
+	if len(released) != len(r.In[0]) || &released[0] != &r.In[0][0] {
+		t.Fatal("the reported pages did not reach the guest memory reclaimer")
 	}
 }
 
