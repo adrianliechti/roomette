@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Wed, 9 Dec 2026 16:00:00 +0000
+Subject: [PATCH] percpu-km: a chunk's table of cgroups lies in the chunk's
+ block
+
+A chunk has a table of the cgroups that own its areas (obj_exts), with
+an entry for every PCPU_MIN_ALLOC_SIZE bytes of a unit: twice a unit
+with 64-bit pointers, 34 pages for a unit of 17. pcpu_mem_zalloc()
+takes it from vmalloc(), which with a flat vmalloc is a large
+kmalloc(): one block of 64 pages, and the 30 past the table stay with
+it for as long as the chunk lives. 300 pods (a memory cgroup, a
+process in new mount and network namespaces) take 24 chunks on any
+number of CPUs: 2.9 MiB that nothing used. Of all that vmalloc()
+allocates at boot, for those pods and for a network with BPF programs,
+this table is what rounding costs; the rest is one page.
+
+percpu-km makes a chunk one block of contiguous pages and gives back
+the pages past the chunk. Take the table from that block, behind the
+units: it has the pages it needs, a chunk is one block instead of two,
+and the table comes the way the units do, from the free lists or from
+a range that is emptied. With 16 CPUs the block is the 512 pages that
+it was, of which 306 are kept instead of 272.
+
+diff --git a/mm/percpu-km.c b/mm/percpu-km.c
+--- a/mm/percpu-km.c
++++ b/mm/percpu-km.c
+@@ -24,6 +24,9 @@
+  *   Each chunk is allocated as a contiguous kernel memory block of such
+  *   a size, and the pages of the block that lie past the chunk are given
+  *   back.
++ *
++ * - The table of the cgroups that own a chunk's areas (obj_exts) lies in
++ *   the chunk's block, behind the units.
+  */
+ 
+ #if defined(CONFIG_SMP) && defined(CONFIG_NEED_PER_CPU_PAGE_FIRST_CHUNK)
+@@ -92,20 +95,44 @@ static void pcpu_km_free_pages(struct page *pages, int nr_pages)
+ 		__free_page(pages + i);
+ }
+ 
++/*
++ * The pages of a chunk's table of the cgroups that own its areas. The table
++ * has an entry for every PCPU_MIN_ALLOC_SIZE bytes of a unit, which makes it
++ * twice a unit with 64-bit pointers: 34 pages for a unit of 17. Allocated on
++ * its own it is a block of a power of two of pages as well, and where
++ * vmalloc() is a kmalloc() (CONFIG_VMALLOC_FLAT) the 30 pages past its end
++ * stay with it. In the chunk's block it takes the pages it needs, and a chunk
++ * is one block instead of two.
++ */
++static int pcpu_km_obj_exts_pages(struct pcpu_chunk *chunk)
++{
++#ifdef NEED_PCPUOBJ_EXT
++	return PFN_UP(pcpu_chunk_map_bits(chunk) * sizeof(struct pcpuobj_ext));
++#else
++	return 0;
++#endif
++}
++
+ static struct pcpu_chunk *__pcpu_create_chunk(gfp_t gfp,
+ 					      enum pcpu_km_from from)
+ {
+ 	const int nr_pages = pcpu_group_sizes[0] >> PAGE_SHIFT;
+-	const int order = order_base_2(nr_pages);
+ 	struct pcpu_chunk *chunk;
+ 	struct page *pages;
+ 	unsigned long flags;
+-	int i;
++	int exts_pages = 0, block_pages, order, i;
+ 
+ 	chunk = pcpu_alloc_chunk(gfp);
+ 	if (!chunk)
+ 		return NULL;
+ 
++#ifdef NEED_PCPUOBJ_EXT
++	if (need_pcpuobj_ext())
++		exts_pages = pcpu_km_obj_exts_pages(chunk);
++#endif
++	block_pages = nr_pages + exts_pages;
++	order = order_base_2(block_pages);
++
+ 	if (from == PCPU_KM_FREE_LISTS) {
+ 		pages = alloc_pages(gfp, order);
+ 		if (pages)
+@@ -121,14 +148,21 @@ static struct pcpu_chunk *__pcpu_create_chunk(gfp_t gfp,
+ 
+ 	/*
+ 	 * The block is a power of two of pages and the chunk every CPU's
+-	 * unit: 272 pages of 512 with 16 CPUs of 17-page units. Give the rest
+-	 * back.
++	 * unit and the table: 306 pages of 512 with 16 CPUs of 17-page units.
++	 * Give the rest back.
+ 	 */
+-	pcpu_km_free_pages(pages + nr_pages, (1 << order) - nr_pages);
++	pcpu_km_free_pages(pages + block_pages, (1 << order) - block_pages);
+ 
+ 	for (i = 0; i < nr_pages; i++)
+ 		pcpu_set_page_chunk(pages + i, chunk);
+ 
++#ifdef NEED_PCPUOBJ_EXT
++	if (exts_pages) {
++		chunk->obj_exts = page_address(pages + nr_pages);
++		memset(chunk->obj_exts, 0, (size_t)exts_pages << PAGE_SHIFT);
++	}
++#endif
++
+ 	chunk->data = pages;
+ 	chunk->base_addr = page_address(pages);
+ 
+@@ -159,12 +193,19 @@ static void pcpu_destroy_chunk(struct pcpu_chunk *chunk)
+ 
+ 	if (chunk->data) {
+ 		struct page *pages = (struct page *)chunk->data;
+-		int i;
++		int exts_pages = 0, i;
+ 
+ 		/* clear chunk info from each page before free them */
+ 		for (i = 0; i < nr_pages; i++)
+ 			pcpu_set_page_chunk(pages + i, NULL);
+-		pcpu_km_free_pages(chunk->data, nr_pages);
++#ifdef NEED_PCPUOBJ_EXT
++		/* the table goes with the block, not through pcpu_free_chunk() */
++		if (chunk->obj_exts) {
++			exts_pages = pcpu_km_obj_exts_pages(chunk);
++			chunk->obj_exts = NULL;
++		}
++#endif
++		pcpu_km_free_pages(pages, nr_pages + exts_pages);
+ 	}
+ 	pcpu_free_chunk(chunk);
+ }
+diff --git a/mm/percpu.c b/mm/percpu.c
+--- a/mm/percpu.c
++++ b/mm/percpu.c
+@@ -1457,7 +1457,8 @@ static struct pcpu_chunk *pcpu_alloc_chunk(gfp_t gfp)
+ 		goto md_blocks_fail;
+ 
+ #ifdef NEED_PCPUOBJ_EXT
+-	if (need_pcpuobj_ext()) {
++	/* percpu-km has the table in the chunk's block of pages */
++	if (need_pcpuobj_ext() && !IS_ENABLED(CONFIG_NEED_PER_CPU_KM)) {
+ 		chunk->obj_exts =
+ 			pcpu_mem_zalloc(pcpu_chunk_map_bits(chunk) *
+ 					sizeof(struct pcpuobj_ext), gfp);

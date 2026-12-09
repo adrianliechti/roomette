@@ -2,7 +2,11 @@
 
 package a64
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+
+	"github.com/adrianliechti/roomette/internal/mmu"
+)
 
 // spanned returns the bytes of the two pages that an access of n bytes at
 // va spans: those from va on in the first page, and the second page. It
@@ -73,9 +77,9 @@ func (e *Engine) straddle(regs []byte, m memOp, inst uint32, va uint64) bool {
 				copy(b, v[:])
 			}
 		}
-		copy(second, buf[copy(first, buf[:n]):n])
+		mmu.Copy(second, buf[mmu.Copy(first, buf[:n]):n])
 	} else {
-		copy(buf[copy(buf[:n], first):n], second)
+		mmu.Copy(buf[mmu.Copy(buf[:n], first):n], second)
 		// What the instruction does with the bits above the data.
 		signed, wide := false, true
 		switch {
@@ -142,9 +146,9 @@ func (e *Engine) straddleStructs(regs []byte, m memOp, inst uint32, va uint64) b
 		for i := range count {
 			copy(buf[i*size:][:size], v(i))
 		}
-		copy(second, buf[copy(first, buf[:n]):n])
+		mmu.Copy(second, buf[mmu.Copy(first, buf[:n]):n])
 	} else {
-		copy(buf[copy(buf[:n], first):n], second)
+		mmu.Copy(buf[mmu.Copy(buf[:n], first):n], second)
 		for i := range count {
 			clear(v(i))
 			copy(v(i), buf[i*size:][:size])

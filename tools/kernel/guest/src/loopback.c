@@ -17,7 +17,12 @@
  * u53": the TCP ports that a socket listens on and the UDP ports that one
  * is bound to, at a loopback address or at all addresses. A UDP port from
  * 32768 is not reported: those are what the kernel gives the sockets that
- * ask for none, to send from.
+ * ask for none, to send from. A UDP socket that has connected to a peer on
+ * the loopback keeps its port: a service that takes its first peer for its
+ * only one (nc -u -l) connects to the host's program so, and the host
+ * closes a port that is reported no more, and the conversation with it. The
+ * kernel gives a socket that connects there a loopback address for its own,
+ * so one that connected to elsewhere is not at the loopback.
  *
  * A stream of the host begins with a line, "t4 8080": TCP or UDP (t, u),
  * the family that the host's program used (4, 6) and the port. The port is
@@ -53,6 +58,7 @@ enum {
 #define INET_DIAG_SKV6ONLY 11
 #define IPPROTO_TCP 6
 #define IPPROTO_UDP 17
+#define TCP_ESTABLISHED 1
 #define TCP_CLOSE 7
 #define TCP_LISTEN 10
 #define POLLIN 1
@@ -75,6 +81,7 @@ enum {
 /* The first of the ports that the kernel gives to sockets that ask for
  * none (net.ipv4.ip_local_port_range). */
 #define EPHEMERAL 32768
+#define UDP_BOUND (1u << TCP_CLOSE | 1u << TCP_ESTABLISHED)
 
 /* Addresses in the network's byte order, as loopback.bpf.c has them. */
 #define IP4(a, b, c, d) ((u32)(a) | (u32)(b) << 8 | (u32)(c) << 16 | (u32)(d) << 24)
@@ -226,7 +233,7 @@ static void take(const struct inet_diag_msg *m, u32 size, int udp)
 	u32 port = (u32)(m->id.sport >> 8 | (m->id.sport & 0xff) << 8), off;
 	int v4 = 0, v6 = 0;
 
-	if (!port || (udp && (m->id.dport || port >= EPHEMERAL)))
+	if (!port || (udp && port >= EPHEMERAL))
 		return;
 	if (m->family == AF_INET) {
 		v4 = a[0] == 0 || a[0] == IP4(127, 0, 0, 1);
@@ -332,7 +339,8 @@ static int report(i64 nl, i64 to)
 	/* A kernel without UDP's part of this reports TCP's ports alone. */
 	if (sockets(nl, AF_INET, IPPROTO_TCP, 1u << TCP_LISTEN) < 0 || sockets(nl, AF_INET6, IPPROTO_TCP, 1u << TCP_LISTEN) < 0)
 		return 1;
-	if (sockets(nl, AF_INET, IPPROTO_UDP, 1u << TCP_CLOSE) < 0 || sockets(nl, AF_INET6, IPPROTO_UDP, 1u << TCP_CLOSE) < 0)
+	/* A UDP socket that is connected counts as established. */
+	if (sockets(nl, AF_INET, IPPROTO_UDP, UDP_BOUND) < 0 || sockets(nl, AF_INET6, IPPROTO_UDP, UDP_BOUND) < 0)
 		memset(taken[UDP4], 0, 2 * sizeof(taken[0]));
 	for (udp = 0; udp < 2; udp++) {
 		for (port = 1; port < 65536 && n < sizeof(line[0]) - 16; port++) {

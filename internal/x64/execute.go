@@ -5,6 +5,7 @@ import (
 	"unsafe"
 
 	"github.com/adrianliechti/roomette/internal/host"
+	"github.com/adrianliechti/roomette/internal/mmu"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -431,18 +432,18 @@ func (c *CPU) repeat(n int) bool {
 	if from == nil {
 		var v [8]byte
 		le.PutUint64(v[:], c.r.gpr[0])
-		for done := copy(to, v[:n]); done < len(to); done *= 2 {
-			copy(to[done:], to[:done])
+		for done := mmu.Copy(to, v[:n]); done < len(to); done *= 2 {
+			mmu.Copy(to[done:], to[:done])
 		}
 	} else {
 		from = from[:len(to)]
 		if d, s := uintptr(unsafe.Pointer(&to[0])), uintptr(unsafe.Pointer(&from[0])); d > s && d-s < uintptr(len(to)) {
 			// The elements written are read again further on.
 			for at := 0; at < len(to); at += n {
-				copy(to[at:at+n], from[at:at+n])
+				mmu.Copy(to[at:at+n], from[at:at+n])
 			}
 		} else {
-			copy(to, from)
+			mmu.Copy(to, from)
 		}
 		c.r.gpr[6] += k * size
 	}

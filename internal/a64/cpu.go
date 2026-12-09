@@ -366,7 +366,7 @@ func (s *Interpreter) span(va uint64, n int, access uint32) (first, second []byt
 func (s *Interpreter) read(va uint64, buf []byte) bool {
 	a, b, ok := s.span(va, len(buf), accRead)
 	if ok {
-		copy(buf[copy(buf, a):], b)
+		mmu.Copy(buf[mmu.Copy(buf, a):], b)
 	}
 	return ok
 }
@@ -375,7 +375,7 @@ func (s *Interpreter) read(va uint64, buf []byte) bool {
 func (s *Interpreter) write(va uint64, buf []byte) bool {
 	a, b, ok := s.span(va, len(buf), accWrite)
 	if ok {
-		copy(b, buf[copy(a, buf):])
+		mmu.Copy(b, buf[mmu.Copy(a, buf):])
 	}
 	return ok
 }

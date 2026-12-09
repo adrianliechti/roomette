@@ -226,7 +226,7 @@ func (s *Interpreter) pair(i uint32) bool {
 	}
 	var buf [32]byte
 	if load {
-		copy(buf[copy(buf[:], a):], b)
+		mmu.Copy(buf[mmu.Copy(buf[:], a):], b)
 		for k, r := range [2]uint32{r1, r2} {
 			el := buf[k*size:][:size]
 			if vec {
@@ -253,7 +253,7 @@ func (s *Interpreter) pair(i uint32) bool {
 				copy(buf[k*size:], b8[:size])
 			}
 		}
-		copy(b, buf[copy(a, buf[:2*size]):2*size])
+		mmu.Copy(b, buf[mmu.Copy(a, buf[:2*size]):2*size])
 	}
 	if mode&1 != 0 && !(load && !vec && n != 31 && (n == r1 || n == r2)) {
 		s.setXSP(n, base+off)
@@ -400,11 +400,11 @@ func (s *Interpreter) exclusive2(va uint64, el int, load bool, t, t2, status uin
 		// Sixteen bytes, which the host has no access for.
 		s.mem.Alone(func() {
 			var buf [16]byte
-			copy(buf[copy(buf[:], a):], b)
+			mmu.Copy(buf[mmu.Copy(buf[:], a):], b)
 			if same = le.Uint64(buf[:]) == was[0] && le.Uint64(buf[8:]) == was[1] || !s.shared; same {
 				le.PutUint64(buf[:], s.x(t))
 				le.PutUint64(buf[8:], s.x(t2))
-				copy(b, buf[copy(a, buf[:]):])
+				mmu.Copy(b, buf[mmu.Copy(a, buf[:]):])
 			}
 		})
 	}
@@ -451,12 +451,12 @@ func (s *Interpreter) compareSwapPair(va uint64, el int, rs, rt uint32) bool {
 	// Sixteen bytes, which the host has no access for.
 	s.mem.Alone(func() {
 		var buf [16]byte
-		copy(buf[copy(buf[:], a):], b)
+		mmu.Copy(buf[mmu.Copy(buf[:], a):], b)
 		old0, old1 := le.Uint64(buf[:]), le.Uint64(buf[8:])
 		if old0 == s.x(rs) && old1 == s.x(rs+1) {
 			le.PutUint64(buf[:], s.x(rt))
 			le.PutUint64(buf[8:], s.x(rt+1))
-			copy(b, buf[copy(a, buf[:]):])
+			mmu.Copy(b, buf[mmu.Copy(a, buf[:]):])
 		}
 		s.setX(rs, old0)
 		s.setX(rs+1, old1)
@@ -630,7 +630,7 @@ func (s *Interpreter) structures(i uint32) bool {
 	var buf [64]byte
 	t := Rd(i)
 	if load {
-		copy(buf[copy(buf[:], a):], b)
+		mmu.Copy(buf[mmu.Copy(buf[:], a):], b)
 		var regs [4][16]byte // the registers as they are loaded; Q 0 clears the top
 		at := 0
 		for r := range rpt {
@@ -655,7 +655,7 @@ func (s *Interpreter) structures(i uint32) bool {
 				}
 			}
 		}
-		copy(b, buf[copy(a, buf[:total]):total])
+		mmu.Copy(b, buf[mmu.Copy(a, buf[:total]):total])
 	}
 	s.postIndex(i, va, total)
 	return true
@@ -721,7 +721,7 @@ func (s *Interpreter) structure(i uint32) bool {
 	var buf [32]byte
 	t := Rd(i)
 	if load {
-		copy(buf[copy(buf[:], a):], b)
+		mmu.Copy(buf[mmu.Copy(buf[:], a):], b)
 		for k := range selem {
 			v := &s.r.v[(t+uint32(k))%32]
 			el := buf[k*ebytes:][:ebytes]
@@ -740,7 +740,7 @@ func (s *Interpreter) structure(i uint32) bool {
 			v := &s.r.v[(t+uint32(k))%32]
 			copy(buf[k*ebytes:], v[index*ebytes:][:ebytes])
 		}
-		copy(b, buf[copy(a, buf[:total]):total])
+		mmu.Copy(b, buf[mmu.Copy(a, buf[:total]):total])
 	}
 	s.postIndex(i, va, total)
 	return true
