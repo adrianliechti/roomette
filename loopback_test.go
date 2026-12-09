@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -218,8 +219,11 @@ echo "stale: $(($($B date +%s) - start < 3))"
 (while :; do $B nc -v -l -s 127.0.0.1 -p ` + loop4 + ` -e /bin/echo GUEST-LOOP4 2>&1 | $B grep -m 1 'connect to'; done) &
 (while :; do $B nc -l -s ::1 -p ` + loop6 + ` -e /bin/echo GUEST-LOOP6; done) &
 (while :; do $B nc -l -p ` + any + ` -e /bin/echo GUEST-ANY; done) &
-(while :; do $B nc -u -l -s 127.0.0.1 -p ` + udp + ` -e /bin/cat; done) &
-(while :; do $B nc -u -l -p ` + udpAny + ` -e /bin/cat; done) &
+# Services of sockets that are bound and never connected, as most are: nc
+# takes its first peer for its only one, and the port is then no longer one
+# that takes datagrams from anyone, so the host closes it.
+/udpecho ` + udp + ` 4 &
+/udpecho ` + udpAny + ` &
 echo "services from $(up)"
 while ! $B nc -l -p ` + done + ` -e /bin/echo DONE; do :; done
 # The guest's UDP sockets, with their peers, once the host is done.
@@ -229,9 +233,13 @@ $B cat /proc/net/udp /proc/net/udp6
 $B sleep 1
 exec $B poweroff -f
 `
+	echoes, err := os.ReadFile("testdata/udpecho-arm64.elf")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var output bytes.Buffer
 	err = Run(ctx, Config{Kernel: Bundle, Network: n, Loopback: true, Console: &output, InitFiles: map[string][]byte{
-		"etc/inittab": []byte("::sysinit:/kw/lib/sysinit\n::sysinit:/bin/sh /test\n"), "test": []byte(script)}})
+		"etc/inittab": []byte("::sysinit:/kw/lib/sysinit\n::sysinit:/bin/sh /test\n"), "test": []byte(script), "udpecho": echoes}})
 	out := strings.ReplaceAll(output.String(), "\r", "")
 	for _, want := range []string{"tcp v4: HOST-SERVER from 127.0.0.1\n", "tcp v6: HOST-SERVER from 127.0.0.1\n", "udp v4: echo loop\n",
 		"refused: 1\n", "namespace: done\n", "own: GUEST-OWN\n", "once: ONCE\n", "stale: 1\n", "(127.0.0.1:"} {
