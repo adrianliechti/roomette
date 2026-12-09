@@ -16,6 +16,9 @@ package main
 
 import (
 	"encoding/json"
+	"runtime"
+	"runtime/debug"
+	"runtime/metrics"
 	"strconv"
 	"syscall/js"
 
@@ -38,6 +41,27 @@ type host struct {
 	jit             *wasm.JS // AArch64
 	x86             *wasm.JS
 	isa             uint64 // the features the AArch64 blocks were made for, once set
+	limit           uint64 // what the collector keeps this module's memory under
+}
+
+// A WebAssembly memory of 32-bit addresses ends at 4 GiB, and this module's
+// is where the copy of the guest's memory is: one allocation that is most of
+// the heap and never garbage. The collector, left alone, runs when the heap
+// has grown by as much as was live after its last run — so with a copy of
+// 2 GiB it would wait for 2 GiB of garbage, which the memory has no room
+// for, and the module would run out of memory with nearly all of what it
+// holds beside the copy free for the taking.
+//
+// heapLimit is what the collector is told to keep the module under instead:
+// the copy and room beside it — for the translators' tables and the garbage
+// between two runs — that grows with the guest, up to what the memory holds.
+const (
+	heapMost    = 4<<30 - 64<<20 // the memory's end, less what the runtime holds outside its heap
+	heapRoomMin = 384 << 20
+)
+
+func heapLimit(guest uint64) uint64 {
+	return min(guest+max(guest/4, heapRoomMin), heapMost)
 }
 
 // flushed forgets what the interpreters and the translators know of the
@@ -127,6 +151,8 @@ func main() {
 			pager := js.Global().Get("Function").New("memory", pagerJS).Invoke(h.memory)
 			h.stage, h.get, h.put = pager.Get("stage"), pager.Get("get"), pager.Get("put")
 			size := uint64(h.memory.Get("buffer").Get("byteLength").Int())
+			h.limit = heapLimit(size)
+			debug.SetMemoryLimit(int64(h.limit))
 			h.ram = make([]byte, size)
 			h.mirror = mmu.NewMirror(size>>12, h.fetch)
 			h.cpu = guest.New(h.ram, h.mirror)
@@ -197,6 +223,21 @@ func main() {
 				return nil
 			}
 			b, _ := json.Marshal(map[string]any{"a64": h.jit.Stats, "x64": h.x86.Stats})
+			return string(b)
+		}),
+		// heap says, in bytes, what this module's memory holds: guest is the
+		// copy of the guest's memory, live what the collector last found in
+		// use (the copy included), inUse what is allocated now, limit what
+		// the collector keeps it under, and collections how often it ran.
+		"heap": js.FuncOf(func(js.Value, []js.Value) any {
+			var m runtime.MemStats
+			runtime.ReadMemStats(&m)
+			live := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+			metrics.Read(live)
+			b, _ := json.Marshal(map[string]uint64{
+				"guest": uint64(len(h.ram)), "live": live[0].Value.Uint64(), "inUse": m.HeapAlloc, "memory": m.Sys,
+				"limit": h.limit, "collections": uint64(m.NumGC), "pause": m.PauseTotalNs / 1e6,
+			})
 			return string(b)
 		}),
 		"run":    fn(func(a []js.Value) any { return h.cpu.Run(u64(a[0]), u64(a[1])) }),

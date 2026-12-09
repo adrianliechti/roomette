@@ -18,6 +18,13 @@ const BUFFER = 1 << 20;
 
 // A stream: write, end and close for the host's end, and ondata, onend
 // and onerror for what the guest does with its own.
+//
+// A stream paces neither side by itself: what the host writes waits here
+// until the guest has room, and what the guest sends is taken as it comes.
+// A reader that wants the guest to wait for it sets manual and says with
+// took how much of what ondata gave it is gone: the guest then has at most
+// BUFFER bytes on their way to it. A writer that wants to wait for the
+// guest hears from onsent how much of what it wrote the guest has.
 export class Stream {
   constructor(sockets, local, peer) {
     Object.assign(this, {
@@ -26,13 +33,27 @@ export class Stream {
       sent: 0, fwd: 0, told: 0, peerAlloc: 0, peerFwd: 0, peerShut: 0,
       open: false, dialing: false, ending: false, shut: false, closing: false, gone: false, ended: false,
       asked: false, crediting: false, queued: false,
-      ondata: () => {}, onend: () => {}, onerror: () => {},
+      manual: false, held: 0, // what the guest sent that the host's reader still has to take
+      ondata: () => {}, onend: () => {}, onerror: () => {}, onsent: () => {},
     });
   }
+  // The host's reader has n more of the bytes that the guest sent: the
+  // guest may send as many again (manual).
+  took(n) {
+    if (this.gone || !(n > 0)) return;
+    n = Math.min(n, this.held);
+    this.held -= n;
+    this.fwd = (this.fwd + n) >>> 0;
+    this.sockets.room(this);
+  }
+  // Whether the chunk is on its way: not once the stream is closed, or
+  // its guest reads no more.
   write(chunk) {
-    if (this.gone || this.closing || this.ending || this.peerShut & SHUT_RECEIVE || !chunk.length) return;
+    if (this.gone || this.closing || this.ending || this.peerShut & SHUT_RECEIVE) return false;
+    if (!chunk.length) return true;
     this.out.push(chunk);
     this.sockets.ready(this);
+    return true;
   }
   // Ends the host's direction, once what was written went: the guest's
   // program reads the end of the stream, and may go on writing.
@@ -86,6 +107,11 @@ export class Sockets extends Device {
   // Takes the streams that the guest opens to a port of the host.
   listen(port, accept) {
     this.listeners.set(port, accept);
+  }
+  // The port takes no more streams: the guest's next is refused. Those
+  // that are open stay.
+  unlisten(port) {
+    this.listeners.delete(port);
   }
   // A packet without data for the guest.
   control(c, op, flags = 0) {
@@ -178,14 +204,12 @@ export class Sockets extends Device {
         break;
       case OP_DATA:
         if (!c.open) return this.fail(c, "the guest sent data before it answered");
-        c.fwd = (c.fwd + h.len) >>> 0;
+        // The host has what the guest sent: at once, or when its reader
+        // says so (took).
+        if (c.manual) c.held += h.len;
+        else c.fwd = (c.fwd + h.len) >>> 0;
         if (h.len) c.ondata(b.slice(HEADER, HEADER + h.len));
-        // The guest hears of the room in every packet that the host sends
-        // it, and in one of its own once it could be short.
-        if (!c.crediting && !c.gone && ((c.fwd - c.told) >>> 0) >= BUFFER / 4) {
-          c.crediting = true;
-          this.control(c, OP_CREDIT_UPDATE);
-        }
+        this.room(c);
         break;
       case OP_CREDIT_UPDATE:
         break;
@@ -194,7 +218,12 @@ export class Sockets extends Device {
         break;
       case OP_SHUTDOWN:
         c.peerShut |= h.flags & (SHUT_RECEIVE | SHUT_SEND);
-        if (c.peerShut & SHUT_RECEIVE) c.out = [];
+        // What the guest reads no more is as good as sent.
+        if (c.peerShut & SHUT_RECEIVE && c.out.length) {
+          const left = size(c.out);
+          c.out = [];
+          c.onsent(left);
+        }
         if (c.peerShut & SHUT_SEND) c.finish();
         // The guest closed the stream and waits to hear that the host knows.
         if (c.peerShut === (SHUT_RECEIVE | SHUT_SEND)) this.reset(c);
@@ -214,6 +243,14 @@ export class Sockets extends Device {
   fail(c, why) {
     this.reset(c);
     c.onerror(why);
+  }
+  // The guest hears of the room in every packet that the host sends it,
+  // and in one of its own once it could be short.
+  room(c) {
+    if (!c.crediting && !c.gone && ((c.fwd - c.told) >>> 0) >= BUFFER / 4) {
+      c.crediting = true;
+      this.control(c, OP_CREDIT_UPDATE);
+    }
   }
   // Fills the guest's receive buffers: the packets without data first,
   // then the streams' data in turn, a buffer each. The used ring has them
@@ -283,6 +320,7 @@ export class Sockets extends Device {
           // pump again from here: the packets go in the order they are
           // made.
           if (c.out.length || c.parting()) this.enqueue(c);
+          c.onsent(n);
         } else if (c.closing) {
           // Closed, after all that was written: the guest answers with a
           // reset, for a stream that is no longer here.
