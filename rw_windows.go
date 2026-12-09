@@ -12,9 +12,11 @@ import (
 // without the system's cache and segments of exactly one page, so a
 // request goes to the file a segment a call instead: ReadFile or WriteFile
 // with the offset in an OVERLAPPED, which on a synchronous handle reads or
-// writes there and nowhere else. os.File's ReadAt and WriteAt do more for
-// each: they save and restore the handle's position around the call, under
-// a lock that makes requests of one file wait for each other.
+// writes there, and moves the handle's position to where it ended.
+// os.File's ReadAt and WriteAt do more for each: they save and restore the
+// position around the call, under a lock that makes requests of one file
+// wait for each other. A guest's requests do without, and leave the
+// position where the last ended (Disk.File).
 
 // fileModeInformation is FileModeInformation, the class of
 // NtQueryInformationFile that says how a handle does its I/O.

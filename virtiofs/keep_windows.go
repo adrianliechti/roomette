@@ -47,12 +47,19 @@ var lxQuery = func() []byte {
 // how os.Root's Lstat opens a file. An open that asks only for a file's
 // extended attributes conflicts with no other program's, and a virus
 // scanner does not read the file for it. The top is os.Root's own open of
-// it, with what a stat takes (FILE_GENERIC_READ).
+// it, with what a stat takes (FILE_GENERIC_READ), and for more, such as the
+// right to write its extended attributes, opened again through that.
 func openOwn(r *os.Root, name string, access uint32) (*os.File, error) {
 	dir, base := path.Dir(name), path.Base(name)
 	switch base {
 	case ".":
-		return r.Open(".")
+		top, err := r.Open(".")
+		if err != nil || access&^windows.FILE_GENERIC_READ == 0 {
+			return top, err
+		}
+		defer top.Close()
+		// A name of nothing in a directory is the directory itself.
+		return openIn(top, "", name, access)
 	case "..":
 		return nil, EINVAL
 	}
@@ -61,6 +68,13 @@ func openOwn(r *os.Root, name string, access uint32) (*os.File, error) {
 		return nil, err
 	}
 	defer parent.Close()
+	return openIn(parent, base, name, access)
+}
+
+// openIn opens the file of a name in an open directory, itself and not
+// what a link leads to, with the access asked. name is its name for an
+// error.
+func openIn(parent *os.File, base, name string, access uint32) (*os.File, error) {
 	object, err := windows.NewNTUnicodeString(base)
 	if err != nil {
 		return nil, err
