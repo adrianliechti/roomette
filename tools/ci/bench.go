@@ -49,18 +49,21 @@ func convert(in io.Reader, out, log io.Writer, prefix string) error {
 	if model := cpuModel(); model != "" {
 		fmt.Fprintf(w, "cpu: %s\n", model)
 	}
-	n := 0
+	n, failed := 0, 0
 	sc := bufio.NewScanner(in)
 	for sc.Scan() {
 		line := strings.TrimRight(sc.Text(), "\r ")
 		if m := timing.FindStringSubmatch(line); m != nil {
 			seconds, _ := strconv.ParseFloat(m[2], 64)
 			fmt.Fprintf(w, "Benchmark%s 1 %.0f ns/op\n", name(m[1]), seconds*1e9)
-			n++
-		} else if m := failure.FindStringSubmatch(line); m != nil {
-			fmt.Fprintf(log, "%s failed\n", name(m[1]))
+			if m[1] != "boot" && m[1] != "total" {
+				n++
+			}
 		} else if strings.HasPrefix(line, "guest: ") {
 			fmt.Fprintln(log, line)
+		} else if m := failure.FindStringSubmatch(line); m != nil {
+			fmt.Fprintf(log, "%s failed\n", name(m[1]))
+			failed++
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -69,8 +72,11 @@ func convert(in io.Reader, out, log io.Writer, prefix string) error {
 	if err := w.Flush(); err != nil {
 		return err
 	}
+	if failed != 0 {
+		return fmt.Errorf("bench: %d workload(s) failed", failed)
+	}
 	if n == 0 {
-		return errors.New("bench: no timings in the input")
+		return errors.New("bench: no workload timings in the input")
 	}
 	return nil
 }
