@@ -5,6 +5,7 @@ package x64
 import (
 	"math/bits"
 
+	"github.com/adrianliechti/roomette/internal/mmu"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -59,7 +60,7 @@ func (e *engine) span(d *exitDesc) (next uint64, ok bool) {
 	b := buf[:n]
 	reg := int(f >> 8 & 31)
 	if !d.write {
-		copy(b[copy(b, first):], second)
+		mmu.Copy(b[mmu.Copy(b, first):], second)
 	}
 	switch {
 	case f&3 == spanVector && d.write:
@@ -92,7 +93,7 @@ func (e *engine) span(d *exitDesc) (next uint64, ok bool) {
 		}
 	}
 	if d.write {
-		copy(second, b[copy(first, b):])
+		mmu.Copy(second, b[mmu.Copy(first, b):])
 	}
 	e.load(r)
 	return e.pcOf(d) + uint64(f>>2&15), true

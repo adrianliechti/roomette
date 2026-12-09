@@ -788,11 +788,11 @@ func (c *CPU) transfer(va uint64, buf []byte, write bool) bool {
 		}
 	}
 	if write {
-		copy(first, buf[:n])
-		copy(second, buf[n:])
+		mmu.Copy(first, buf[:n])
+		mmu.Copy(second, buf[n:])
 	} else {
-		copy(buf[:n], first)
-		copy(buf[n:], second)
+		mmu.Copy(buf[:n], first)
+		mmu.Copy(buf[n:], second)
 	}
 	return true
 }
