@@ -15,7 +15,9 @@ import (
 
 // A user's profile has junctions that nobody may look at, and files that
 // another program holds for itself. A listing has what the host says
-// something of.
+// something of. A process that holds the privilege to back files up, as an
+// administrator's elevated ones may, is let look at such a junction all the
+// same: the host says something of it then, and it is listed.
 func TestDirProtectedEntries(t *testing.T) {
 	d, path := newDir(t)
 	run := func(args ...string) {
@@ -47,8 +49,23 @@ func TestDirProtectedEntries(t *testing.T) {
 	}
 	defer windows.CloseHandle(h)
 
-	if _, err := d.Stat("Application Data"); err == nil {
-		t.Error("the junction that nobody may look at has attributes")
+	// Whether the host lets this process look at the junction itself, as
+	// a Dir opens a file to say something of it.
+	want := []string{"A", "J", "NTUSER.DAT", "Z"}
+	junction, err := windows.UTF16PtrFromString(filepath.Join(path, "Application Data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	let, err := windows.CreateFile(junction, windows.FILE_GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	denied := err != nil
+	if !denied {
+		windows.CloseHandle(let)
+		t.Log("this process is let look at what the junction denies everyone")
+		want = []string{"A", "Application Data", "J", "NTUSER.DAT", "Z"}
+	}
+	if _, err := d.Stat("Application Data"); denied != (err != nil) {
+		t.Errorf("the junction, which the host denies this process (%v): %v", denied, err)
 	}
 	entries, err := d.ReadDir(".")
 	if err != nil {
@@ -59,8 +76,8 @@ func TestDirProtectedEntries(t *testing.T) {
 		names = append(names, e.Name)
 	}
 	slices.Sort(names)
-	if !slices.Equal(names, []string{"A", "J", "NTUSER.DAT", "Z"}) {
-		t.Errorf("the listing: %q", names)
+	if !slices.Equal(names, want) {
+		t.Errorf("the listing: %q, not %q", names, want)
 	}
 	if _, err := d.Stat("NTUSER.DAT"); err != nil {
 		t.Errorf("the file that another program holds: %v", err)

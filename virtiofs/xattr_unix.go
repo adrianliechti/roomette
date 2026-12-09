@@ -162,7 +162,7 @@ func (d *Dir) SetXattr(name, attr string, value []byte, flags int) error {
 	if flags&XattrReplace != 0 {
 		hostFlags |= xattrReplace
 	}
-	return xattrErr(fd(f, func(fd int) error { return unix.Fsetxattr(fd, host, value, hostFlags) }))
+	return xattrErr(fd(f, func(fd int) error { return fsetxattr(fd, host, value, hostFlags) }))
 }
 
 func (d *Dir) RemoveXattr(name, attr string) error {

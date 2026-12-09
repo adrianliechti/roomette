@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -199,7 +200,7 @@ func TestNetworkGuestAgain(t *testing.T) {
 	serverCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	served := make(chan error, 1)
-	var serverOut bytes.Buffer
+	var serverOut liveConsole
 	go func() {
 		served <- Run(serverCtx, Config{Kernel: Bundle, Network: server, Console: &serverOut, InitFiles: map[string][]byte{
 			"etc/inittab": []byte("::sysinit:/kw/lib/sysinit\n::sysinit:/bin/sh /test\n"),
@@ -230,9 +231,34 @@ exec $B poweroff -f
 			t.Fatalf("run %d of the client: %v\n%s", run, err, got)
 		}
 	}
+	// The client is gone as soon as it has answered, and the server says
+	// so a moment later: it runs until then.
+	reached := func() int { return strings.Count(serverOut.String(), "the client served") }
+	for until := time.Now().Add(30 * time.Second); reached() < 2 && time.Now().Before(until); {
+		time.Sleep(10 * time.Millisecond)
+	}
 	stop()
 	<-served
-	if n := strings.Count(serverOut.String(), "the client served"); n != 2 {
+	if n := reached(); n != 2 {
 		t.Fatalf("the server reached the client %d times, not with each of its runs\n%s", n, serverOut.String())
 	}
+}
+
+// A liveConsole is the output of a guest that the test reads while the guest
+// runs.
+type liveConsole struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (c *liveConsole) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.b.Write(p)
+}
+
+func (c *liveConsole) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.b.String()
 }

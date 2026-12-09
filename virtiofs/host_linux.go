@@ -18,6 +18,10 @@ const (
 	openDirectory = syscall.O_DIRECTORY | syscall.O_NONBLOCK
 )
 
+// hostTakesSetID: the host takes set-user-ID and set-group-ID from a file
+// that a process without privileges writes or truncates (Dir.setID).
+const hostTakesSetID = true
+
 // holdDirs: the server names files by the directories that it holds
 // (at.go).
 const holdDirs = true
@@ -209,3 +213,7 @@ const (
 	xattrReplace = unix.XATTR_REPLACE
 	noXattr      = unix.ENODATA
 )
+
+func fsetxattr(fd int, attr string, value []byte, flags int) error {
+	return unix.Fsetxattr(fd, attr, value, flags)
+}
