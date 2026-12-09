@@ -813,8 +813,8 @@ func Run(parent context.Context, c Config) error {
 	}
 	m.startVirtio(devices, interrupt)
 
-	// The kernel computes CRC32C a byte at a time; the host's processor
-	// has instructions for it (crc.go). A kernel whose crc32c is not the
+	// The kernel computes CRC32C from tables; the host's processor has
+	// instructions for it (crc.go). A kernel whose crc32c is not the
 	// function this expects computes its own.
 	hooks := map[string]kernel.HookFunc{}
 	if e, ok := mod.Exports[crcExport]; ok && e.Kind == kernel.KindFunc && int(e.Index) >= mod.ImportedFuncs && crcType(mod.Types[mod.Funcs[e.Index]]) {

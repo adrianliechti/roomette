@@ -76,7 +76,10 @@ workload() {
 guest() {
 	local side=$1 round=$2 bench="$out/$1-bench$exe"
 	workload "$side" "$round" arm64 "$bench" cpu switch mem disk net rng
-	workload "$side" "$round" smp4 "$bench" -cpus 4 smp
+	workload "$side" "$round" smp4 "$bench" -cpus 4 smp pods
+	# A chunk of per-CPU memory holds a unit for every CPU, so pods take
+	# the largest chunks on a guest with the most CPUs.
+	workload "$side" "$round" smp16 "$bench" -cpus 16 pods
 	if [ -n "$programs" ]; then
 		workload "$side" "$round" amd64 "$bench" -busybox "$(native "$programs/busybox-amd64")" cpu switch
 		# x86-64-v4 on every host, so that the v4 programs run where the

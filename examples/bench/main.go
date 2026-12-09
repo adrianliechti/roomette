@@ -1,8 +1,9 @@
 // Bench times fixed workloads in the base initramfs: user code, programs
-// that take turns, the kernel's memory paths, several programs at once, the
-// block device, the network, random numbers, the memory that the host gets
-// back, and vector code. Each line of the result is one workload, timed on
-// the host between two markers that the guest prints.
+// that take turns, the kernel's memory paths, several programs at once,
+// pods of a container runtime, the block device, the network, random
+// numbers, the memory that the host gets back, and vector code. Each line
+// of the result is one workload, timed on the host between two markers that
+// the guest prints.
 //
 //	go run ./examples/bench
 //	go run ./examples/bench cpu                  # only the workloads of one group
@@ -13,6 +14,7 @@
 //	go run ./examples/bench -memory 512 cpu      # with 512 MiB of guest memory
 //	go run ./examples/bench -kernel bundle/roomette32.wasm  # with another kernel
 //	go run ./examples/bench -cpus 4 smp          # with four guest CPUs, the workloads of four programs
+//	go run ./examples/bench -cpus 16 pods        # with sixteen, the pods of a container runtime
 //	go run ./examples/bench -simd DIR simd       # the programs that simd/build.sh made
 //
 // The workloads run on the initramfs's busybox, an ARM64 program. With
@@ -97,6 +99,20 @@ var workloads = []workload{
 	{"smp", "4x pipe", 1024, `for j in 1 2 3 4; do ($B dd if=/dev/zero bs=64k count=4096 status=none | $B cat > /dev/null) & done; wait`},
 	{"smp", "4x fault x33k", 512, `for j in 1 2 3 4; do $B dd if=/dev/zero of=/dev/null bs=128M count=1 status=none & done; wait`},
 	{"smp", "4x tmpfs", 512, `for j in 1 2 3 4; do ($B dd if=/dev/zero of=/tmp/f$j bs=1M count=128 status=none; $B cat /tmp/f$j > /dev/null; $B rm /tmp/f$j) & done; wait`},
+
+	// Pods as a container runtime makes them: each a cgroup with the
+	// memory and pids controllers, which holds a process in mount and
+	// network namespaces of its own. Each pod takes per-CPU memory for the
+	// cgroup's counters and the namespace's, so this is where the kernel
+	// makes chunks of it: one block of every CPU's unit each.
+	{"pods", "pods x200", 0, `$B mountpoint -q /sys || $B mount -t sysfs sys /sys
+		$B mountpoint -q /sys/fs/cgroup || $B mount -t cgroup2 cgroup /sys/fs/cgroup
+		echo "+memory +pids" > /sys/fs/cgroup/cgroup.subtree_control; $B mkdir /tmp/pods
+		i=0; while [ $i -lt 200 ]; do i=$((i+1)); $B mkdir /sys/fs/cgroup/pod$i
+			(echo 0 > /sys/fs/cgroup/pod$i/cgroup.procs && exec $B unshare -m -n $B sh -c "> /tmp/pods/$i; exec $B sleep 100000") &
+		done
+		t=0; while [ $($B ls /tmp/pods | $B wc -l) -lt 200 ]; do t=$((t+1)); if [ $t -gt 6000 ]; then echo "$($B ls /tmp/pods | $B wc -l) of 200 pods"; break; fi; $B usleep 10000; done`},
+	{"pods", "pods remove", 0, `$B kill $($B cat /sys/fs/cgroup/pod*/cgroup.procs); wait; $B rmdir /sys/fs/cgroup/pod*; $B rm -r /tmp/pods`},
 
 	// Disk: /dev/vda is a raw file, /dev/vdb the kernel's ext4 data disk.
 	{"disk", "raw write", 512, `$B dd if=/dev/zero of=/dev/vda bs=1M count=512 conv=fsync status=none`},

@@ -1,0 +1,263 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pi0x <x@pi0.io>
+Date: Tue, 8 Dec 2026 10:27:04 +0900
+Subject: [PATCH] wasm: yield to the host from cond_resched() every 20 ms
+
+A task that loops in the kernel takes the timer's tick and the host's
+interrupts at cond_resched() (kw_cond_resched_poll()), but the host's
+event loop runs only when user code has run for 20 ms (traps.c) or the
+CPU idles. The browser's worker hears of the console's input and of its
+disks' completions in that event loop, so while one read() of 512 MiB
+from /dev/urandom ran, for seconds, keys typed at the console were not
+echoed until it ended.
+
+kw_cond_resched_poll() now yields to the host as well when the last
+yield was 20 ms ago, on the browser's one CPU and on CPU 0 of the kernel
+for several CPUs. Both paths share one clock (kw_yield_due(),
+kw_yield_now()), so user code and a loop in the kernel together yield no
+more often than either did. The poll reads the clock every 128 calls of
+cond_resched(), as it did when a timer was armed, and takes a tick that
+is due by that reading.
+
+A kernel thread may be in lazy TLB mode already when it yields; it stays
+so, where kw_yield_to_host() ended lazy mode for any task.
+
+Unkernel's, as 1c94328 (James O'Leary, Pooya Parsa) changed its port.
+
+diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
+--- a/arch/wasm/include/asm/irq.h
++++ b/arch/wasm/include/asm/irq.h
+@@ -34,6 +34,13 @@ struct pt_regs;
+ void wasm_poll_irqs(struct pt_regs *regs);
+ /* Nanoseconds until the next timer expiry, -1 if none. */
+ long long wasm_timer_timeout(void);
++/*
++ * The yield to the host every KW_YIELD_NS while the CPU is busy (irq.c):
++ * whether one is due at @now, and the yield itself, which returns the time
++ * after it.
++ */
++bool kw_yield_due(u64 now);
++u64 kw_yield_now(void);
+ 
+ #ifdef CONFIG_SMP
+ /* @cpu's word of pending interrupts. */
+diff --git a/arch/wasm/include/asm/tlbflush.h b/arch/wasm/include/asm/tlbflush.h
+--- a/arch/wasm/include/asm/tlbflush.h
++++ b/arch/wasm/include/asm/tlbflush.h
+@@ -15,7 +15,7 @@ void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr);
+ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+ 		     unsigned long end);
+ 
+-/* wasm_yield() from user mode; SMP: flushes do not wait for it (tlb.c). */
++/* wasm_yield() from task context; SMP: flushes do not wait for it (tlb.c). */
+ #ifdef CONFIG_SMP
+ void kw_yield_to_host(void);
+ #else
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -20,6 +20,7 @@
+ #include <asm/irq.h>
+ #include <asm/irq_regs.h>
+ #include <asm/time.h>
++#include <asm/tlbflush.h>
+ #include <asm/wasm.h>
+ 
+ /*
+@@ -155,13 +156,46 @@ void wasm_poll_irqs(struct pt_regs *regs)
+ 	irq_exit_rcu();
+ }
+ 
++/*
++ * Let the host's event loop run at least this often while the CPU is busy,
++ * in user mode (traps.c) or in a loop of the kernel's (below). A host whose
++ * devices answer only in its event loop, as the browser's worker does,
++ * hears of the console's input and of the disk's completions there.
++ */
++#define KW_YIELD_NS		(20 * NSEC_PER_MSEC)
++
++#ifdef CONFIG_SMP
++static DEFINE_PER_CPU(u64, kw_last_yield_ns_pcpu);
++#define kw_last_yield_ns (*this_cpu_ptr(&kw_last_yield_ns_pcpu))
++#else
++static u64 kw_last_yield_ns;
++#endif
++
++bool kw_yield_due(u64 now)
++{
++	return now - kw_last_yield_ns >= KW_YIELD_NS;
++}
++
++u64 kw_yield_now(void)
++{
++	u64 now;
++
++	kw_yield_to_host();
++	now = wasm_cpu_clock_get_monotonic();
++	kw_last_yield_ns = now;
++	return now;
++}
++
+ /* Calls of cond_resched() per poll: reading the clock is a host call. */
+ #define KW_RESCHED_POLL		128
+ 
+ static DEFINE_PER_CPU(unsigned int, kw_resched_calls);
+ 
+-static bool kw_irq_due(void)
++/* Whether an interrupt is pending, or the timer's is due at @now. */
++static bool kw_irq_due_at(u64 now)
+ {
++	long long expiry;
++
+ #ifdef CONFIG_SMP
+ 	if (kw_irq_pending())
+ 		return true;
+@@ -169,7 +203,8 @@ static bool kw_irq_due(void)
+ 	if (READ_ONCE(wasm_host_irqs))
+ 		return true;
+ #endif
+-	return wasm_timer_timeout() == 0;
++	expiry = READ_ONCE(wasm_timer_expiry);
++	return expiry >= 0 && (long long)now >= expiry;
+ }
+ 
+ /* Out of line, so that a call that does not poll does not clear a pt_regs. */
+@@ -189,20 +224,40 @@ static noinline void kw_resched_take_irqs(void)
+ 
+ /*
+  * __cond_resched(), before it looks at need_resched: take what is pending,
+- * as an interrupt arriving here. A loop that stays in the kernel would
+- * otherwise never see the tick that sets need_resched, so that its
+- * cond_resched() never let another task run. Direct reclaim is such a loop:
+- * once the OOM killer has a victim, the allocator retries until the victim
+- * has exited, and the victim needs the CPU for that (on SMP too, if it must
+- * run on this one; and the OOM reaper a timer).
++ * as an interrupt arriving here, and yield to the host every KW_YIELD_NS,
++ * on the one CPU of the browser's kernel and on CPU 0 of the kernel for
++ * several CPUs. A loop that stays in the kernel would otherwise never see
++ * the tick that sets need_resched, so that its cond_resched() never let
++ * another task run; and a host whose devices answer only in its
++ * event loop (the browser's worker) would not hear of the console's input,
++ * or end a disk's requests, until the loop ended: a read of 512 MiB from
++ * /dev/urandom stays in the kernel for seconds. Direct reclaim is such a
++ * loop too: once the OOM killer has a victim, the allocator retries until
++ * the victim has exited, and the victim needs the CPU for that (on SMP too,
++ * if it must run on this one; and the OOM reaper a timer).
+  */
+ void kw_cond_resched_poll(void)
+ {
++	u64 now;
++
+ 	if (likely(raw_cpu_inc_return(kw_resched_calls) % KW_RESCHED_POLL) ||
+ 	    irqs_disabled() || in_interrupt())
+ 		return;
+-	if (kw_irq_due())
++	now = wasm_cpu_clock_get_monotonic();
++#ifdef CONFIG_SMP
++	if (kw_irq_due_at(now))
+ 		kw_resched_take_irqs();
++	if (smp_processor_id() == 0 && kw_yield_due(now)) {
++		now = kw_yield_now();
++		if (kw_irq_due_at(now))
++			kw_resched_take_irqs();
++	}
++#else
++	if (kw_yield_due(now))
++		now = kw_yield_now();
++	if (kw_irq_due_at(now))
++		kw_resched_take_irqs();
++#endif
+ }
+ 
+ /* Called with interrupts disabled; the generic idle loop re-enables them. */
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -33,15 +33,6 @@
+  */
+ #define KW_SLICE	200000ULL
+ #define KW_ENTRY_COST	1000ULL
+-/* Let the host event loop breathe at least this often while user code runs. */
+-#define KW_YIELD_NS	(20 * NSEC_PER_MSEC)
+-
+-#ifdef CONFIG_SMP
+-static DEFINE_PER_CPU(u64, last_yield_ns_pcpu);
+-#define last_yield_ns (*this_cpu_ptr(&last_yield_ns_pcpu))
+-#else
+-static u64 last_yield_ns;
+-#endif
+ 
+ int show_unhandled_signals = 1;
+ 
+@@ -119,8 +110,8 @@ static void do_user_fault(struct pt_regs *regs, unsigned long addr,
+ 
+ static void do_user_interrupt(struct pt_regs *regs)
+ {
+-	u64 now = wasm_cpu_clock_get_monotonic();
+-	bool yield = now - last_yield_ns >= KW_YIELD_NS;
++	/* The host's event loop runs every KW_YIELD_NS (irq.c). */
++	bool yield = kw_yield_due(wasm_cpu_clock_get_monotonic());
+ 
+ 	/*
+ 	 * SMP: every CPU yields to its own host. CPU 0's serves the devices;
+@@ -131,19 +122,15 @@ static void do_user_interrupt(struct pt_regs *regs)
+ 	 * taken (an IPI's sender may be waiting), and TLB flushes sent during
+ 	 * it do not wait for it (tlb.c).
+ 	 */
+-	if (yield && !IS_ENABLED(CONFIG_SMP)) {
+-		kw_yield_to_host();
+-		last_yield_ns = wasm_cpu_clock_get_monotonic();
+-	}
++	if (yield && !IS_ENABLED(CONFIG_SMP))
++		kw_yield_now();
+ 
+ 	irqentry_enter_from_user_mode(regs);
+ 	wasm_poll_irqs(regs);
+ 	irqentry_exit_to_user_mode(regs);
+ 
+-	if (yield && IS_ENABLED(CONFIG_SMP)) {
+-		kw_yield_to_host();
+-		last_yield_ns = wasm_cpu_clock_get_monotonic();
+-	}
++	if (yield && IS_ENABLED(CONFIG_SMP))
++		kw_yield_now();
+ }
+ 
+ /* An arm64 task's loop; returns only when exec made the task x86's. */
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -231,18 +231,25 @@ void enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk)
+ }
+ 
+ /*
+- * The yield to the host every 20 ms of user code (traps.c). The host's
+- * event loop may take milliseconds there (on a secondary: the engine's
+- * finalizers and collections of freed JIT modules; on CPU 0 the devices
+- * too), and the CPU takes no interrupt meanwhile. It runs no user code and
+- * does no uaccess walk in it, so a flush need not wait for it: it counts
+- * as lazy (above) until it is back, and then flushes everything if a
+- * flusher marked it, before it runs user code again.
++ * The yield to the host every 20 ms while the CPU is busy, in user code or
++ * in a loop of the kernel's (traps.c, irq.c). The host's event loop may take
++ * milliseconds there (on a secondary: the engine's finalizers and
++ * collections of freed JIT modules; on CPU 0 the devices too), and the CPU
++ * takes no interrupt meanwhile. It runs no user code and does no uaccess
++ * walk in it, so a flush need not wait for it: it counts as lazy (above)
++ * until it is back, and then flushes everything if a flusher marked it,
++ * before it runs user code again. A kernel thread may be in lazy TLB mode
++ * already, and stays so.
+  */
+ void kw_yield_to_host(void)
+ {
+-	smp_store_release(this_cpu_ptr(&kw_tlb_lazy), 1);
++	bool was_lazy = this_cpu_read(kw_tlb_lazy);
++
++	if (!was_lazy)
++		smp_store_release(this_cpu_ptr(&kw_tlb_lazy), 1);
+ 	wasm_yield();
++	if (was_lazy)
++		return;
+ 	this_cpu_write(kw_tlb_lazy, 0);
+ 	smp_mb();
+ 	if (this_cpu_read(kw_tlb_stale)) {

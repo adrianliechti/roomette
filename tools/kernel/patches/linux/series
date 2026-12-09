@@ -9,6 +9,7 @@ smp-let-an-arch-wait-for-a-csd-and-wake-its-waiter.patch
 sched-let-an-arch-poll-its-pending-interrupts-in-con.patch
 eventpoll-pack-the-events-of-arch-wasm-s-x86-64-task.patch
 seccomp-let-an-arch-pick-a-task-s-strict-mode-syscal.patch
+lib-crc-wasm-CRC32-and-CRC32C-eight-bytes-at-a-time.patch
 wasm-add-the-Wasm-WebAssembly-architecture.patch
 wasm-run-x86-64-user-space-beside-arm64.patch
 wasm-emit-module-info-as-a-custom-section.patch
@@ -31,3 +32,4 @@ wasm-log-an-unhandled-user-fault-above-TASK_SIZE.patch
 wasm-an-x86-64-task-s-segfault-line-names-its-ip-and.patch
 wasm-expedite-RCU-s-grace-periods-once-the-machine-g.patch
 sched-a-new-process-begins-on-its-parent-s-CPU-where.patch
+wasm-yield-to-the-host-from-cond_resched-every-20-ms.patch
