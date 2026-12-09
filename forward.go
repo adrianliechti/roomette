@@ -118,6 +118,7 @@ func (l *lan) forwardUDP(loopback map[tcpip.Address]tcpip.Address) func(stack.Tr
 		if err != nil {
 			return false // refused: the stack answers that the port is unreachable
 		}
+		hearRefusals(host)
 		var wq waiter.Queue
 		ep, e := r.CreateEndpoint(&wq)
 		if e != nil {

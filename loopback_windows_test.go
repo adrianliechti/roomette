@@ -50,3 +50,30 @@ func TestLoopbackRefusesAtOnce(t *testing.T) {
 		}
 	}
 }
+
+// A UDP socket that the guest's datagrams leave by hears that the port has
+// no socket, which Go's sockets on Windows do not by themselves.
+func TestDatagramRefusalHeard(t *testing.T) {
+	at, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := at.LocalAddr().(*net.UDPAddr)
+	at.Close()
+	c, err := net.DialUDP("udp", nil, closed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := hearRefusals(c); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	start := time.Now()
+	if _, err = c.Read(make([]byte, 16)); !datagramRefused(err) {
+		t.Fatalf("a datagram to a port that nothing has: %v after %v, want a refusal", err, time.Since(start))
+	}
+}

@@ -53,6 +53,26 @@ func synOnce(fd windows.Handle) error {
 	return windows.WSAIoctl(fd, sioTCPInitialRTO, (*byte)(unsafe.Pointer(&parameters)), uint32(unsafe.Sizeof(parameters)), nil, 0, &n, nil, 0)
 }
 
+// hearRefusals has a UDP socket report that the port which it sent to has
+// no socket (SIO_UDP_CONNRESET), as its next read's error. Windows does so
+// by itself, and Go turns it off for every UDP socket that it opens there
+// (go.dev/issue/5834): without it a read waits for an answer that does not
+// come, and so would the guest's program.
+func hearRefusals(c *net.UDPConn) error {
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return err
+	}
+	if e := raw.Control(func(fd uintptr) {
+		var n uint32
+		on := uint32(1)
+		err = windows.WSAIoctl(windows.Handle(fd), windows.SIO_UDP_CONNRESET, (*byte)(unsafe.Pointer(&on)), uint32(unsafe.Sizeof(on)), nil, 0, &n, nil, 0)
+	}); e != nil {
+		return e
+	}
+	return err
+}
+
 // datagramRefused is whether a UDP socket's error says that the port which
 // it last sent to has no socket: the host's answer to the datagram, which
 // Windows reports as a connection that was reset.
