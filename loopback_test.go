@@ -97,7 +97,8 @@ func TestSharedLoopback(t *testing.T) {
 	closed, loop4, loop6, any, udp, stale, done, udpAny := free[0], free[1], free[2], free[3], free[4], free[5], free[6], free[7]
 
 	// The host's programs, which reach the guest's once these listen.
-	type reply struct{ what, got string }
+	type reply struct{ what, got, how string }
+	began := time.Now()
 	fromHost := make(chan []reply, 1)
 	go func() {
 		var got []reply
@@ -114,7 +115,7 @@ func TestSharedLoopback(t *testing.T) {
 				}
 				time.Sleep(100 * time.Millisecond)
 			}
-			got = append(got, reply{what, last})
+			got = append(got, reply{what: what, got: last})
 		}
 		tcp("loopback of IPv4", "127.0.0.1:"+loop4, "GUEST-LOOP4\n")
 		tcp("loopback of IPv6", "127.0.0.1:"+loop6, "GUEST-LOOP6\n")
@@ -125,19 +126,34 @@ func TestSharedLoopback(t *testing.T) {
 			tcp("from ::1", "[::1]:"+loop4, "GUEST-LOOP4\n")
 		}
 		datagram := func(what, port string) {
-			var last string
+			// How each datagram fared, for a test that fails: when it was
+			// sent, since the test began, and what came of it.
+			var last, how string
 			for until := time.Now().Add(30 * time.Second); ctx.Err() == nil && time.Now().Before(until) && last != "to the guest"; {
-				if c, err := net.Dial("udp4", "127.0.0.1:"+port); err == nil {
-					c.Write([]byte("to the guest"))
+				sent := time.Since(began)
+				c, err := net.Dial("udp4", "127.0.0.1:"+port)
+				if err == nil {
+					_, err = c.Write([]byte("to the guest"))
 					c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 					buf := make([]byte, 100)
-					k, _ := c.Read(buf)
+					k, e := c.Read(buf)
 					c.Close()
-					last = string(buf[:k])
+					if last = string(buf[:k]); err == nil {
+						err = e
+					}
 				}
+				how += fmt.Sprintf("\n\tat %.2f s, after %v: %q, %v", sent.Seconds(), (time.Since(began) - sent).Round(time.Millisecond), last, err)
 				time.Sleep(100 * time.Millisecond)
 			}
-			got = append(got, reply{what, last})
+			// Whether the host still has the port open for the guest: a
+			// socket of this test's cannot have it then.
+			if c, err := net.ListenPacket("udp4", "127.0.0.1:"+port); err == nil {
+				c.Close()
+				how += "\n\tthe port is closed on the host afterwards"
+			} else {
+				how += "\n\tthe port is open on the host afterwards"
+			}
+			got = append(got, reply{what, last, how})
 		}
 		datagram("UDP", udp)
 		// A service at all addresses answers from a socket that is not the
@@ -148,7 +164,7 @@ func TestSharedLoopback(t *testing.T) {
 		if r, err := http.Get("http://127.0.0.1:" + bothPort + "/"); err == nil {
 			b, _ := io.ReadAll(r.Body)
 			r.Body.Close()
-			got = append(got, reply{"own", string(b)})
+			got = append(got, reply{what: "own", got: string(b)})
 		}
 		// The guest ends once the host is done.
 		for ctx.Err() == nil {
@@ -204,7 +220,11 @@ echo "stale: $(($($B date +%s) - start < 3))"
 (while :; do $B nc -l -p ` + any + ` -e /bin/echo GUEST-ANY; done) &
 (while :; do $B nc -u -l -s 127.0.0.1 -p ` + udp + ` -e /bin/cat; done) &
 (while :; do $B nc -u -l -p ` + udpAny + ` -e /bin/cat; done) &
+echo "services from $(up)"
 while ! $B nc -l -p ` + done + ` -e /bin/echo DONE; do :; done
+# The guest's UDP sockets, with their peers, once the host is done.
+echo "sockets at $(up):"
+$B cat /proc/net/udp /proc/net/udp6
 # The answer is on its way to the host while the guest still runs.
 $B sleep 1
 exec $B poweroff -f
@@ -229,7 +249,7 @@ exec $B poweroff -f
 		"from ::1": "GUEST-LOOP4\n", "UDP": "to the guest", "UDP at all addresses": "to the guest", "own": "HOST-OWN from 127.0.0.1\n"}
 	for _, r := range <-fromHost {
 		if r.got != want[r.what] {
-			t.Errorf("the host's program, %s: %q, want %q\n%s", r.what, r.got, want[r.what], out)
+			t.Errorf("the host's program, %s: %q, want %q%s\n%s", r.what, r.got, want[r.what], r.how, out)
 		}
 	}
 	// The guest's ports are the host's no more.
