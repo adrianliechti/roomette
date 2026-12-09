@@ -170,10 +170,15 @@ echo "tcp v4: $($B wget -qO- http://127.0.0.1:` + hostPort + `/)"
 echo "tcp v6: $($B wget -qO- http://[::1]:` + hostPort + `/)"
 echo "udp v4: $(echo loop | $B nc -u -w 2 127.0.0.1 ` + udpPort + `)"
 # Ports that neither side has are refused at once, TCP and UDP.
+up() { $B cut -d' ' -f1 /proc/uptime; }
 start=$($B date +%s)
+t0=$(up)
 $B nc -w 5 127.0.0.1 ` + closed + ` < /dev/null && echo "connected to a closed port"
+t1=$(up)
 $B nc -w 5 ::1 ` + closed + ` < /dev/null && echo "connected to a closed port"
+t2=$(up)
 echo x | $B nc -u -w 5 127.0.0.1 ` + closed + `
+echo "refused from $t0: TCP by $t1 and $t2, UDP by $(up)"
 echo "refused: $(($($B date +%s) - start < 3))"
 # A network namespace of its own, as a container with its own network has,
 # has a loopback of its own: the host's server is not there.

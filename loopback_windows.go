@@ -40,15 +40,18 @@ const sioTCPInitialRTO = 0x98000011
 // loopback: one that is never sent again is refused at once, as on other
 // systems. A system that knows no such setting refuses as late as before.
 var toLoopback = net.Dialer{Timeout: forwardTimeout, Control: func(_, _ string, c syscall.RawConn) error {
-	return c.Control(func(fd uintptr) {
-		parameters := struct {
-			rtt   uint16
-			again uint8
-		}{0xffff, 0xfe}
-		var n uint32
-		windows.WSAIoctl(windows.Handle(fd), sioTCPInitialRTO, (*byte)(unsafe.Pointer(&parameters)), uint32(unsafe.Sizeof(parameters)), nil, 0, &n, nil, 0)
-	})
+	return c.Control(func(fd uintptr) { synOnce(windows.Handle(fd)) })
 }}
+
+// synOnce has a socket that is not connected yet never send its SYN again.
+func synOnce(fd windows.Handle) error {
+	parameters := struct {
+		rtt   uint16
+		again uint8
+	}{0xffff, 0xfe}
+	var n uint32
+	return windows.WSAIoctl(fd, sioTCPInitialRTO, (*byte)(unsafe.Pointer(&parameters)), uint32(unsafe.Sizeof(parameters)), nil, 0, &n, nil, 0)
+}
 
 // datagramRefused is whether a UDP socket's error says that the port which
 // it last sent to has no socket: the host's answer to the datagram, which
