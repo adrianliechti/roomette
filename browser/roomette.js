@@ -28,6 +28,116 @@ const encoder = new TextEncoder();
 // there yet.
 const EARLY = 1 << 20;
 
+// How much a stream's writer may be ahead of the guest before it waits,
+// and how much its reader takes before it says so.
+const AHEAD = 256 << 10;
+const TOOK = 64 << 10;
+
+// The page's end of a stream whose other end is the worker's (relay of
+// worker.js): {readable, writable, close}, and fail for a guest that is
+// over. Each side waits for the other: the guest sends on as readable is
+// read, and a write to writable takes as long as the guest needs to have
+// room for it. The stream is over once the page or the guest closed it, or
+// it failed: readable ends after what came, or fails, and a write fails.
+function stream(port, what, over) {
+  const chunks = []; // what came and was not read yet
+  let done = false; // the guest sends no more
+  let closed = false; // the stream is over
+  let failure = null;
+  let wanted = null; // gives readable what it waits for
+  let resume = null; // lets the write go on that waits for the guest
+  let took = 0, ahead = 0;
+  const arrived = () => {
+    const give = wanted;
+    wanted = null;
+    if (give) give();
+  };
+  const release = () => {
+    const go = resume;
+    resume = null;
+    if (go) go();
+  };
+  const finish = () => {
+    if (closed) return;
+    closed = true;
+    port.close();
+    release();
+    arrived();
+    over();
+  };
+  const close = () => {
+    if (!closed) port.postMessage({ type: "close" });
+    finish();
+  };
+  const fail = (message) => {
+    if (closed) return;
+    failure = new Error(`roomette: ${what}: ${message}`);
+    finish();
+  };
+  // The next of what there is for readable, if there is something.
+  const feed = (controller) => {
+    if (chunks.length) {
+      const chunk = chunks.shift();
+      controller.enqueue(chunk);
+      took += chunk.length;
+      if (took >= TOOK || !chunks.length) {
+        port.postMessage({ type: "took", n: took });
+        took = 0;
+      }
+    } else if (failure) controller.error(failure);
+    else if (done || closed) controller.close();
+    else return false;
+    return true;
+  };
+  port.onmessage = (e) => {
+    const m = e.data;
+    if (closed) return;
+    if (m.type === "data") chunks.push(new Uint8Array(m.data));
+    else if (m.type === "end") done = true;
+    else if (m.type === "error") return fail(m.message);
+    else if (m.type === "close") return finish();
+    else if (m.type === "sent") {
+      ahead -= m.n;
+      if (ahead <= AHEAD) release();
+      return;
+    } else return;
+    arrived();
+  };
+  const readable = new ReadableStream({
+    pull(controller) {
+      if (feed(controller)) return undefined;
+      return new Promise((resolve) => {
+        wanted = () => {
+          feed(controller);
+          resolve();
+        };
+      });
+    },
+    // Nothing is given to a reader that left.
+    cancel() {
+      wanted = null;
+      close();
+    },
+  });
+  // One write at a time, which is how a WritableStream writes.
+  const writable = new WritableStream({
+    write(chunk) {
+      if (failure) throw failure;
+      if (closed) throw new Error(`roomette: ${what}: the stream is closed`);
+      const data = typeof chunk === "string" ? encoder.encode(chunk)
+        : chunk instanceof ArrayBuffer ? new Uint8Array(chunk.slice(0)) : new Uint8Array(chunk);
+      ahead += data.length;
+      port.postMessage({ type: "data", data }, [data.buffer]);
+      return ahead > AHEAD ? new Promise((resolve) => (resume = resolve)) : undefined;
+    },
+    close() {
+      if (!closed) port.postMessage({ type: "end" });
+    },
+    abort: close,
+  });
+  return { readable, writable, close, fail };
+}
+
 // bytes is what a source holds: bytes as they are, or those of a Blob, a
 // Response, or an address that is fetched.
 async function bytes(source) {
@@ -122,6 +232,8 @@ export class Machine extends EventTarget {
   #done;
   #stopped = null;
   #over = false;
+  #streams = new Set(); // the open streams' fail
+  #listeners = new Map(); // what takes the guest's streams, by port
 
   /** The TCP ports that the guest's programs listen on. */
   ports = [];
@@ -173,6 +285,22 @@ export class Machine extends EventTarget {
             this.#asked.get(m.id)?.(m.data);
             this.#asked.delete(m.id);
             break;
+          case "accept": {
+            // A program of the guest opened a stream to a port of the
+            // page's (listen).
+            const s = this.#stream(e.ports[0], `port ${m.port} of the page`);
+            const accept = this.#listeners.get(m.port);
+            if (!accept) s.close();
+            else {
+              try {
+                accept(s);
+              } catch (err) {
+                s.close();
+                reportError(err);
+              }
+            }
+            break;
+          }
           case "exit":
             this.#end(m.code);
             this.dispatchEvent(new MessageEvent("exit", { data: m.code }));
@@ -207,7 +335,19 @@ export class Machine extends EventTarget {
     if (serving === this) serving = null;
     for (const answer of this.#asked.values()) answer(null);
     this.#asked.clear();
+    this.#listeners.clear();
+    // What the guest still had to say on its streams does not come.
+    for (const fail of [...this.#streams]) fail("the guest is over");
+    this.#streams.clear();
     this.#done(code);
+  }
+
+  // The page's end of a stream to the worker, which fails when the guest
+  // is over.
+  #stream(port, what) {
+    const s = stream(port, what, () => this.#streams.delete(s.fail));
+    this.#streams.add(s.fail);
+    return { readable: s.readable, writable: s.writable, close: s.close };
   }
 
   // The console's output from before the first listener is kept for it:
@@ -253,47 +393,39 @@ export class Machine extends EventTarget {
    * AF_VSOCK socket. What the guest sends is readable, a stream of
    * Uint8Arrays, which fails if the guest refuses or resets the stream.
    * Closing writable ends the page's direction, and the guest's goes on;
-   * close ends both.
+   * close ends both, as the guest's program does when it closes its end.
+   * Each side waits for the other: the guest's program for readable to be
+   * read, and a write for the guest to have room.
    */
   connect(port, { vsock = false } = {}) {
     if (!(Number.isInteger(port) && port > 0 && port < (vsock ? 2 ** 32 - 1 : 65536))) throw new RangeError(`roomette: port ${port}`);
     if (this.#over) throw new Error("roomette: the guest is over");
     const { port1, port2 } = new MessageChannel();
-    let closed = false;
-    const close = () => {
-      if (closed) return;
-      closed = true;
-      port1.postMessage({ type: "close" });
-      port1.close();
+    this.#worker.postMessage({ type: "connect", port, vsock, flow: true }, [port2]);
+    return this.#stream(port1, `port ${port} of the guest`);
+  }
+
+  /**
+   * Takes the streams that the guest's programs open to a port of the
+   * page: an AF_VSOCK stream to that port of the host (CID 2), as kwbox
+   * vsock open PORT opens one. accept is called with each, a stream as
+   * connect gives it. Until the page listens, and after close of what
+   * this returns, the guest's program is refused.
+   */
+  listen(port, accept) {
+    if (!(Number.isInteger(port) && port > 0 && port < 2 ** 32 - 1) || port === REPORT) throw new RangeError(`roomette: port ${port}`);
+    if (typeof accept !== "function") throw new TypeError("roomette: listen takes a function for the streams");
+    if (this.#over) throw new Error("roomette: the guest is over");
+    if (this.#listeners.has(port)) throw new Error(`roomette: the page listens on port ${port} already`);
+    this.#listeners.set(port, accept);
+    this.#worker.postMessage({ type: "listen", port });
+    return {
+      close: () => {
+        if (this.#listeners.get(port) !== accept) return;
+        this.#listeners.delete(port);
+        if (!this.#over) this.#worker.postMessage({ type: "unlisten", port });
+      },
     };
-    const readable = new ReadableStream({
-      start(controller) {
-        port1.onmessage = (e) => {
-          const m = e.data;
-          if (closed) return;
-          if (m.type === "data") controller.enqueue(new Uint8Array(m.data));
-          else if (m.type === "end") controller.close();
-          else if (m.type === "error") {
-            controller.error(new Error(`roomette: port ${port} of the guest: ${m.message}`));
-            close();
-          }
-        };
-      },
-      cancel: close,
-    });
-    const writable = new WritableStream({
-      write(chunk) {
-        if (closed) throw new Error("roomette: the stream is closed");
-        const data = typeof chunk === "string" ? encoder.encode(chunk) : new Uint8Array(chunk);
-        port1.postMessage({ type: "data", data }, [data.buffer]);
-      },
-      close() {
-        if (!closed) port1.postMessage({ type: "end" });
-      },
-      abort: close,
-    });
-    this.#worker.postMessage({ type: "connect", port, vsock }, [port2]);
-    return { readable, writable, close };
   }
 
   /**
@@ -317,7 +449,7 @@ export class Machine extends EventTarget {
         });
       });
     }
-    listen();
+    attend();
     if (!this.#over) serving = this;
     return {
       scope: registration.scope,
@@ -325,9 +457,10 @@ export class Machine extends EventTarget {
     };
   }
 
-  // The service worker's stream to a port: sw.js asks every page for it.
-  relay(port, channel) {
-    this.#worker.postMessage({ type: "connect", port, vsock: false }, [channel]);
+  // The service worker's stream to a port: sw.js asks every page for it,
+  // and says whether its end keeps to the streams' flow (worker.js).
+  relay(port, channel, flow) {
+    this.#worker.postMessage({ type: "connect", port, vsock: false, flow }, [channel]);
   }
 
   // ask is the worker's answer to a question, or null once the guest is
@@ -374,16 +507,20 @@ export class Machine extends EventTarget {
   }
 }
 
+// The port of the host where the guest reports its own ports, which is
+// not the page's to listen on (LOOPBACK_REPORT of worker.js).
+const REPORT = 0x6b770001;
+
 // The guest whose ports the page serves, and the page's ear for the
 // service worker, which asks the pages of its origin for a stream to a
-// port: {type: "roomette:connect", id, port}. The page that has the guest
-// answers with {type: "roomette:stream", id} and a MessagePort, and one
-// that has none with {type: "roomette:none", id} (sw.js).
+// port: {type: "roomette:connect", id, port, flow}. The page that has the
+// guest answers with {type: "roomette:stream", id} and a MessagePort, and
+// one that has none with {type: "roomette:none", id} (sw.js).
 let serving = null;
-let listening = false;
-function listen() {
-  if (listening) return;
-  listening = true;
+let attending = false;
+function attend() {
+  if (attending) return;
+  attending = true;
   navigator.serviceWorker.addEventListener("message", (e) => {
     const m = e.data;
     if (!m || m.type !== "roomette:connect" || !e.source) return;
@@ -393,7 +530,7 @@ function listen() {
     }
     const { port1, port2 } = new MessageChannel();
     e.source.postMessage({ type: "roomette:stream", id: m.id }, [port1]);
-    serving.relay(m.port, port2);
+    serving.relay(m.port, port2, !!m.flow);
   });
   navigator.serviceWorker.startMessages();
 }
