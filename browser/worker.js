@@ -21,19 +21,23 @@
 //
 // The page (roomette.js) sends {type: "boot", ...} with what the guest is
 // (see boot), and then {type: "input", data}, {type: "resize", columns,
-// rows}, {type: "connect", port} with a MessagePort, {type: "stats", id},
-// {type: "disks", id} and {type: "stop"}. The worker sends {type: "ready",
-// disks} once the kernel runs, {type: "output", data} with what the
-// console prints, {type: "ports", tcp, udp} with the ports that the guest's
-// programs listen on whenever they change, {type: "exit", code}, {type:
-// "error", message, stack, disk}, {type: "answer", id, data} to "stats"
-// and "disks", and {type: "stopped"}.
+// rows}, {type: "connect", port} with a MessagePort, {type: "listen",
+// port}, {type: "unlisten", port}, {type: "stats", id}, {type: "disks",
+// id} and {type: "stop"}. The worker sends {type: "ready", disks} once the
+// kernel runs, {type: "output", data} with what the console prints, {type:
+// "ports", tcp, udp} with the ports that the guest's programs listen on
+// whenever they change, {type: "accept", port} with a MessagePort, {type:
+// "exit", code}, {type: "error", message, stack, disk}, {type: "answer",
+// id, data} to "stats" and "disks", and {type: "stopped"}.
 //
 // The guest's TCP ports are the page's too: a MessagePort that comes with
 // "connect" is a stream to that port of the guest's loopback (connect,
 // below), or with vsock: true to a port of the guest's AF_VSOCK sockets.
 // The virtio-vsock device carries both, the first to kwbox loopback in the
 // guest, which the Go host's shared localhost (Config.Loopback) uses too.
+// And the page has ports for the guest's programs: after "listen" every
+// stream that one of them opens to that port of the host (CID 2) is a
+// MessagePort that comes with "accept".
 
 import { Block } from "./host/blk.js";
 import { Console } from "./host/console.js";
@@ -98,9 +102,17 @@ let guest = null;
 // report tells the page of what stopped the guest, or kept it from
 // starting: the error's message, its stack and, if a disk is why, which.
 function report(err) {
-  closeDisks();
-  flushOutput();
+  halt();
   postMessage({ type: "error", message: String(err && err.message || err), stack: err && err.stack, disk: err && err.disk });
+}
+
+// halt is the guest's end for what is outside it: its disks hold what it
+// wrote, its streams fail, also those that are not this page's (sw.js),
+// and the page has all that the console printed.
+function halt() {
+  closeDisks();
+  guest?.sockets?.stopped("the guest is over");
+  flushOutput();
 }
 
 // closeDisks has the disks' files hold what the guest wrote, and lets
@@ -121,34 +133,75 @@ function closeDisks() {
 // describe is a disk as the page sees it.
 const describe = (d) => ({ device: d.device, name: d.label, size: d.size, readOnly: !!d.readOnly, ...d.info() });
 
-// connect relays a MessagePort to a TCP port of the guest's loopback, or
-// to a port of its AF_VSOCK sockets: {type: "data", data} both ways,
-// {type: "end"} from the port's end for the end of what it sends, {type:
-// "close"} for both directions, and {type: "end"} or {type: "error",
-// message} from the guest's.
-function connect(port, vsock, channel) {
-  if (!guest?.sockets) {
-    channel.postMessage({ type: "error", message: "the guest is not running" });
-    return;
-  }
-  const c = guest.sockets.dial(vsock ? port : LOOPBACK_RELAY);
-  if (!vsock) c.write(encoder.encode(`t4 ${port}\n`));
+// relay has a MessagePort be a stream's other end: {type: "data", data}
+// both ways, {type: "end"} from either end for the end of what it sends,
+// {type: "close"} for a stream that either end closed, and {type: "error",
+// message} for one that failed. After the last two nothing more comes.
+//
+// With flow each side waits for the other: the port's end says {type:
+// "took", n} once its reader has n of the bytes that came, and the guest
+// sends no more than a buffer's worth ahead of that; and it hears {type:
+// "sent", n} once the guest has n of the bytes that it wrote, which is
+// when it may write as many again. Without flow everything is taken as
+// it comes, which a port's end that says neither relies on. refused is
+// what a stream that the guest did not take says.
+function relay(c, channel, flow, refused) {
+  c.manual = !!flow;
   c.ondata = (d) => channel.postMessage({ type: "data", data: d }, [d.buffer]);
   c.onend = () => channel.postMessage({ type: "end" });
-  c.onerror = (why) => channel.postMessage({
-    type: "error",
-    message: why !== "refused" ? why : vsock ? `nothing of the guest listens on port ${port} of its sockets`
-      : "the guest does not relay ports yet (kwbox loopback)",
-  });
+  const last = (m) => {
+    channel.postMessage(m);
+    channel.close();
+  };
+  c.onerror = (why) => last({ type: "error", message: why === "refused" ? refused : why });
+  c.onclose = () => last({ type: "close" });
+  if (flow) {
+    // Told in batches: a packet has a few KiB.
+    let sent = 0;
+    c.onsent = (n) => {
+      sent += n;
+      if (c.out.length && sent < SENT_BATCH) return;
+      channel.postMessage({ type: "sent", n: sent });
+      sent = 0;
+    };
+  }
   channel.onmessage = (e) => {
     const m = e.data;
-    if (m.type === "data") c.write(new Uint8Array(m.data));
+    if (m.type === "data") {
+      // What a stream that is over takes no more is as good as sent.
+      const data = new Uint8Array(m.data);
+      if (!c.write(data) && flow) channel.postMessage({ type: "sent", n: data.length });
+    } else if (m.type === "took") c.took(m.n);
     else if (m.type === "end") c.end();
     else if (m.type === "close") {
       c.close();
       channel.close();
     }
   };
+}
+const SENT_BATCH = 64 << 10;
+
+// connect relays a MessagePort to a TCP port of the guest's loopback, or
+// to a port of its AF_VSOCK sockets.
+function connect(port, vsock, flow, channel) {
+  if (!guest?.sockets) {
+    channel.postMessage({ type: "error", message: "the guest is not running" });
+    return;
+  }
+  const c = guest.sockets.dial(vsock ? port : LOOPBACK_RELAY);
+  if (!vsock) c.write(encoder.encode(`t4 ${port}\n`));
+  relay(c, channel, flow, vsock ? `nothing of the guest listens on port ${port} of its sockets`
+    : "the guest does not relay ports yet (kwbox loopback)");
+}
+
+// listen has the page take the streams that the guest's programs open to
+// a port of the host: each is a MessagePort for the page.
+function listen(port) {
+  guest?.sockets?.listen(port, (c) => {
+    const { port1, port2 } = new MessageChannel();
+    relay(c, port1, true);
+    postMessage({ type: "accept", port }, [port2]);
+  });
 }
 
 onmessage = async (e) => {
@@ -168,7 +221,13 @@ onmessage = async (e) => {
       guest?.console?.resize(msg.columns, msg.rows);
       break;
     case "connect":
-      connect(msg.port, msg.vsock, e.ports[0]);
+      connect(msg.port, msg.vsock, msg.flow, e.ports[0]);
+      break;
+    case "listen":
+      if (msg.port !== LOOPBACK_REPORT) listen(msg.port);
+      break;
+    case "unlisten":
+      if (msg.port !== LOOPBACK_REPORT) guest?.sockets?.unlisten(msg.port);
       break;
     case "stats":
       postMessage({ type: "answer", id: msg.id, data: guest?.stats?.() ?? null });
@@ -179,8 +238,7 @@ onmessage = async (e) => {
     case "stop":
       // The page ends the guest: as a machine whose power goes, with what
       // its disks were told to keep.
-      closeDisks();
-      flushOutput();
+      halt();
       postMessage({ type: "stopped" });
       break;
   }
@@ -478,8 +536,7 @@ async function boot({
       yielder.port2.postMessage(0);
     })),
     proc_exit: new WebAssembly.Suspending((code) => {
-      closeDisks();
-      flushOutput();
+      halt();
       postMessage({ type: "exit", code });
       return new Promise(() => {}); // the kernel stops here
     }),

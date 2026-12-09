@@ -4,14 +4,22 @@
 // and one of an x86-64 program that it writes with printf, shows the pages
 // of a web server of the guest's in the page's frame, and prints the
 // console. Then what the SDK has besides (../../browser): the console's
-// size, streams to the guest's TCP ports and to its AF_VSOCK sockets, a
-// disk in the browser's private file system that is there again after the
-// page is loaded again and that a second page cannot have, an image as a
-// read-only disk, and a guest of the SDK alone, with files of its own in
-// its initramfs and a disk in memory:
+// size, streams to the guest's TCP ports and to its AF_VSOCK sockets,
+// streams that the guest's programs open to a port of the page, each side
+// of a stream waiting for the other, how a stream ends for both, a disk in
+// the browser's private file system that is there again after the page is
+// loaded again and that a second page cannot have, an image as a read-only
+// disk, a guest of the SDK alone, with files of its own in its initramfs
+// and a disk in memory, and what waits for a guest when it ends:
 //
 //	go run ./examples/browser -addr 127.0.0.1:8080 &
 //	node examples/browser/e2e.cjs http://127.0.0.1:8080/
+//
+// With wsecho in the guest (./wsecho), also the WebSockets of a page of
+// the guest's, and a redirect from one of the guest's ports to another:
+//
+//	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o DIR/wsecho ./examples/browser/wsecho
+//	go run ./examples/browser -addr 127.0.0.1:8080 -files DIR &
 //
 // Add ?jit=0 to the address to time the interpreters alone, or ?jit=timed
 // to have the translators measure their times.
@@ -109,6 +117,113 @@ function expect(what, got, want) {
   if (!ok) throw new Error(`${what}: ${JSON.stringify(got)}, not ${want instanceof RegExp ? want : JSON.stringify(want)}`);
 }
 
+// sockets checks what a page of the guest's has through the service
+// worker besides its requests: WebSockets, which the script that the
+// service worker puts first into the page opens, and a redirect to
+// another of the guest's ports. wsecho is the guest's server.
+async function sockets(page, lap) {
+  await run(page, "/wsecho > /tmp/wsecho.log 2>&1 & true");
+  await page.waitForFunction(() => window.roomette.ports().includes(8090) && window.roomette.ports().includes(8091), null, { timeout: 120000, polling: 200 });
+  await page.evaluate(() => window.roomette.open(8090));
+  await page.frameLocator("#frame").locator("h1", { hasText: "wsecho" }).waitFor({ timeout: 120000 });
+  const got = await page.locator("#frame").evaluate(async (f) => {
+    const w = f.contentWindow;
+    const W = w.WebSocket;
+    // A WebSocket that is open, with next for its messages in turn and
+    // closed for how it ends.
+    const open = (address, protocols) => new Promise((resolve, reject) => {
+      const s = new W(address, protocols);
+      const inbox = [];
+      let wake = null;
+      s.addEventListener("message", (e) => {
+        inbox.push(e.data);
+        if (wake) wake();
+      });
+      s.next = async () => {
+        while (!inbox.length) await new Promise((r) => (wake = r));
+        return inbox.shift();
+      };
+      s.closed = new Promise((r) => s.addEventListener("close", (e) => r([e.code, e.reason, e.wasClean])));
+      s.onopen = () => resolve(s);
+      s.onerror = () => reject(new Error(`no WebSocket at ${address}`));
+    });
+    const out = {
+      first: new URL(w.document.head.firstElementChild.src).pathname,
+      mode: w.document.compatMode,
+    };
+    const s = await open(`ws://${w.location.host}/ws`, ["other", "echo"]);
+    Object.assign(out, { own: s instanceof W && s.constructor === W, url: s.url, protocol: s.protocol, state: [s.readyState, W.OPEN, s.OPEN] });
+    s.send("hello");
+    out.text = await s.next();
+    s.binaryType = "arraybuffer";
+    s.send(new Uint8Array([1, 2, 3]));
+    out.binary = [...new Uint8Array(await s.next())];
+    s.send("ping");
+    out.pong = await s.next();
+    s.send("fragments");
+    out.fragments = await s.next();
+    s.send("binary 3000000");
+    const big = new Uint8Array(await s.next());
+    out.big = [big.length, big.every((v, i) => v === (i & 255))];
+    const mine = new Uint8Array(1 << 20).map((_, i) => i * 7);
+    s.send(mine);
+    const back = new Uint8Array(await s.next());
+    out.echoed = [back.length, back.every((v, i) => v === mine[i]), s.bufferedAmount];
+    s.binaryType = "blob";
+    s.send(new Blob(["a ", "blob"]));
+    s.send("after the blob");
+    out.order = [await (await s.next()).text(), await s.next()];
+    s.close(1000, "done");
+    out.closed = [await s.closed, s.readyState];
+    // The server's close, and an address of the page's own port by its
+    // path.
+    const second = await open("/port/8090/ws");
+    second.send("close");
+    out.server = await second.closed;
+    // A port that nothing listens on, and an address that is none of the
+    // guest's, which is the browser's own WebSocket.
+    out.refused = await open("ws://localhost:8099/").then(() => "open", (err) => err.message);
+    const other = new W("wss://roomette.invalid/");
+    out.other = [other instanceof W, other.constructor === W];
+    other.close();
+    const page = await w.fetch("/other");
+    out.redirected = [new URL(page.url).pathname + new URL(page.url).search, await page.text()];
+    return out;
+  });
+  expect("the WebSockets of a page of the guest's", JSON.stringify(got, null, 1), JSON.stringify({
+    first: "/port/ws.js",
+    mode: "CSS1Compat",
+    own: true,
+    url: `ws://${new URL(page.url()).host}/ws`,
+    protocol: "echo",
+    state: [1, 1, 1],
+    text: "hello",
+    binary: [1, 2, 3],
+    pong: "pong are you there",
+    fragments: "in three frames",
+    big: [3000000, true],
+    echoed: [1 << 20, true, 0],
+    order: ["a blob", "after the blob"],
+    closed: [[1000, "done", true], 3],
+    server: [4001, "bye", true],
+    refused: "no WebSocket at ws://localhost:8099/",
+    other: [true, false],
+    redirected: ["/port/8091/there?from=8090", "<h1>port 8091, from 8090</h1>"],
+  }, null, 1));
+  // A page that goes takes its WebSockets with it, as it does the
+  // browser's own: the guest's server reads that it went away (1001).
+  await page.locator("#frame").evaluate(async (f) => {
+    const s = new f.contentWindow.WebSocket("/ws");
+    await new Promise((resolve, reject) => {
+      s.onopen = resolve;
+      s.onerror = () => reject(new Error("no WebSocket at /ws"));
+    });
+    f.src = "about:blank";
+  });
+  expect("the WebSocket of a page that went", await run(page, "sleep 0.5; grep -c 'the page closed: 1001' /tmp/wsecho.log"), "1");
+  lap("a page of the guest's with WebSockets, which end with it, and a redirect to another of the guest's ports");
+}
+
 // sdk checks what the SDK does besides the console and the ports' pages,
 // in the page whose guest serves port 8080.
 async function sdk(page, browser, url, lap) {
@@ -154,6 +269,107 @@ async function sdk(page, browser, url, lap) {
   const nobody = await page.evaluate(() => window.all(window.roomette.vm.connect(7001, { vsock: true }).readable).catch((err) => err.message));
   expect("a stream to a socket that nothing listens on", nobody, /nothing of the guest listens on port 7001/);
   lap("streams to a TCP port and to a socket of the guest");
+
+  // A port of the page's, which a program of the guest opens a stream to:
+  // its input and output are the stream, and its errors the console.
+  await page.evaluate(() => {
+    window.heard = [];
+    window.listener = window.roomette.vm.listen(5000, async (s) => {
+      const w = s.writable.getWriter();
+      await w.write("the page\n");
+      await w.close();
+      window.heard.push(await window.all(s.readable));
+    });
+  });
+  const open = `kwbox vsock open 0,1=5000 -- /bin/sh -c 'read -r line; echo "the guest heard $line"; echo "said to $line" >&2'`;
+  expect("a program of the guest with a stream to port 5000 of the page", await run(page, open), "said to the page");
+  await page.waitForFunction(() => window.heard.length === 1, null, { timeout: 10000 });
+  expect("what the page heard on its port 5000", await page.evaluate(() => window.heard[0]), "the guest heard the page\n");
+  await page.evaluate(() => window.listener.close());
+  expect("a stream to a port that the page listens on no more", await run(page, `${open} 2>/dev/null; echo status=$?`), /^status=[1-9]/);
+  lap("a stream from a program of the guest to a port of the page");
+
+  // Each side waits for the other. The guest's program does not get rid
+  // of 16 MiB that the page does not read,
+  await page.evaluate(() => {
+    window.flow = [];
+    window.roomette.vm.listen(5001, (s) => window.flow.push(s));
+  });
+  await run(page, "rm -f /tmp/sent; (kwbox vsock open 1=5001 -- dd if=/dev/zero bs=65536 count=256 2>/dev/null; touch /tmp/sent) & true");
+  await page.waitForFunction(() => window.flow.length === 1, null, { timeout: 10000 });
+  await page.waitForTimeout(1500);
+  expect("16 MiB of the guest's that the page does not read", await run(page, "[ -e /tmp/sent ] && echo sent || echo waiting"), "waiting");
+  const got = await page.evaluate(async () => {
+    let n = 0;
+    for (const reader = window.flow[0].readable.getReader(); ;) {
+      const { value, done } = await reader.read();
+      if (done) return n;
+      n += value.length;
+    }
+  });
+  expect("how much the page read of the guest's 16 MiB", got, 16 << 20);
+  expect("16 MiB of the guest's that the page read", await run(page, "sleep 0.3; [ -e /tmp/sent ] && echo sent || echo waiting"), "sent");
+  // and the page does not get rid of 16 MiB that the guest's program
+  // does not read yet.
+  await run(page, `kwbox vsock listen -d 7002 -- /bin/sh -c 'sleep 3; wc -c'`);
+  const paced = await page.evaluate(async () => {
+    const { readable, writable } = window.roomette.vm.connect(7002, { vsock: true });
+    const w = writable.getWriter();
+    const chunk = new Uint8Array(65536);
+    let written = 0, early = -1;
+    setTimeout(() => (early = written), 1500);
+    for (let i = 0; i < 256; i++) {
+      await w.write(chunk);
+      written += chunk.length;
+    }
+    await w.close();
+    return { early, counted: Number((await window.all(readable)).trim()) };
+  });
+  if (!(paced.early >= 0 && paced.early < 4 << 20)) throw new Error(`the page wrote ${paced.early} bytes in 1.5 s to a program of the guest that reads none`);
+  expect("how much the guest read of the page's 16 MiB", paced.counted, 16 << 20);
+  lap(`streams whose ends wait for each other: 16 MiB each way, ${(paced.early / 1024).toFixed(0)} KiB of the page's ahead of a guest that does not read`);
+
+  // How a stream ends. One that the page closes is over for the guest's
+  // program too, also where each waits for the other to read: an echo
+  // whose answers the page does not read, and which then reads no more.
+  await run(page, "rm -f /tmp/echoed; kwbox vsock listen -d 7003 -- /bin/sh -c 'cat; touch /tmp/echoed'");
+  await page.evaluate(async () => {
+    const s = window.roomette.vm.connect(7003, { vsock: true });
+    const w = s.writable.getWriter();
+    const chunk = new Uint8Array(65536);
+    (async () => {
+      for (let i = 0; i < 64; i++) await w.write(chunk);
+    })().catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    s.close();
+  });
+  let echo = "";
+  for (let i = 0; i < 20 && echo !== "over"; i++) echo = await run(page, "sleep 0.25; [ -e /tmp/echoed ] && echo over || echo waiting");
+  expect("an echo of the guest's whose stream the page closed unread", echo, "over");
+  // A read that waits ends when the page closes its stream,
+  await run(page, "kwbox vsock listen -d 7004 -- /bin/sh -c 'sleep 5'");
+  const left = await page.evaluate(async () => {
+    const s = window.roomette.vm.connect(7004, { vsock: true });
+    const read = s.readable.getReader().read().then((r) => (r.done ? "ended" : "read"), (err) => err.message);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    s.close();
+    return Promise.race([read, new Promise((resolve) => setTimeout(resolve, 2000, "waits"))]);
+  });
+  expect("a read that waited when the page closed its stream", left, "ended");
+  // and a write fails once the guest closed it.
+  await run(page, "kwbox vsock listen -d 7005 -- /bin/sh -c 'echo bye'");
+  const late = await page.evaluate(async () => {
+    const s = window.roomette.vm.connect(7005, { vsock: true });
+    const said = await window.all(s.readable);
+    // The guest's close follows the end of what it sent.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return said + (await s.writable.getWriter().write("more").then(() => "written", (err) => err.message));
+  });
+  expect("a write to a stream that the guest closed", late, /^bye\n.*the stream is closed$/);
+  lap("streams that the page closed, unread and while it read, and one that the guest closed");
+
+  if ((await run(page, "[ -x /wsecho ] && echo there || echo none")) === "there") await sockets(page, lap);
+  else console.log("no /wsecho in the guest: the WebSockets of the guest's pages are not checked");
 
   // The data disk: ext4 at /data, in a file of the browser's private file
   // system that is far smaller than the disk.
@@ -273,13 +489,22 @@ exec poweroff -f
   expect("a guest with a kernel that is none", refused[3], /./);
   lap("guests of the SDK alone: its own init and a disk in memory, an image that the page stored, and four that cannot start");
 
-  // The disk is gone when the page forgets it.
-  await page.evaluate(async () => {
+  // The guest's end is that of what waits for it: a stream of the page's,
+  // and a request whose answer the guest's server has not finished. And
+  // the disk is gone when the page forgets it.
+  await run(page, String.raw`printf '#!/bin/sh\nread -r l\nprintf "HTTP/1.1 200 OK\\r\\n\\r\\nstart"\nsleep 60\n' > /tmp/slow; chmod +x /tmp/slow; nc -lk -p 8082 -e /tmp/slow & true`);
+  await page.waitForFunction(() => window.roomette.ports().includes(8082), null, { timeout: 60000, polling: 100 });
+  const waited = await page.evaluate(async () => {
+    const stream = window.roomette.vm.connect(8082).readable.getReader().read().then(() => "read", (err) => err.message);
+    const body = (await fetch("port/8082/")).text().then((text) => `all of it: ${text}`, () => "failed");
+    await new Promise((resolve) => setTimeout(resolve, 300));
     await window.roomette.vm.terminate();
     await window.roomette.disks.remove("data");
+    return Promise.race([Promise.all([stream, body]), new Promise((resolve) => setTimeout(resolve, 3000, ["still waiting"]))]);
   });
+  expect("a stream and a request that waited when the guest ended", waited.join(", "), /the guest is over, failed$/);
   expect("the disks after the data disk was removed", JSON.stringify(await page.evaluate(() => window.roomette.disks.list())), "[]");
-  lap("the guest terminated and its disk removed");
+  lap("the guest terminated with a stream and a request waiting, and its disk removed");
 }
 
 (async () => {

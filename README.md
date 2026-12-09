@@ -482,7 +482,7 @@ GOOS=js GOARCH=wasm go test -c -o /tmp/a64.test ./internal/a64/wasm
 cd internal/a64/wasm && env -i PATH="$PATH" node "$(go env GOROOT)/lib/wasm/wasm_exec_node.js" /tmp/a64.test
 ```
 
-The same for `./internal/x64/wasm`. `node examples/browser/e2e.cjs` boots the browser example in headless Chromium (Playwright) and checks the SDK there: the console, the ports, and disks that are there again after the page is loaded again. `cd browser && node --test` tests what keeps a disk in a file of the browser, against a file in memory. To list the instructions that a translator still leaves to its interpreter, and to time translation:
+The same for `./internal/x64/wasm`. `node examples/browser/e2e.cjs` boots the browser example in headless Chromium (Playwright) and checks the SDK there: the console, the ports, and disks that are there again after the page is loaded again. `cd browser && node --test` tests what keeps a disk in a file of the browser, against a file in memory, and the service worker that serves the guest's ports, against a guest of the test's own. To list the instructions that a translator still leaves to its interpreter, and to time translation:
 
 ```sh
 WT_COVERAGE=1 go test -run WasmCoverage -v ./internal/a64/wasm ./internal/x64/wasm
