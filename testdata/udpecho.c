@@ -6,8 +6,8 @@
 //
 //	udpecho PORT	at all addresses: a socket of IPv6 that takes IPv4 too
 //	udpecho PORT 4	at 127.0.0.1 alone
-//	udpecho PORT 4 first	the same, and it connects to its first peer, as
-//			nc -u -l does: a service that the peer keeps talking to
+//	udpecho PORT 6	at ::1 alone
+//	udpecho PORT 4|6|any first	connect to the first peer, as nc -u -l does
 //
 // It needs no C library:
 //
@@ -56,7 +56,8 @@ __asm__(".text\n.global _start\n_start:\nmov %rsp, %rdi\nand $-16, %rsp\ncall st
 static u8 at[28], from[28], buf[65536];
 
 void start(long *sp) {
-	long port = 0, v4 = sp[0] > 2, first = sp[0] > 3, fd, n;
+	char family = sp[0] > 2 ? *(const char *)sp[3] : 0;
+	long port = 0, v4 = family == '4', first = sp[0] > 3, fd, n;
 
 	if (sp[0] < 2)
 		syscall6(SYS_exit, 2, 0, 0, 0, 0, 0);
@@ -68,6 +69,8 @@ void start(long *sp) {
 	if (v4) {
 		at[4] = 127;
 		at[7] = 1;
+	} else if (family == '6') {
+		at[23] = 1;
 	}
 	fd = syscall6(SYS_socket, v4 ? AF_INET : AF_INET6, SOCK_DGRAM, 0, 0, 0, 0);
 	if (fd < 0 || syscall6(SYS_bind, fd, (long)at, v4 ? 16 : 28, 0, 0, 0) < 0)
@@ -79,7 +82,8 @@ void start(long *sp) {
 		if (n < 0)
 			continue;
 		if (first) {
-			syscall6(SYS_connect, fd, (long)from, len, 0, 0, 0);
+			if (syscall6(SYS_connect, fd, (long)from, len, 0, 0, 0) < 0)
+				syscall6(SYS_exit, 1, 0, 0, 0, 0, 0);
 			first = 0;
 		}
 		syscall6(SYS_sendto, fd, (long)buf, n, 0, (long)from, len);

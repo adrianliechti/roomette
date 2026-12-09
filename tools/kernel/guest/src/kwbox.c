@@ -64,6 +64,7 @@ enum {
 	SYS_listen = 201,
 	SYS_accept = 202,
 	SYS_connect = 203,
+	SYS_getsockname = 204,
 	SYS_shutdown = 210,
 	SYS_clone = 220,
 	SYS_execve = 221,

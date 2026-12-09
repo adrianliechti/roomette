@@ -65,7 +65,7 @@ func TestStoreReleasesOnce(t *testing.T) {
 					}
 					over <- 0
 				}()
-				lost, rounds := mmutest.Releases(unsafe.Pointer(&data[0]), n, mmutest.Word(&data[0x40]), mmutest.Word(&data[0x80]), d)
+				lost, rounds := mmutest.Releases(t, unsafe.Pointer(&data[0]), n, mmutest.Word(&data[0x40]), mmutest.Word(&data[0x80]), d)
 				stop.Store(true)
 				if event := <-over; event != 0 {
 					t.Fatalf("event %d at %#x", event, m.pc())

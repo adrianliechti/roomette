@@ -70,7 +70,9 @@ workload() {
 		tail -n 20 "$raw"
 		if [ "$side" = head ]; then status=1; fi
 	fi
-	"$out/ci$exe" bench -prefix "$name" < "$raw" >> "$out/$side-guest.txt"
+	if ! "$out/ci$exe" bench -prefix "$name" < "$raw" >> "$out/$side-guest.txt"; then
+		if [ "$side" = head ]; then status=1; fi
+	fi
 }
 
 guest() {

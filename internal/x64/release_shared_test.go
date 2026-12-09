@@ -6,10 +6,40 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/adrianliechti/roomette/internal/mmu/mmutest"
 )
+
+func TestSharedSTOSUsesAccumulator(t *testing.T) {
+	d := mmutest.Time(t)
+	c, m, r := testCPU(t)
+	c.Share()
+	copy(m.page[0][:], []byte{0xf3, 0x48, 0xab}) // rep stosq
+	page := m.page[2][:]
+	var stop atomic.Bool
+	over := make(chan struct{})
+	go func() {
+		defer close(over)
+		for !stop.Load() {
+			atomic.StoreUint64((*uint64)(unsafe.Pointer(&page[0])), 7)
+		}
+	}()
+	defer func() { stop.Store(true); <-over }()
+	const accumulator = 0x0123456789abcdef
+	for end := time.Now().Add(d); time.Now().Before(end); {
+		r.rip, r.gpr[0], r.gpr[1], r.gpr[7] = 0, accumulator, uint64(len(page)/8), 2*4096
+		if ev := run(c, 1); ev != EvBudget {
+			t.Fatalf("rep stosq returned event %d", ev)
+		}
+		for off := 8; off < len(page); off += 8 {
+			if got := le.Uint64(page[off:]); got != accumulator {
+				t.Fatalf("word %d = %#x, want accumulator %#x", off/8, got, uint64(accumulator))
+			}
+		}
+	}
+}
 
 // A store that releases a lock releases it once, whether the interpreter
 // makes it or translated code: another CPU of the guest that takes the
@@ -68,7 +98,7 @@ func TestStoreReleasesOnce(t *testing.T) {
 					}
 					over <- EvBudget
 				}()
-				lost, rounds := mmutest.Releases(unsafe.Pointer(&data[0]), n, mmutest.Word(&data[0x40]), mmutest.Word(&data[0x80]), d)
+				lost, rounds := mmutest.Releases(t, unsafe.Pointer(&data[0]), n, mmutest.Word(&data[0x40]), mmutest.Word(&data[0x80]), d)
 				stop.Store(true)
 				if ev := <-over; ev != EvBudget {
 					t.Fatalf("event %d at %#x", ev, r.rip)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"math/bits"
 	"math/rand/v2"
 	"os"
 	"sort"
@@ -541,6 +542,17 @@ func (m *evexMemory) UserPage(addr uint64, access uint32) []byte {
 	return nil
 }
 
+// For the conversion control only the FP result matters. Redirect a write
+// to an inaccessible page into a page evexRun initializes for each case.
+type writableEVEXMemory struct{ *evexMemory }
+
+func (m writableEVEXMemory) UserPage(addr uint64, access uint32) []byte {
+	if access == 1 {
+		return m.data[0][:]
+	}
+	return m.evexMemory.UserPage(addr, access)
+}
+
 func newEVEXCPU() (*CPU, *evexMemory, *registers) {
 	m := &evexMemory{}
 	evexFill(m.data[2][:], 0)
@@ -822,11 +834,130 @@ func (tl evexTally) String() string {
 	return b.String()
 }
 
+// genoaStoreFault checks the two store-fault differences observed between
+// the reference Xeon (Emerald Rapids) and EPYC Genoa. Both must report the
+// predicted fault and leave identical registers, flags and memory.
+func genoaStoreFault(c *CPU, m *evexMemory, r *registers, ec *evexCase, hw, guest []byte) bool {
+	if le.Uint32(hw) != 11 || le.Uint32(hw[4:]) != 0 || le.Uint32(guest[4:]) != 0 ||
+		le.Uint32(hw[16:]) != ec.mxcsr || !bytes.Equal(hw[20:], guest[20:]) {
+		return false
+	}
+	i, err := Decode(ec.code)
+	if err != nil || !IsEVEX(&i) {
+		return false
+	}
+	dest, ok := i.Args[0].(x.Mem)
+	if !ok {
+		return false
+	}
+	n := int(evexOf(&i).elem)
+	if n == 0 || i.MemBytes < n {
+		return false
+	}
+	k := evexMask(&i)
+	active := ^uint64(0) >> (64 - i.MemBytes/n)
+	if k != 0 {
+		active &= ec.k[k]
+	}
+	switch i.Op {
+	case x.VCOMPRESSPS, x.VCOMPRESSPD, x.VPCOMPRESSD, x.VPCOMPRESSQ:
+		active = (uint64(1) << bits.OnesCount64(active)) - 1 // packed destination
+	case x.VMOVDQU8, x.VMOVDQU16, x.VMOVDQU32, x.VMOVDQU64, x.VMOVUPS, x.VMOVUPD,
+		x.VPMOVWB, x.VPMOVDB, x.VPMOVQB, x.VPMOVDW, x.VPMOVQW, x.VPMOVQD,
+		x.VPMOVSWB, x.VPMOVSDB, x.VPMOVSQB, x.VPMOVSDW, x.VPMOVSQW, x.VPMOVSQD,
+		x.VPMOVUSWB, x.VPMOVUSDB, x.VPMOVUSQB, x.VPMOVUSDW, x.VPMOVUSQW, x.VPMOVUSQD,
+		x.VCVTPS2PH:
+	default:
+		return false
+	}
+	// Genoa names the first selected byte it cannot write. For a masked
+	// store Emerald Rapids checks the first and last selected bytes.
+	va := evexAddress(ec, &i, dest)
+	writable := func(a uint64) bool { return a >= evexData && a < evexData+8192 }
+	var firstFault uint64
+	for b := 0; b < i.MemBytes; b++ {
+		if active>>(b/n)&1 != 0 && !writable(va+uint64(b)) {
+			firstFault = va + uint64(b)
+			break
+		}
+	}
+	if firstFault == 0 || le.Uint64(hw[8:]) != firstFault {
+		return false
+	}
+	guestFault := firstFault
+	if k != 0 && writable(va+uint64(bits.TrailingZeros64(active)*n)) {
+		guestFault = va + uint64(bits.Len64(active)*n-1)
+	}
+	mxcsr := ec.mxcsr
+	if i.Op == x.VCVTPS2PH {
+		// Emerald Rapids converts before checking the destination. Make
+		// it writable to isolate the exact FP status and exception.
+		c.mem = writableEVEXMemory{m}
+		control := evexRun(c, m, r, ec)
+		c.mem = m
+		mxcsr = le.Uint32(control[16:])
+		if le.Uint32(control) == 8 {
+			return bytes.Equal(guest[:20], control[:20])
+		}
+		if le.Uint32(control) != 4 || le.Uint32(control[4:]) != uint32(i.Len) {
+			return false
+		}
+	}
+	return le.Uint32(guest) == 11 && le.Uint64(guest[8:]) == guestFault && le.Uint32(guest[16:]) == mxcsr
+}
+
+// The five store faults from 4096 seed-1 cases and the fourteen where
+// Genoa and the recorded Xeon differ in 10000 seed-21 cases. Each row is
+// seed, index, fault address, MXCSR and the hash of the full Genoa record.
+func TestEVEXGenoaStoreFaults(t *testing.T) {
+	data, err := os.ReadFile("testdata/evex_genoa_faults.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	withV4(t)
+	c, m, r := newEVEXCPU()
+	defer c.Close()
+	var cases []evexCase
+	var lastSeed uint64
+	for line := range strings.SplitSeq(strings.TrimSpace(string(data)), "\n") {
+		var seed, addr uint64
+		var index int
+		var mxcsr, hash uint32
+		if _, err := fmt.Sscanf(line, "%d %d %x %x %x", &seed, &index, &addr, &mxcsr, &hash); err != nil {
+			t.Fatal(err)
+		}
+		if seed != lastSeed {
+			cases = evexCases(seed, 10000)
+			lastSeed = seed
+		}
+		ec := &cases[index]
+		guest := evexRun(c, m, r, ec)
+		hw := bytes.Clone(guest)
+		le.PutUint32(hw, 11)
+		le.PutUint32(hw[4:], 0)
+		le.PutUint64(hw[8:], addr)
+		le.PutUint32(hw[16:], mxcsr)
+		if fpHash(hw) != hash || bytes.Equal(hw, guest) || !genoaStoreFault(c, m, r, ec, hw, guest) {
+			t.Errorf("seed %d case %d: store fault differs from the processor recordings", seed, index)
+		}
+		// A different fault address, FP status, general register or
+		// memory checksum is still a mismatch on either processor.
+		for _, off := range []int{8, 16, 24, 2264} {
+			hw[off] ^= 1
+			if genoaStoreFault(c, m, r, ec, hw, guest) {
+				t.Errorf("seed %d case %d: accepted a difference at byte %d", seed, index, off)
+			}
+			hw[off] ^= 1
+		}
+	}
+}
+
 // TestEVEXProcessor compares the interpreter, or with ROOMETTE_EVEX_NATIVE=1
 // the engine, with what testdata/evexprobe.c recorded. With
 // ROOMETTE_EVEX_TABLE=file it writes how many cases of each kind each
 // instruction had there, and with ROOMETTE_EVEX_GOLDEN=file the hashes of
-// the results as TestEVEXGolden reads them.
+// the results as TestEVEXGolden reads them. ROOMETTE_EVEX_PROCESSOR=genoa
+// also checks that processor's distinct store-fault behavior.
 func TestEVEXProcessor(t *testing.T) {
 	file := os.Getenv("ROOMETTE_EVEX_RESULTS")
 	if file == "" {
@@ -835,6 +966,13 @@ func TestEVEXProcessor(t *testing.T) {
 	want, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(want) == 0 || len(want)%evexResultSize != 0 {
+		t.Fatalf("incomplete EVEX recording of %d bytes", len(want))
+	}
+	processor := os.Getenv("ROOMETTE_EVEX_PROCESSOR")
+	if processor != "" && processor != "genoa" {
+		t.Fatalf("unknown EVEX processor %q", processor)
 	}
 	withV4(t)
 	c, m, r := newEVEXCPU()
@@ -846,7 +984,7 @@ func TestEVEXProcessor(t *testing.T) {
 	}
 	cases := evexCases(evexSeed(), len(want)/evexResultSize)
 	problems, tally := evexProblems{}, evexTally{}
-	agree := 0
+	agree, vendor := 0, 0
 	for k := range cases {
 		w := want[k*evexResultSize : (k+1)*evexResultSize]
 		le.PutUint32(w[20:], le.Uint32(w[20:])&uint32(ArithmeticFlags))
@@ -854,12 +992,14 @@ func TestEVEXProcessor(t *testing.T) {
 		tally.add(&cases[k], w)
 		if bytes.Equal(w, got) {
 			agree++
+		} else if processor == "genoa" && genoaStoreFault(c, m, r, &cases[k], w, got) {
+			vendor++
 		} else {
 			problems.add(&cases[k], w, got, who)
 		}
 	}
 	problems.report(t)
-	t.Logf("the processor agrees on %d of %d; %d instructions translated", agree, len(cases), c.NativeInstructions)
+	t.Logf("processor records: %d/%d identical, %d verified Genoa store faults, %d instructions translated", agree, len(cases), vendor, c.NativeInstructions)
 	if out := os.Getenv("ROOMETTE_EVEX_TABLE"); out != "" {
 		if err := os.WriteFile(out, []byte(tally.String()), 0o644); err != nil {
 			t.Fatal(err)

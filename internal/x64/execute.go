@@ -430,10 +430,14 @@ func (c *CPU) repeat(n int) bool {
 	}
 	to := p[dst&4095:][:k*size]
 	if from == nil {
-		var v [8]byte
-		le.PutUint64(v[:], c.r.gpr[0])
-		for done := mmu.Copy(to, v[:n]); done < len(to); done *= 2 {
-			mmu.Copy(to[done:], to[:done])
+		if c.shared {
+			sharedSTOS(to, c.r.gpr[0], n)
+		} else {
+			var v [8]byte
+			le.PutUint64(v[:], c.r.gpr[0])
+			for done := mmu.Copy(to, v[:n]); done < len(to); done *= 2 {
+				mmu.Copy(to[done:], to[:done])
+			}
 		}
 	} else {
 		from = from[:len(to)]
@@ -453,4 +457,26 @@ func (c *CPU) repeat(n int) bool {
 		c.next = c.r.rip
 	}
 	return true
+}
+
+// sharedSTOS builds its pattern from the accumulator in private memory.
+// Another CPU may change any element as soon as this CPU has stored it.
+func sharedSTOS(to []byte, value uint64, n int) {
+	type block [64]byte
+	var pattern block
+	le.PutUint64(pattern[:], value)
+	for filled := n; filled < min(len(to), len(pattern)); filled *= 2 {
+		copy(pattern[filled:2*filled], pattern[:filled])
+	}
+	// Keep unaligned elements whole. Once aligned, each full block has
+	// its own destination, and Copy writes each byte of the tail once.
+	for len(to) > 0 && uintptr(unsafe.Pointer(&to[0]))%uintptr(len(pattern)) != 0 {
+		mmu.Copy(to[:n], pattern[:n])
+		to = to[n:]
+	}
+	blocks := unsafe.Slice((*block)(unsafe.Pointer(unsafe.SliceData(to))), len(to)/len(pattern))
+	for i := range blocks {
+		blocks[i] = pattern
+	}
+	mmu.Copy(to[len(blocks)*len(pattern):], pattern[:])
 }

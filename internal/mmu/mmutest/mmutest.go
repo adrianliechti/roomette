@@ -15,8 +15,8 @@ import (
 // on a host with one processor, where nothing happens between two stores
 // of the other.
 func Time(t *testing.T) time.Duration {
-	if runtime.NumCPU() < 2 {
-		t.Skip("one processor")
+	if min(runtime.NumCPU(), runtime.GOMAXPROCS(0)) < 2 {
+		t.Skip("requires two runnable processors")
 	}
 	if testing.Short() {
 		return 50 * time.Millisecond
@@ -34,7 +34,8 @@ func Time(t *testing.T) time.Duration {
 // returns how often it did not hold it then, and of how many times: a
 // store that reaches memory twice releases the lock the second time for
 // its caller.
-func Releases(word unsafe.Pointer, n int, token, done *atomic.Uint64, d time.Duration) (lost, rounds int) {
+func Releases(t *testing.T, word unsafe.Pointer, n int, token, done *atomic.Uint64, d time.Duration) (lost, rounds int) {
+	t.Helper()
 	take := func() bool { return atomic.CompareAndSwapUint32((*uint32)(word), 0, 1) }
 	held := func() bool { return atomic.LoadUint32((*uint32)(word)) == 1 }
 	drop := func() { atomic.StoreUint32((*uint32)(word), 0) }
@@ -43,21 +44,33 @@ func Releases(word unsafe.Pointer, n int, token, done *atomic.Uint64, d time.Dur
 		held = func() bool { return atomic.LoadUint64((*uint64)(word)) == 1 }
 		drop = func() { atomic.StoreUint64((*uint64)(word), 0) }
 	}
-	for end := time.Now().Add(d); time.Now().Before(end); {
-		for range 1000 {
-			rounds++
-			for !take() {
+	end := time.Now().Add(d)
+	deadline := end.Add(time.Second)
+	wait := func(ready func() bool) bool {
+		for spins := 0; !ready(); spins++ {
+			if spins%256 == 255 {
+				if time.Now().After(deadline) {
+					t.Errorf("store handshake stalled after %d rounds", rounds)
+					return false
+				}
+				runtime.Gosched()
 			}
-			next := token.Add(1)
-			for !take() {
-			}
-			for done.Load() != next {
-			}
-			if !held() {
-				lost++
-			}
-			drop()
 		}
+		return true
+	}
+	for time.Now().Before(end) {
+		if !wait(take) {
+			break
+		}
+		next := token.Add(1)
+		if !wait(take) || !wait(func() bool { return done.Load() == next }) {
+			break
+		}
+		rounds++
+		if !held() {
+			lost++
+		}
+		drop()
 	}
 	return lost, rounds
 }

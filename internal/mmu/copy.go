@@ -61,23 +61,24 @@ func copyBytes(d, s unsafe.Pointer, n int) {
 // copyWords is Copy for n bytes that are neither one access nor a vector:
 // sixteen at a time, and then eight, four, two and one of what is left.
 func copyWords(d, s unsafe.Pointer, n int) {
-	for ; n >= 16; n -= 16 {
-		*(*[16]byte)(d) = *(*[16]byte)(s)
-		d, s = unsafe.Add(d, 16), unsafe.Add(s, 16)
+	off := 0
+	for n-off >= 16 {
+		*(*[16]byte)(unsafe.Add(d, off)) = *(*[16]byte)(unsafe.Add(s, off))
+		off += 16
 	}
 	if n&8 != 0 {
-		*(*uint64)(d) = *(*uint64)(s)
-		d, s = unsafe.Add(d, 8), unsafe.Add(s, 8)
+		*(*uint64)(unsafe.Add(d, off)) = *(*uint64)(unsafe.Add(s, off))
+		off += 8
 	}
 	if n&4 != 0 {
-		*(*uint32)(d) = *(*uint32)(s)
-		d, s = unsafe.Add(d, 4), unsafe.Add(s, 4)
+		*(*uint32)(unsafe.Add(d, off)) = *(*uint32)(unsafe.Add(s, off))
+		off += 4
 	}
 	if n&2 != 0 {
-		*(*uint16)(d) = *(*uint16)(s)
-		d, s = unsafe.Add(d, 2), unsafe.Add(s, 2)
+		*(*uint16)(unsafe.Add(d, off)) = *(*uint16)(unsafe.Add(s, off))
+		off += 2
 	}
 	if n&1 != 0 {
-		*(*byte)(d) = *(*byte)(s)
+		*(*byte)(unsafe.Add(d, off)) = *(*byte)(unsafe.Add(s, off))
 	}
 }

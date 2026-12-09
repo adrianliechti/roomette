@@ -185,8 +185,9 @@ func (c *CPU) evexStore(a x.Arg, v vec) bool {
 
 // storable reports whether a store with an opmask may write the bytes
 // from lo to hi, the first of the first element that the opmask selects
-// and the last of the last. The processor faults at the first if its page
-// may not be written, else at the last if its page may not.
+// and the last of the last. The reference Xeon faults at the first if its
+// page may not be written, else at the last if its page may not. Genoa
+// reports the first selected byte on the unwritable page.
 func (c *CPU) storable(lo, hi uint64) bool {
 	return c.page(lo, 1) != nil && c.page(hi, 1) != nil
 }

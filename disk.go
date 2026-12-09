@@ -127,8 +127,7 @@ func Seed(f *os.File, template []byte) error {
 	if err = f.Truncate(0); err != nil {
 		return err
 	}
-	markSparse(f)
-	if err = f.Truncate(max(st.Size(), int64(size))); err != nil {
+	if err = growSparse(f, max(st.Size(), int64(size))); err != nil {
 		return err
 	}
 	b := make([]byte, block)

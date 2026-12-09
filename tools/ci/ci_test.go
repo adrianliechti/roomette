@@ -19,8 +19,8 @@ amd64-v4 dot                failed
 total                    11.144 s
 `
 	var out, log bytes.Buffer
-	if err := convert(strings.NewReader(in), &out, &log, "arm64"); err != nil {
-		t.Fatal(err)
+	if err := convert(strings.NewReader(in), &out, &log, "arm64"); err == nil {
+		t.Fatal("a failed workload was accepted")
 	}
 	for _, want := range []string{
 		"BenchmarkGuest/arm64/boot 1 144000000 ns/op\n",
@@ -41,6 +41,12 @@ total                    11.144 s
 	}
 	if err := convert(strings.NewReader("panic: boom\n"), &out, &log, ""); err == nil {
 		t.Error("no error for output without timings")
+	}
+	if err := convert(strings.NewReader("boot 0.100 s\ntotal 0.200 s\n"), &out, &log, ""); err == nil {
+		t.Error("boot and total were accepted without any completed workloads")
+	}
+	if err := convert(strings.NewReader("loop 0.250 s\n"), &out, &log, ""); err != nil {
+		t.Fatal(err)
 	}
 }
 

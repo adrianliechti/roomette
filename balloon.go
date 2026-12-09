@@ -247,7 +247,7 @@ func (b *balloon) Kick(i int) {
 			b.runs(i == balloonInflate)
 		case balloonReports:
 			for _, free := range b.chain.In {
-				host.Discard(free)
+				b.release(free)
 			}
 		}
 		q.Push(b.chain.Head, 0)

@@ -13,8 +13,8 @@
  * to the port on the guest's loopback. The guest's program has a peer on
  * its own loopback either way.
  *
- * The report is a line with all the ports whenever they change, "t22 t8080
- * u53": the TCP ports that a socket listens on and the UDP ports that one
+ * The report is a line with all the ports whenever they change, "i t22 t8080
+ * u53": i advertises idle UDP expiry, followed by the TCP ports that a socket listens on and the UDP ports that one
  * is bound to, at a loopback address or at all addresses. A UDP port from
  * 32768 is not reported: those are what the kernel gives the sockets that
  * ask for none, to send from. A UDP socket that has connected to a peer on
@@ -29,7 +29,8 @@
  * tried on that family's loopback address first, 127.0.0.1 or ::1, and
  * then on the other's. What follows is the connection's bytes, or for UDP
  * the datagrams of one program of the host, each after its length in two
- * bytes, the higher first.
+ * bytes, the higher first. For UDP the host may append an idle time in
+ * milliseconds to the opening line.
  */
 
 #include "loopback.bpf.h"
@@ -262,9 +263,24 @@ static void take(const struct inet_diag_msg *m, u32 size, int udp)
 		taken[udp ? UDP6 : TCP6][port >> 3] |= (u8)(1 << (port & 7));
 }
 
-/* sockets asks the kernel for the sockets of a family and a protocol in
- * some states, and takes each. */
-static i64 sockets(i64 nl, int family, int protocol, u32 states)
+struct udp_peer {
+	unsigned short service, relay; /* network byte order */
+	int v6, found;
+};
+
+/* A dual-stack IPv6 socket can connect to an IPv4 relay. */
+static int onloop(const u32 *a, int family, int v6)
+{
+	if (family == AF_INET)
+		return !v6 && a[0] == IP4(127, 0, 0, 1);
+	return family == AF_INET6 && !a[0] && !a[1] &&
+	       (v6 ? a[2] == 0 && a[3] == IP4(0, 0, 0, 1) :
+	             a[2] == IP4(0, 0, 0xff, 0xff) && a[3] == IP4(127, 0, 0, 1));
+}
+
+/* sockets takes the sockets for the report, or looks for a particular
+ * connected socket when a relay has been idle. */
+static i64 sockets(i64 nl, int family, int protocol, u32 states, struct udp_peer *peer)
 {
 	static u8 buf[32768];
 	struct {
@@ -281,6 +297,10 @@ static i64 sockets(i64 nl, int family, int protocol, u32 states)
 	ask.r.family = (u8)family;
 	ask.r.protocol = (u8)protocol;
 	ask.r.states = states;
+	if (peer) {
+		ask.r.id.sport = peer->service;
+		ask.r.id.dport = peer->relay;
+	}
 	if ((n = sys(SYS_write, nl, (i64)&ask, sizeof(ask), 0)) < 0)
 		return n;
 	for (;;) {
@@ -298,8 +318,14 @@ static i64 sockets(i64 nl, int family, int protocol, u32 states)
 				return 0;
 			if (h->type == NLMSG_ERROR)
 				return h->len >= sizeof(*h) + 4 ? *(const int *)(h + 1) : -5;
-			if (h->type == SOCK_DIAG_BY_FAMILY && h->len >= sizeof(*h) + sizeof(struct inet_diag_msg))
-				take((const struct inet_diag_msg *)(h + 1), h->len - (u32)sizeof(*h), protocol == IPPROTO_UDP);
+			if (h->type == SOCK_DIAG_BY_FAMILY && h->len >= sizeof(*h) + sizeof(struct inet_diag_msg)) {
+				const struct inet_diag_msg *m = (const struct inet_diag_msg *)(h + 1);
+				if (!peer)
+					take(m, h->len - (u32)sizeof(*h), protocol == IPPROTO_UDP);
+				else if (m->id.sport == peer->service && m->id.dport == peer->relay &&
+				         onloop(m->id.src, family, peer->v6) && onloop(m->id.dst, family, peer->v6))
+					peer->found = 1;
+			}
 			off += (h->len + 3) & ~3u;
 		}
 	}
@@ -337,11 +363,12 @@ static int report(i64 nl, i64 to)
 
 	memset(taken, 0, sizeof(taken));
 	/* A kernel without UDP's part of this reports TCP's ports alone. */
-	if (sockets(nl, AF_INET, IPPROTO_TCP, 1u << TCP_LISTEN) < 0 || sockets(nl, AF_INET6, IPPROTO_TCP, 1u << TCP_LISTEN) < 0)
+	if (sockets(nl, AF_INET, IPPROTO_TCP, 1u << TCP_LISTEN, 0) < 0 || sockets(nl, AF_INET6, IPPROTO_TCP, 1u << TCP_LISTEN, 0) < 0)
 		return 1;
 	/* A UDP socket that is connected counts as established. */
-	if (sockets(nl, AF_INET, IPPROTO_UDP, UDP_BOUND) < 0 || sockets(nl, AF_INET6, IPPROTO_UDP, UDP_BOUND) < 0)
+	if (sockets(nl, AF_INET, IPPROTO_UDP, UDP_BOUND, 0) < 0 || sockets(nl, AF_INET6, IPPROTO_UDP, UDP_BOUND, 0) < 0)
 		memset(taken[UDP4], 0, 2 * sizeof(taken[0]));
+	l[n++] = 'i'; /* this guest checks idle UDP relays */
 	for (udp = 0; udp < 2; udp++) {
 		for (port = 1; port < 65536 && n < sizeof(line[0]) - 16; port++) {
 			char d[5];
@@ -397,17 +424,56 @@ static i64 local(int type, int v6, u32 port)
 	return fd;
 }
 
-/* datagrams passes those of the host's stream to a UDP socket and the
- * answers back, until the host ends the stream. */
-static void datagrams(i64 stream, i64 udp)
+/* A service connected to our source port can receive only from this
+ * socket. Keep it through idle intervals, until the service disconnects. */
+static int keeps_peer(i64 udp, int v6, u32 port)
+{
+	unsigned short address[14];
+	u32 len = sizeof(address);
+	struct udp_peer peer = {.service = (unsigned short)(port >> 8 | port << 8), .v6 = v6};
+	i64 nl, r4 = 0, r6 = 0;
+
+	if (sys(SYS_getsockname, udp, (i64)address, (i64)&len, 0) < 0)
+		return 1;
+	peer.relay = address[1];
+	if ((nl = sys(SYS_socket, AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG, 0)) < 0)
+		return 1;
+	if (!v6)
+		r4 = sockets(nl, AF_INET, IPPROTO_UDP, 1u << TCP_ESTABLISHED, &peer);
+	if (!peer.found)
+		r6 = sockets(nl, AF_INET6, IPPROTO_UDP, 1u << TCP_ESTABLISHED, &peer);
+	sys(SYS_close, nl, 0, 0, 0);
+	/* Retry a failed lookup, except when IPv6 diagnostics are absent
+	 * (ENOENT or EAFNOSUPPORT). */
+	return peer.found || r4 < 0 || (r6 < 0 && r6 != -2 && r6 != -97);
+}
+
+/* An idle interval starts again after a datagram in either direction.
+ * Older hosts expire their streams themselves and give no interval. */
+static void datagrams(i64 stream, i64 udp, int v6, u32 port, u32 idle)
 {
 	static u8 buf[2 + 65536];
-	i64 pid, n;
+	struct { int fd; short events, revents; } fds[2] = {{(int)stream, POLLIN, 0}, {(int)udp, POLLIN, 0}};
+	i64 n;
 
-	if ((pid = child()) < 0)
-		return;
-	if (pid == 0) {
-		for (;;) {
+	for (;;) {
+		struct { i64 sec, nsec; } wait = {idle / 1000, (idle % 1000) * 1000000};
+		n = sys5(SYS_ppoll, (i64)fds, 2, idle ? (i64)&wait : 0, 0, 0);
+		if (n == -4)
+			continue;
+		if (n < 0)
+			return;
+		if (!n) {
+			if (!keeps_peer(udp, v6, port))
+				return;
+			continue;
+		}
+		if (fds[0].revents) {
+			if (!full(stream, buf, 2) || !full(stream, buf + 2, (u64)(buf[0] << 8 | buf[1])))
+				return;
+			sys(SYS_write, udp, (i64)(buf + 2), buf[0] << 8 | buf[1], 0);
+		}
+		if (fds[1].revents) {
 			n = sys(SYS_read, udp, (i64)(buf + 2), 65535, 0);
 			if (n == -4 || n == -111) /* interrupted, or the port refused what was sent */
 				continue;
@@ -419,16 +485,13 @@ static void datagrams(i64 stream, i64 udp)
 				return;
 		}
 	}
-	while (full(stream, buf, 2) && full(stream, buf + 2, (u64)(buf[0] << 8 | buf[1])))
-		sys(SYS_write, udp, (i64)(buf + 2), buf[0] << 8 | buf[1], 0);
-	sys(SYS_kill, pid, SIGKILL, 0, 0);
 }
 
 /* relay serves one stream of the host. */
 static void relay(i64 stream)
 {
-	char line[12];
-	u32 n = 0, port;
+	char line[32], *end;
+	u32 n = 0, port, idle = 0;
 	int udp, v6;
 	i64 fd;
 
@@ -436,18 +499,22 @@ static void relay(i64 stream)
 		if (n == sizeof(line) || sys(SYS_read, stream, (i64)(line + n), 1, 0) != 1)
 			return;
 	} while (line[n++] != '\n');
-	if (n < 5 || (line[0] != 't' && line[0] != 'u') || (line[1] != '4' && line[1] != '6') || line[2] != ' ' ||
-	    !number(line + 3, '\n', &port) || !port || port > 65535)
+	if (n < 5 || (line[0] != 't' && line[0] != 'u') || (line[1] != '4' && line[1] != '6') || line[2] != ' ')
 		return;
 	udp = line[0] == 'u';
 	v6 = line[1] == '6';
+	for (end = line + 3; *end >= '0' && *end <= '9'; end++)
+		;
+	if (!number(line + 3, *end, &port) || !port || port > 65535 ||
+	    (*end != '\n' && (*end != ' ' || !udp || !number(end + 1, '\n', &idle) || !idle)))
+		return;
 	if (udp) {
 		/* A UDP socket connects whether or not one is there to take
 		 * what it sends: the family is that of the socket that was. */
 		if (!has(v6 ? UDP6 : UDP4, port) && has(v6 ? UDP4 : UDP6, port))
 			v6 = !v6;
 		if ((fd = local(SOCK_DGRAM, v6, port)) >= 0)
-			datagrams(stream, fd);
+			datagrams(stream, fd, v6, port, idle);
 		return;
 	}
 	if ((fd = local(SOCK_STREAM, v6, port)) < 0 && (fd = local(SOCK_STREAM, !v6, port)) < 0)

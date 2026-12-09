@@ -134,8 +134,7 @@ func NewOverlay(delta *os.File, base OverlayBase, size int64) (*Overlay, error) 
 	if err := delta.Truncate(0); err != nil {
 		return nil, err
 	}
-	markSparse(delta)
-	if err := delta.Truncate(o.dataAt + size); err != nil {
+	if err := growSparse(delta, o.dataAt+size); err != nil {
 		return nil, err
 	}
 	if _, err := delta.WriteAt(h, 0); err != nil {

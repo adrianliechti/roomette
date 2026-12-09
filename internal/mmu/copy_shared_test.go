@@ -32,7 +32,7 @@ func TestCopyStoresOnce(t *testing.T) {
 				}
 			}
 		}()
-		lost, rounds := mmutest.Releases(unsafe.Pointer(&words[8]), n, &token, &done, d)
+		lost, rounds := mmutest.Releases(t, unsafe.Pointer(&words[8]), n, &token, &done, d)
 		stop.Store(true)
 		<-over
 		if lost != 0 {

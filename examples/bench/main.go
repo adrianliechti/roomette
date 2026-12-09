@@ -40,6 +40,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"flag"
@@ -81,7 +82,7 @@ var workloads = []workload{
 	{"mem", "pipe", 1024, `$B dd if=/dev/zero bs=64k count=16384 status=none | $B cat > /dev/null`},
 	{"mem", "tmpfs write", 512, `$B dd if=/dev/zero of=/tmp/f bs=1M count=512 status=none`},
 	{"mem", "tmpfs read", 512, `$B dd if=/tmp/f of=/dev/null bs=1M status=none`},
-	{"mem", "tmpfs copy", 512, `$B cp /tmp/f /tmp/g; $B rm /tmp/f /tmp/g`},
+	{"mem", "tmpfs copy", 512, `$B cp /tmp/f /tmp/g && $B rm /tmp/f /tmp/g`},
 
 	// Two programs that take turns, through a pipe each way: every turn is
 	// a switch of address space, after which the translators find what
@@ -143,19 +144,19 @@ var workloads = []workload{
 	// The network: @GW@ and @GW6@ are the gateway, @HOST@ and @HOST6@ the
 	// host's loopback, over IPv4 and IPv6, and the ports are the host's
 	// listeners (serve).
-	{"net", "tcp gateway down", netMiB, `$B nc @GW@ @GWDOWN@ > /dev/null < /dev/null`},
-	{"net", "tcp gateway up", netMiB, `$B dd if=/dev/zero bs=1M count=@MIB@ status=none | $B nc @GW@ @GWUP@ > /dev/null`},
-	{"net", "tcp host down", netMiB, `$B nc @HOST@ @HOSTDOWN@ > /dev/null < /dev/null`},
-	{"net", "tcp host up", netMiB, `$B dd if=/dev/zero bs=1M count=@MIB@ status=none | $B nc @HOST@ @HOSTUP@ > /dev/null`},
-	{"net", "tcp6 gateway down", netMiB, `$B nc @GW6@ @GW6DOWN@ > /dev/null < /dev/null`},
-	{"net", "tcp6 gateway up", netMiB, `$B dd if=/dev/zero bs=1M count=@MIB@ status=none | $B nc @GW6@ @GW6UP@ > /dev/null`},
-	{"net", "tcp6 host down", netMiB, `$B nc @HOST6@ @HOSTDOWN@ > /dev/null < /dev/null`},
-	{"net", "tcp6 host up", netMiB, `$B dd if=/dev/zero bs=1M count=@MIB@ status=none | $B nc @HOST6@ @HOSTUP@ > /dev/null`},
-	{"net", "tcp connect x500", 0, `i=0; while [ $i -lt 500 ]; do $B nc @HOST@ @HOSTECHO@ < /dev/null > /dev/null; i=$((i+1)); done`},
+	{"net", "tcp gateway down", netMiB, `download @GW@ @GWDOWN@`},
+	{"net", "tcp gateway up", netMiB, `upload @GW@ @GWUP@`},
+	{"net", "tcp host down", netMiB, `download @HOST@ @HOSTDOWN@`},
+	{"net", "tcp host up", netMiB, `upload @HOST@ @HOSTUP@`},
+	{"net", "tcp6 gateway down", netMiB, `download @GW6@ @GW6DOWN@`},
+	{"net", "tcp6 gateway up", netMiB, `upload @GW6@ @GW6UP@`},
+	{"net", "tcp6 host down", netMiB, `download @HOST6@ @HOSTDOWN@`},
+	{"net", "tcp6 host up", netMiB, `upload @HOST6@ @HOSTUP@`},
+	{"net", "tcp connect x500", 0, `i=0; while [ $i -lt 500 ]; do $B nc @HOST@ @HOSTECHO@ < /dev/null > /dev/null || break; i=$((i+1)); done; [ "$i" -eq 500 ]`},
 	// Four connections at once, over the device's one pair of queues: what
 	// -cpus gains for the network.
-	{"net", "4x tcp gateway down", 4 * netMiB, `for j in 1 2 3 4; do ($B nc @GW@ @GWDOWN@ > /dev/null < /dev/null) & done; wait`},
-	{"net", "4x tcp gateway up", 4 * netMiB, `for j in 1 2 3 4; do ($B dd if=/dev/zero bs=1M count=@MIB@ status=none | $B nc @GW@ @GWUP@ > /dev/null) & done; wait`},
+	{"net", "4x tcp gateway down", 4 * netMiB, `four download @GW@ @GWDOWN@`},
+	{"net", "4x tcp gateway up", 4 * netMiB, `four upload @GW@ @GWUP@`},
 
 	// Random numbers: the kernel's own, and the host's through virtio-rng
 	// where the guest has it.
@@ -205,6 +206,33 @@ if [ -d /proc/sys/net/ipv6/conf/eth0 ]; then
 	$B ip -6 addr add @GUEST6@/64 dev eth0
 	$B ip -6 route add default via @GW6@
 fi
+download() {
+	# nc executes the reader with the socket as stdin. Only dd's count
+	# travels through a pipe, so there is no extra copy of the payload.
+	$B nc "$1" "$2" -e "$B" sh -c '
+		records=$("$0" dd of=/dev/null bs=1M iflag=fullblock 2>&1) || exit 1
+		case "$records" in
+			"@MIB@+0 records in
+@MIB@+0 records out"*) exit 0 ;;
+		esac
+		exit 1
+	' "$B" || { echo "download failed or did not receive @BYTES@ bytes"; return 1; }
+}
+upload() {
+	# The newline ends the zero payload. The receiver acknowledges its
+	# actual length, including when a transfer was short.
+	$B nc "$1" "$2" -e "$B" sh -c '
+		"$0" dd if=/dev/zero bs=1M count=@MIB@ status=none || exit 1
+		echo
+		IFS= read -r got && [ "$got" = "@BYTES@" ]
+	' "$B" || { echo "upload failed or receiver did not acknowledge @BYTES@ bytes"; return 1; }
+}
+four() {
+	pids=""; failed=0
+	for j in 1 2 3 4; do "$@" & pids="$pids $!"; done
+	for pid in $pids; do wait "$pid" || failed=1; done
+	return "$failed"
+}
 `
 
 // selected says whether the arguments choose the workload: by its group or
@@ -283,6 +311,13 @@ func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox, simd s
 	network := false
 	for i, w := range workloads {
 		if selected(groups, w) {
+			if w.name == "2-CPU ping-pong x20k" && cpus < 2 {
+				if slices.Contains(groups, w.name) {
+					return fmt.Errorf("%s requires at least two guest CPUs (-cpus 2)", w.name)
+				}
+				fmt.Printf("%-22s   skipped (requires two guest CPUs)\n", w.name)
+				continue
+			}
 			chosen = append(chosen, i)
 			network = network || w.group == "net"
 		}
@@ -290,7 +325,7 @@ func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox, simd s
 
 	var script strings.Builder
 	fmt.Fprintf(&script, prelude, shell)
-	vars := []string{"@MIB@", strconv.Itoa(netMiB)}
+	vars := []string{"@MIB@", strconv.Itoa(netMiB), "@BYTES@", strconv.Itoa(netMiB << 20)}
 	var n *roomette.Network
 	if network {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -300,15 +335,37 @@ func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox, simd s
 			return err
 		}
 		defer n.Close()
-		ports, err := serve(n)
+		ports, err := serve(ctx, n)
 		if err != nil {
 			return err
 		}
 		vars = append(vars, ports...)
 		script.WriteString(netPrelude)
 	}
+	if len(chosen) == 0 {
+		return fmt.Errorf("no workloads selected by %q", groups)
+	}
+	// A user may select a reader or cleanup workload on its own. Prepare
+	// its input outside the timed interval unless an earlier workload did.
+	prerequisites := map[string][]string{
+		"tmpfs read": {"tmpfs write"}, "tmpfs copy": {"tmpfs write"},
+		"raw read": {"raw write"}, "direct 4k read x20k": {"raw write"},
+		"ext4 read": {"ext4 write"}, "ext4 sha256": {"ext4 write"}, "ext4 copy": {"ext4 write"},
+		"ext4 remove": {"ext4 write", "ext4 create x3000"}, "pods remove": {"pods x200"},
+	}
+	prepared := make(map[string]bool)
 	for _, i := range chosen {
-		fmt.Fprintf(&script, "echo '@@ start %d'\n%s\necho '@@ end %d'\n", i, workloads[i].command, i)
+		w := workloads[i]
+		for _, req := range prerequisites[w.name] {
+			if prepared[req] {
+				continue
+			}
+			j := slices.IndexFunc(workloads, func(w workload) bool { return w.name == req })
+			fmt.Fprintf(&script, "%s\nif [ $? -ne 0 ]; then echo 'setup failed for %s'; exec $B poweroff -f; fi\n", workloads[j].command, w.name)
+			prepared[req] = true
+		}
+		fmt.Fprintf(&script, "echo '@@ start %d'\n%s\nstatus=$?\n[ \"$status\" -eq 0 ] || echo \"workload exited $status\"\necho '@@ end %d'\n", i, w.command, i)
+		prepared[w.name] = true
 	}
 	script.WriteString("exec $B poweroff -f\n")
 
@@ -363,7 +420,21 @@ func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox, simd s
 		Network:      n,
 	})
 	fmt.Printf("%-22s %8.3f s\n", "total", time.Since(t.start).Seconds())
-	return err
+	// A setup failure or early halt can end the guest before a workload's
+	// markers. Give the CI converter a failure row for each missing result.
+	for _, i := range chosen[min(t.completed, len(chosen)):] {
+		fmt.Printf("%-22s   failed\n", workloads[i].name)
+	}
+	if err != nil {
+		return err
+	}
+	if len(t.failures) > 0 {
+		return fmt.Errorf("failed workloads: %s", strings.Join(t.failures, ", "))
+	}
+	if t.completed != len(chosen) {
+		return fmt.Errorf("completed %d of %d workloads", t.completed, len(chosen))
+	}
+	return nil
 }
 
 func disk(path string, size int64, template []byte) (roomette.Disk, error) {
@@ -393,7 +464,9 @@ type timer struct {
 	answer       io.Writer
 	// failed is that the guest printed something during the workload,
 	// which is an error: the workloads print nothing else.
-	failed bool
+	failed    bool
+	failures  []string
+	completed int
 }
 
 func (t *timer) Write(p []byte) (int, error) {
@@ -420,8 +493,10 @@ func (t *timer) Write(p []byte) (int, error) {
 				t.answer.Write([]byte("\n"))
 			}(strings.TrimPrefix(line, "@@ host "))
 		case scan(line, "@@ end %d", &n):
+			t.completed++
 			w, d := workloads[n], now.Sub(t.began).Seconds()
 			if t.failed {
+				t.failures = append(t.failures, w.name)
 				fmt.Printf("%-22s   failed\n", w.name)
 			} else if w.mib > 0 {
 				fmt.Printf("%-22s %8.3f s %8.0f MiB/s\n", w.name, d, float64(w.mib)/d)
@@ -470,12 +545,13 @@ func rss() string {
 // gateway and three servers on the host's loopback, which send or take
 // netMiB each or close at once. It returns their ports and the addresses
 // as replacements for the workloads' commands.
-func serve(n *roomette.Network) ([]string, error) {
+func serve(ctx context.Context, n *roomette.Network) ([]string, error) {
 	var vars []string
 	listen := func(name string, ln net.Listener, err error, handle func(net.Conn)) error {
 		if err != nil {
 			return err
 		}
+		context.AfterFunc(ctx, func() { ln.Close() })
 		_, port, _ := net.SplitHostPort(ln.Addr().String())
 		vars = append(vars, name, port)
 		go func() {
@@ -500,7 +576,21 @@ func serve(n *roomette.Network) ([]string, error) {
 			}
 		}
 	}
-	take := func(c net.Conn) { io.Copy(io.Discard, c) }
+	take := func(c net.Conn) {
+		r := bufio.NewReaderSize(c, 64<<10)
+		var n int64
+		for {
+			data, err := r.ReadSlice('\n')
+			n += int64(len(data))
+			if err == nil {
+				fmt.Fprintln(c, n-1) // exclude the terminator
+				return
+			}
+			if err != bufio.ErrBufferFull {
+				return
+			}
+		}
+	}
 	closeAt := func(net.Conn) {}
 	for _, l := range []struct {
 		name   string

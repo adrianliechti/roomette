@@ -98,11 +98,11 @@ func (n *Network) shareLoopback(ctx context.Context, sockets *vsock.Device) (fun
 				return
 			}
 			stop := context.AfterFunc(ctx, func() { c.Close() })
-			l.report(c)
+			l.report(c, n.loopbackIdle)
 			stop()
 			c.Close()
 			// The guest's programs are gone with what reported them.
-			l.update([2]map[uint16]bool{})
+			l.update([2]map[uint16]bool{}, 0)
 		}
 	}()
 	return func() {
@@ -110,19 +110,25 @@ func (n *Network) shareLoopback(ctx context.Context, sockets *vsock.Device) (fun
 		reports.Close()
 		<-done
 		n.loop.CompareAndSwap(l, nil)
-		l.update([2]map[uint16]bool{})
+		l.update([2]map[uint16]bool{}, 0)
 		l.conns.Wait()
 	}, nil
 }
 
 // report reads the guest's ports, a line with all of them whenever they
-// change: "t22 t8080 u53".
-func (l *loopback) report(r io.Reader) {
+// change. In "i t22 t8080 u53", i advertises guest-side idle UDP expiry.
+func (l *loopback) report(r io.Reader, idle time.Duration) {
 	lines := bufio.NewScanner(r)
 	lines.Buffer(make([]byte, 64<<10), 1<<20)
 	for lines.Scan() {
 		want := [2]map[uint16]bool{{}, {}}
+		var guestIdle time.Duration
 		for _, field := range strings.Fields(lines.Text()) {
+			if field == "i" {
+				// This guest can tell whether an idle relay is still a socket's peer.
+				guestIdle = idle
+				continue
+			}
 			port, err := strconv.ParseUint(field[1:], 10, 16)
 			if err != nil || port == 0 {
 				continue
@@ -134,14 +140,14 @@ func (l *loopback) report(r io.Reader) {
 				want[1][uint16(port)] = true
 			}
 		}
-		l.update(want)
+		l.update(want, guestIdle)
 	}
 }
 
 // update opens the ports that the guest has now and closes those that it
 // has no more. A port that the host could not give stays so until the
 // guest lets go of it: it is not tried at every report.
-func (l *loopback) update(want [2]map[uint16]bool) {
+func (l *loopback) update(want [2]map[uint16]bool, guestIdle time.Duration) {
 	var closing []*mirror
 	l.mu.Lock()
 	for udp, ports := range l.open {
@@ -156,7 +162,7 @@ func (l *loopback) update(want [2]map[uint16]bool) {
 				continue
 			}
 			if udp == 1 {
-				ports[port] = l.datagrams(port)
+				ports[port] = l.datagrams(port, guestIdle)
 			} else {
 				ports[port] = l.listen(port)
 			}
@@ -264,7 +270,7 @@ func (l *loopback) stream(line string) (*vsock.Conn, error) {
 
 // datagrams opens a UDP port of the guest on the host's loopback, or
 // returns nil for one that the host does not give.
-func (l *loopback) datagrams(port uint16) *mirror {
+func (l *loopback) datagrams(port uint16, guestIdle time.Duration) *mirror {
 	p := strconv.Itoa(int(port))
 	m := &mirror{}
 	for i, a := range loopbackAddresses {
@@ -276,15 +282,20 @@ func (l *loopback) datagrams(port uint16) *mirror {
 			continue
 		}
 		m.closers = append(m.closers, c)
-		m.serving.Go(func() { l.flows(c, "u"+a.family+" "+p+"\n") })
+		line := "u" + a.family + " " + p
+		if guestIdle > 0 {
+			line += " " + strconv.FormatInt(guestIdle.Milliseconds(), 10)
+		}
+		m.serving.Go(func() { l.flows(c, line+"\n", guestIdle > 0) })
 	}
 	return m
 }
 
 // flows serves a UDP port on the host: each program that sends to it has a
 // stream to the guest of its own, on which a datagram follows its length,
-// and which ends after udpIdle without one either way, or with the port.
-func (l *loopback) flows(c net.PacketConn, line string) {
+// and which ends with the port. A guest that checks idle streams keeps a
+// connected service's peer. With older guests the host expires idle streams.
+func (l *loopback) flows(c net.PacketConn, line string, guestExpires bool) {
 	type flow struct {
 		guest *vsock.Conn
 		last  atomic.Int64
@@ -317,7 +328,9 @@ func (l *loopback) flows(c net.PacketConn, line string) {
 				continue
 			}
 			f = &flow{guest: guest}
-			f.last.Store(time.Now().UnixNano())
+			if !guestExpires {
+				f.last.Store(time.Now().UnixNano())
+			}
 			mu.Lock()
 			flows[key] = f
 			mu.Unlock()
@@ -335,30 +348,38 @@ func (l *loopback) flows(c net.PacketConn, line string) {
 				answer := make([]byte, 2+65535)
 				for {
 					for have := 0; have < 2; {
-						guest.SetReadDeadline(time.Unix(0, f.last.Load()).Add(udpIdle))
+						if !guestExpires {
+							guest.SetReadDeadline(time.Unix(0, f.last.Load()).Add(udpIdle))
+						}
 						k, err := guest.Read(answer[have:2])
 						have += k
 						if err == nil {
 							continue
 						}
 						var timeout net.Error
-						if errors.As(err, &timeout) && timeout.Timeout() && time.Since(time.Unix(0, f.last.Load())) < udpIdle {
+						if !guestExpires && errors.As(err, &timeout) && timeout.Timeout() && time.Since(time.Unix(0, f.last.Load())) < udpIdle {
 							continue // the host's program sent meanwhile
 						}
 						return
 					}
 					size := int(binary.BigEndian.Uint16(answer))
 					// The rest of a datagram follows its length at once.
-					guest.SetReadDeadline(time.Time{})
+					if !guestExpires {
+						guest.SetReadDeadline(time.Time{})
+					}
 					if _, err := io.ReadFull(guest, answer[2:2+size]); err != nil {
 						return
 					}
-					f.last.Store(time.Now().UnixNano())
+					if !guestExpires {
+						f.last.Store(time.Now().UnixNano())
+					}
 					c.WriteTo(answer[2:2+size], from)
 				}
 			})
 		}
-		f.last.Store(time.Now().UnixNano())
+		if !guestExpires {
+			f.last.Store(time.Now().UnixNano())
+		}
 		binary.BigEndian.PutUint16(buf, uint16(k))
 		// A guest that does not take the datagrams loses the flow, not
 		// the port: a part of one would be read as the next one's length.
