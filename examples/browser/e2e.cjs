@@ -1,13 +1,14 @@
 // Boots the browser example in headless Chromium, runs a command in its
-// shell, reads the random numbers of its virtio-rng device, times a loop of
-// the shell's and one of an x86-64 program that it writes with printf,
-// shows the pages of a web server of the guest's in the page's frame, and
-// prints the console. Then what the SDK has besides (../../browser): the
-// console's size, streams to the guest's TCP ports and to its AF_VSOCK
-// sockets, a disk in the browser's private file system that is there again
-// after the page is loaded again and that a second page cannot have, an
-// image as a read-only disk, and a guest of the SDK alone, with files of
-// its own in its initramfs and a disk in memory:
+// shell, reads the random numbers of its virtio-rng device, echoes a key
+// typed while the kernel reads /dev/urandom, times a loop of the shell's
+// and one of an x86-64 program that it writes with printf, shows the pages
+// of a web server of the guest's in the page's frame, and prints the
+// console. Then what the SDK has besides (../../browser): the console's
+// size, streams to the guest's TCP ports and to its AF_VSOCK sockets, a
+// disk in the browser's private file system that is there again after the
+// page is loaded again and that a second page cannot have, an image as a
+// read-only disk, and a guest of the SDK alone, with files of its own in
+// its initramfs and a disk in memory:
 //
 //	go run ./examples/browser -addr 127.0.0.1:8080 &
 //	node examples/browser/e2e.cjs http://127.0.0.1:8080/
@@ -299,6 +300,23 @@ exec poweroff -f
     await page.evaluate(() => window.roomette.send("echo hwrng=$(head -c 64 /dev/hwrng | wc -c)\r"));
     await page.waitForFunction(() => window.roomette.text().includes("hwrng=64"), null, { timeout: 300000, polling: 500 });
     lap("64 bytes of the browser's random numbers");
+    // A key typed while a program reads /dev/urandom, 64 MiB a call, each of
+    // which stays in the kernel for a fifth of a second or more: the
+    // terminal echoes it before the reads are done, since the kernel lets
+    // the page's worker take its input every 20 ms there too.
+    const before = await page.evaluate(() => window.roomette.text().length);
+    await page.evaluate(() => window.roomette.send("dd if=/dev/urandom of=/dev/null bs=64M count=12 2>/dev/null; echo reads$((40 + 2))\r"));
+    await page.waitForTimeout(300);
+    const typed = Date.now();
+    await page.evaluate(() => window.roomette.send("Q"));
+    await page.waitForFunction((b) => window.roomette.text().slice(b).includes("Q"), before, { timeout: 120000, polling: 10 });
+    const echo = Date.now() - typed;
+    const over = await page.evaluate((b) => window.roomette.text().slice(b).includes("reads42"), before);
+    await page.waitForFunction((b) => window.roomette.text().slice(b).includes("reads42"), before, { timeout: 120000, polling: 50 });
+    // The shell takes the key for its next line: rubbed out.
+    await page.evaluate(() => window.roomette.send("\x15"));
+    if (over || echo > 500) throw new Error(`a key typed during reads in the kernel echoed after ${echo} ms${over ? ", once they were done" : ""}`);
+    lap(`a key echoed ${echo} ms after it was typed, while the kernel read /dev/urandom`);
     await page.evaluate(() => window.roomette.send("i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo loop=$i\r"));
     await page.waitForFunction(() => window.roomette.text().includes("loop=20000"), null, { timeout: 600000, polling: 100 });
     lap("a loop of 20000 in the shell");
