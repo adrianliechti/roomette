@@ -94,8 +94,8 @@ func TestSharedLoopback(t *testing.T) {
 		}
 	}()
 	udpPort := strconv.Itoa(echo.LocalAddr().(*net.UDPAddr).Port)
-	free := freePorts(t, 8)
-	closed, loop4, loop6, any, udp, stale, done, udpAny := free[0], free[1], free[2], free[3], free[4], free[5], free[6], free[7]
+	free := freePorts(t, 9)
+	closed, loop4, loop6, any, udp, stale, done, udpAny, udpFirst := free[0], free[1], free[2], free[3], free[4], free[5], free[6], free[7], free[8]
 
 	// The host's programs, which reach the guest's once these listen.
 	type reply struct{ what, got, how string }
@@ -161,6 +161,49 @@ func TestSharedLoopback(t *testing.T) {
 		// loopback's own, as most do: its answer is the relay's all the
 		// same, and not the host's address's.
 		datagram("UDP at all addresses", udpAny)
+		// A service that connects to its first peer, as nc -u -l does, is
+		// that peer's for as long as they talk: longer than the guest
+		// takes to report that the socket is bound to the port no more
+		// as one that anyone may send to.
+		conversation := func(what, port string) {
+			var last, how string
+			for until := time.Now().Add(30 * time.Second); ctx.Err() == nil && time.Now().Before(until) && last != "all answered"; {
+				c, err := net.Dial("udp4", "127.0.0.1:"+port)
+				if err != nil {
+					time.Sleep(100 * time.Millisecond)
+					continue
+				}
+				answered := 0
+				for i := 0; i < 8 && answered == i; i++ {
+					sent := time.Since(began)
+					said := fmt.Sprintf("to the guest %d", i)
+					_, err := c.Write([]byte(said))
+					c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+					buf := make([]byte, 100)
+					k, e := c.Read(buf)
+					if err == nil {
+						err = e
+					}
+					if string(buf[:k]) == said {
+						answered++
+					}
+					how += fmt.Sprintf("\n\tat %.2f s, after %v: %q, %v", sent.Seconds(), (time.Since(began) - sent).Round(time.Millisecond), buf[:k], err)
+					// A service that was not up yet is asked again at once.
+					if i > 0 || answered > 0 {
+						time.Sleep(400 * time.Millisecond)
+					}
+				}
+				c.Close()
+				if last = fmt.Sprintf("%d of 8 answered", answered); answered == 8 {
+					last = "all answered"
+				} else if answered > 0 {
+					break // the service has its peer, and this was it
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			got = append(got, reply{what, last, how})
+		}
+		conversation("UDP that connects to its peer", udpFirst)
 		// The port that both have is the host's own here.
 		if r, err := http.Get("http://127.0.0.1:" + bothPort + "/"); err == nil {
 			b, _ := io.ReadAll(r.Body)
@@ -219,11 +262,12 @@ echo "stale: $(($($B date +%s) - start < 3))"
 (while :; do $B nc -v -l -s 127.0.0.1 -p ` + loop4 + ` -e /bin/echo GUEST-LOOP4 2>&1 | $B grep -m 1 'connect to'; done) &
 (while :; do $B nc -l -s ::1 -p ` + loop6 + ` -e /bin/echo GUEST-LOOP6; done) &
 (while :; do $B nc -l -p ` + any + ` -e /bin/echo GUEST-ANY; done) &
-# Services of sockets that are bound and never connected, as most are: nc
-# takes its first peer for its only one, and the port is then no longer one
-# that takes datagrams from anyone, so the host closes it.
+# Services of sockets that are bound and never connected, as most are, and
+# one that takes its first peer for its only one, as nc does: its socket is
+# connected from then on, and the port stays the host's all the same.
 /udpecho ` + udp + ` 4 &
 /udpecho ` + udpAny + ` &
+/udpecho ` + udpFirst + ` 4 first &
 echo "services from $(up)"
 while ! $B nc -l -p ` + done + ` -e /bin/echo DONE; do :; done
 # The guest's UDP sockets, with their peers, once the host is done.
@@ -254,7 +298,7 @@ exec $B poweroff -f
 		t.Fatalf("the guest connected to a port that nothing has\n%s", out)
 	}
 	want := map[string]string{"loopback of IPv4": "GUEST-LOOP4\n", "loopback of IPv6": "GUEST-LOOP6\n", "all addresses": "GUEST-ANY\n",
-		"from ::1": "GUEST-LOOP4\n", "UDP": "to the guest", "UDP at all addresses": "to the guest", "own": "HOST-OWN from 127.0.0.1\n"}
+		"from ::1": "GUEST-LOOP4\n", "UDP": "to the guest", "UDP at all addresses": "to the guest", "UDP that connects to its peer": "all answered", "own": "HOST-OWN from 127.0.0.1\n"}
 	for _, r := range <-fromHost {
 		if r.got != want[r.what] {
 			t.Errorf("the host's program, %s: %q, want %q%s\n%s", r.what, r.got, want[r.what], r.how, out)
