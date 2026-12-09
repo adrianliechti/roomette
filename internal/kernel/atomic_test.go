@@ -539,3 +539,37 @@ func TestMemoryInit(t *testing.T) {
 		t.Fatalf("memory after init: %q", got)
 	}
 }
+
+// A waiter that sleeps counts as awake as soon as it is notified, before
+// its goroutine runs again: one that looks meanwhile sees that the host has
+// a processor less to spare. It is counted once, whoever says first that it
+// is awake.
+func TestNotifiedCountsAsAwake(t *testing.T) {
+	w := &waiters{procs: 1}
+	w.c = &w.own
+	x := w.newWaiter()
+	w.join()
+	w.join()
+	w.add(64, x)
+	w.sleeps(x)
+	if !w.mayLook() {
+		t.Fatal("no look beside a waiter that sleeps")
+	}
+	if n := w.notify(64, 1); n != 1 {
+		t.Fatalf("notified %d", n)
+	}
+	if w.mayLook() || w.c.sleeping.Load() != 0 {
+		t.Errorf("a notified waiter still sleeps: %d", w.c.sleeping.Load())
+	}
+	w.wakes(x)
+	if got := w.c.sleeping.Load(); got != 0 {
+		t.Errorf("%d sleep once the waiter runs", got)
+	}
+	// One that looked when it was notified never slept.
+	<-x.wake
+	w.add(64, x)
+	w.notify(64, 1)
+	if got := w.c.sleeping.Load(); got != 0 {
+		t.Errorf("%d sleep after a notification of one that looks", got)
+	}
+}

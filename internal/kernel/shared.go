@@ -48,9 +48,20 @@ func (c *counts) awake() int32 { return c.instances.Load() - c.sleeping.Load() }
 
 func (w *waiters) mayLook() bool { return w.c.awake() <= w.procs }
 
-// A waiter's goroutine says when it sleeps, and when it is awake again.
-func (w *waiters) sleeps() { w.c.sleeping.Add(1) }
-func (w *waiters) wakes()  { w.c.sleeping.Add(-1) }
+// A waiter's goroutine says when it sleeps. It is awake again when it says
+// so, or as soon as a notification is on its way to it (notify): the host
+// may take a while to run it, the longer the fewer processors are free, and
+// a CPU that looks meanwhile is to see that another needs one.
+func (w *waiters) sleeps(x *waiter) {
+	x.asleep.Store(true)
+	w.c.sleeping.Add(1)
+}
+
+func (w *waiters) wakes(x *waiter) {
+	if x.asleep.Swap(false) {
+		w.c.sleeping.Add(-1)
+	}
+}
 
 // join counts another instance of the memory, which runs.
 func (w *waiters) join() {
@@ -70,8 +81,9 @@ func (w *waiters) join() {
 // which a channel's receiver gets from the scheduler as it wakes.
 type waiter struct {
 	wake        chan struct{}
-	notified    uint32 // atomic
-	futex       bool   // the wait sleeps at notified
+	notified    uint32      // atomic
+	futex       bool        // the wait sleeps at notified
+	asleep      atomic.Bool // counted among those that sleep
 	timer, idle *time.Timer
 	look        Look
 }
@@ -152,6 +164,7 @@ func (w *waiters) notify(at uint64, count uint32) uint32 {
 	line := w.at[at]
 	n := int(min(uint64(count), uint64(len(line))))
 	for _, x := range line[:n] {
+		w.wakes(x)
 		if x.futex {
 			atomic.StoreUint32(&x.notified, 1)
 			sleeping = append(sleeping, x)
@@ -214,7 +227,9 @@ func (inst *Instance) wait(at uint64, width int, expected uint64, timeout int64)
 		if timeout > 0 {
 			look = min(look, left)
 		}
-		for !self.woken() && time.Since(start) < look {
+		// And no longer than the host has the processor to spare: another
+		// CPU that wakes meanwhile may need it.
+		for !self.woken() && time.Since(start) < look && w.mayLook() {
 		}
 		left -= time.Since(start)
 	}
@@ -250,8 +265,8 @@ func (inst *Instance) wait(at uint64, width int, expected uint64, timeout int64)
 		}
 	}
 	found := true
-	w.sleeps()
-	defer w.wakes()
+	w.sleeps(self)
+	defer w.wakes(self)
 	for {
 		select {
 		case <-self.wake:
@@ -261,9 +276,9 @@ func (inst *Instance) wait(at uint64, width int, expected uint64, timeout int64)
 		case <-late:
 			found = !w.leave(at, self)
 		case <-idle:
-			w.wakes()
+			w.wakes(self)
 			inst.idle()
-			w.sleeps()
+			w.sleeps(self)
 			self.idle.Reset(inst.idleAfter)
 			continue
 		case <-inst.done:
@@ -316,9 +331,9 @@ func (inst *Instance) sleep(at uint64, ever bool, left time.Duration) bool {
 				continue
 			}
 		}
-		w.sleeps()
+		w.sleeps(self)
 		futexWait(&self.notified, 0, d)
-		w.wakes()
+		w.wakes(self)
 	}
 	return true
 }
@@ -335,8 +350,8 @@ func (inst *Instance) WhenIdle(d time.Duration, f func()) { inst.idle, inst.idle
 // (in an idle loop of its own, say): meanwhile the instance counts as one
 // that sleeps, as it does in a wait.
 func (inst *Instance) Asleep(f func()) {
-	inst.waiters.sleeps()
-	defer inst.waiters.wakes()
+	inst.waiters.sleeps(inst.waiter)
+	defer inst.waiters.wakes(inst.waiter)
 	f()
 }
 
