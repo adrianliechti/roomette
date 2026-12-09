@@ -12,6 +12,7 @@ const maxBlock = 64
 
 func newEngine(*CPU) *engine                { return nil }
 func (*engine) close()                      {}
+func (*engine) trim()                       {}
 func (*engine) ready() bool                 { return false }
 func (*engine) flush(uint64, uint64)        {}
 func (*engine) stored([]byte) bool          { return false }
