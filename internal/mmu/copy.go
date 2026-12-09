@@ -21,34 +21,41 @@ import "unsafe"
 // Where dst and src overlap, dst is the lower one.
 func Copy(dst, src []byte) int {
 	n := min(len(dst), len(src))
+	// An access that lies in one page has nothing for the next: no call
+	// for that, as copy makes none.
+	if n != 0 {
+		copyBytes(unsafe.Pointer(unsafe.SliceData(dst)), unsafe.Pointer(unsafe.SliceData(src)), n)
+	}
+	return n
+}
+
+// copyBytes is Copy of n bytes, which are more than none.
+func copyBytes(d, s unsafe.Pointer, n int) {
 	// The accesses of general registers first, which are most.
 	switch {
 	case n == 8:
-		*(*uint64)(unsafe.Pointer(&dst[0])) = *(*uint64)(unsafe.Pointer(&src[0]))
+		*(*uint64)(d) = *(*uint64)(s)
 	case n == 4:
-		*(*uint32)(unsafe.Pointer(&dst[0])) = *(*uint32)(unsafe.Pointer(&src[0]))
+		*(*uint32)(d) = *(*uint32)(s)
 	case n == 1:
-		dst[0] = src[0]
+		*(*byte)(d) = *(*byte)(s)
 	case n == 2:
-		*(*uint16)(unsafe.Pointer(&dst[0])) = *(*uint16)(unsafe.Pointer(&src[0]))
+		*(*uint16)(d) = *(*uint16)(s)
 	case n == 16:
-		*(*[16]byte)(unsafe.Pointer(&dst[0])) = *(*[16]byte)(unsafe.Pointer(&src[0]))
+		*(*[16]byte)(d) = *(*[16]byte)(s)
 	case n == 32:
-		d, s := unsafe.Pointer(&dst[0]), unsafe.Pointer(&src[0])
 		*(*[16]byte)(d) = *(*[16]byte)(s)
 		*(*[16]byte)(unsafe.Add(d, 16)) = *(*[16]byte)(unsafe.Add(s, 16))
 	case n == 64:
-		d, s := unsafe.Pointer(&dst[0]), unsafe.Pointer(&src[0])
 		*(*[16]byte)(d) = *(*[16]byte)(s)
 		*(*[16]byte)(unsafe.Add(d, 16)) = *(*[16]byte)(unsafe.Add(s, 16))
 		*(*[16]byte)(unsafe.Add(d, 32)) = *(*[16]byte)(unsafe.Add(s, 32))
 		*(*[16]byte)(unsafe.Add(d, 48)) = *(*[16]byte)(unsafe.Add(s, 48))
 	case n > 64:
-		return copy(dst, src)
-	case n > 0:
-		copyWords(unsafe.Pointer(&dst[0]), unsafe.Pointer(&src[0]), n)
+		copy(unsafe.Slice((*byte)(d), n), unsafe.Slice((*byte)(s), n))
+	default:
+		copyWords(d, s, n)
 	}
-	return n
 }
 
 // copyWords is Copy for n bytes that are neither one access nor a vector:
