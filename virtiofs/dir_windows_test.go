@@ -214,3 +214,88 @@ func rawEAs(t *testing.T, path string) map[string][]byte {
 		off += next
 	}
 }
+
+// A link to a file or a directory by its absolute path, such as one to
+// another share, is one that the host follows too: Windows follows an
+// absolute link only by the target's NT path, and lists a directory
+// through a directory link alone. The guest reads the link back as it made
+// it, and a target without a volume stays as it is.
+func TestDirAbsoluteLinks(t *testing.T) {
+	d, path := newDir(t)
+	other := t.TempDir()
+	if err := os.Mkdir(filepath.Join(other, "dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{"file.txt": "file", `dir\inner.txt`: "inner"} {
+		if err := os.WriteFile(filepath.Join(other, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file, dir := filepath.Join(other, "file.txt"), filepath.Join(other, "dir")
+	links := map[string]string{
+		"file-link":    filepath.ToSlash(file),
+		"dir-link":     filepath.ToSlash(dir),
+		"nt-file-link": `\??\` + file,
+		"nt-dir-link":  `\??\` + dir,
+		"long-link":    `\\?\` + dir,
+		"guest-link":   "/etc/passwd",
+	}
+	for name, target := range links {
+		if err := d.Symlink(target, name, d.Owner); err != nil {
+			t.Skip("no links on this host:", err)
+		}
+		if a := stat(t, d, name); a.Mode != ModeSymlink|0o777 {
+			t.Errorf("%s: mode %o", name, a.Mode)
+		}
+	}
+	for name, want := range map[string]string{
+		"file-link": filepath.ToSlash(file), "dir-link": filepath.ToSlash(dir),
+		"nt-file-link": filepath.ToSlash(file), "nt-dir-link": filepath.ToSlash(dir),
+		"guest-link": "/etc/passwd",
+	} {
+		if got, err := d.Readlink(name); err != nil || got != want {
+			t.Errorf("readlink %s = %q, %v; want %q", name, got, err, want)
+		}
+	}
+	for _, name := range []string{"file-link", "nt-file-link"} {
+		if data, err := os.ReadFile(filepath.Join(path, name)); err != nil || string(data) != "file" {
+			t.Errorf("the host reads %s as %q, %v", name, data, err)
+		}
+	}
+	for _, name := range []string{"dir-link", "nt-dir-link", "long-link"} {
+		if data, err := os.ReadFile(filepath.Join(path, name, "inner.txt")); err != nil || string(data) != "inner" {
+			t.Errorf("the host reads through %s as %q, %v", name, data, err)
+		}
+		if entries, err := os.ReadDir(filepath.Join(path, name)); err != nil || len(entries) != 1 {
+			t.Errorf("the host lists %s as %v, %v", name, entries, err)
+		}
+		// The guest removes a link as a file, whatever it leads to.
+		if err := d.Unlink(name); err != nil {
+			t.Errorf("unlink %s: %v", name, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "inner.txt")); err != nil {
+			t.Errorf("unlink %s removed what it led to: %v", name, err)
+		}
+	}
+}
+
+func TestAbsoluteTarget(t *testing.T) {
+	for target, want := range map[string][2]string{
+		`C:\Users\me`:          {`C:\Users\me`, `\??\C:\Users\me`},
+		`d:\`:                  {`d:\`, `\??\d:\`},
+		`\\server\share\x`:     {`\\server\share\x`, `\??\UNC\server\share\x`},
+		`\??\C:\x`:             {`\\?\C:\x`, `\??\C:\x`},
+		`\\?\C:\x`:             {`\\?\C:\x`, `\??\C:\x`},
+		`\??\UNC\server\share`: {`\\server\share`, `\??\UNC\server\share`},
+		`\\?\UNC\server\share`: {`\\server\share`, `\??\UNC\server\share`},
+	} {
+		if dos, nt, ok := absoluteTarget(target); !ok || dos != want[0] || nt != want[1] {
+			t.Errorf("absoluteTarget(%q) = %q, %q, %v; want %q, %q", target, dos, nt, ok, want[0], want[1])
+		}
+	}
+	for _, target := range []string{`\etc\passwd`, `relative\x`, `C:x`, `\\.\pipe\x`, ``} {
+		if _, _, ok := absoluteTarget(target); ok {
+			t.Errorf("absoluteTarget(%q) has a volume", target)
+		}
+	}
+}

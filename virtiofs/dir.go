@@ -158,6 +158,11 @@ func (d *Dir) attr(name string, fi fs.FileInfo, k keep) Attr {
 		GID:   d.Owner.GID,
 	}
 	hostAttr(fi, &a, k)
+	// A link has every bit, as on Linux: macOS keeps the mode that the
+	// umask of whoever made the link gave it.
+	if a.Mode&ModeType == ModeSymlink {
+		a.Mode = ModeSymlink | 0o777
+	}
 	if k.has&keepUID != 0 {
 		a.UID = k.uid
 	}
@@ -611,7 +616,7 @@ func (d *Dir) symlinkAt(target string, a at, as Owner) error {
 		return err
 	}
 	r, name := d.in(a)
-	if err := r.Symlink(filepath.FromSlash(target), name); err != nil {
+	if err := hostSymlink(r, filepath.FromSlash(target), name); err != nil {
 		return err
 	}
 	d.made(a, nil, as, 0, 0, 0)

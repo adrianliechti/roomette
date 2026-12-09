@@ -17,7 +17,9 @@ import (
 // Disk is a guest block device. Size is the capacity in bytes, rounded up
 // to a full sector. Reads beyond the backing data are zero-filled. A
 // writable File gives back to the host the space that the guest discards,
-// where the host's file system can free part of a file.
+// where the host's file system can free part of a file. The guest reads and
+// writes File at offsets, which on Windows moves File's own offset: to read
+// what the guest wrote, read at an offset or seek first.
 type Disk struct {
 	File     *os.File
 	Size     int64

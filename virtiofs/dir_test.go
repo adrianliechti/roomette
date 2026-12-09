@@ -23,6 +23,27 @@ func newDir(t *testing.T) (*Dir, string) {
 	return d, path
 }
 
+// The guest's mode of the top of a share outlasts the Dir, as that of any
+// file below it does: a volume's directory keeps the mode of the image's.
+func TestTopMode(t *testing.T) {
+	d, path := newDir(t)
+	mode := uint32(0o750)
+	if err := d.SetAttr(".", nil, SetAttr{Mode: &mode}); err != nil {
+		t.Fatal(err)
+	}
+	if a := stat(t, d, "."); a.Mode != ModeDir|0o750 {
+		t.Errorf("the top's mode: %o", a.Mode)
+	}
+	again, err := NewDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	if a := stat(t, again, "."); a.Mode != ModeDir|0o750 {
+		t.Errorf("the top's mode in the next Dir: %o", a.Mode)
+	}
+}
+
 func stat(t *testing.T, d *Dir, name string) Attr {
 	t.Helper()
 	a, err := d.Stat(name)
@@ -244,7 +265,8 @@ func TestDirFiles(t *testing.T) {
 	if target, err := d.Readlink("link"); err != nil || target != "target" {
 		t.Errorf("the link: %q, %v", target, err)
 	}
-	if a := stat(t, d, "link"); a.Mode&ModeType != ModeSymlink {
+	// A link has every bit, as on Linux, whatever the host's umask made.
+	if a := stat(t, d, "link"); a.Mode != ModeSymlink|0o777 {
 		t.Errorf("the link's mode: %o", a.Mode)
 	}
 	// A change of the link's time or mode is not one of the file's.
