@@ -72,9 +72,11 @@ $B ip -o -4 addr show dev eth0
 $B nslookup db
 $B nslookup store.internal | $B grep -q "Address: ` + db.IP() + `" && echo SECOND-NAME-OK
 $B nslookup web | $B grep -q "Address: ` + web.IP() + `" && echo OWN-NAME-OK
-# The other guest boots meanwhile.
-i=0; until [ "$($B nc db 5432 < /dev/null 2> /dev/null)" = DB-OK ] || [ $i -ge 300 ]; do i=$((i+1)); $B sleep 0.1; done
-echo "tcp: $($B nc db 5432 < /dev/null)"
+# The other guest boots meanwhile. Its answer is not asked for a second
+# time: the program that gave it is started anew for the next, and is not
+# there for a moment.
+i=0; until tcp=$($B nc db 5432 < /dev/null 2> /dev/null); [ "$tcp" = DB-OK ] || [ $i -ge 300 ]; do i=$((i+1)); $B sleep 0.1; done
+echo "tcp: $tcp"
 echo "tcp v6: $($B nc ` + db.IPv6() + ` 5436 < /dev/null)"
 echo "udp: $(echo datagram | $B nc -u -w 2 db 5353)"
 echo "udp v6: $(echo datagram6 | $B nc -u -w 2 ` + db.IPv6() + ` 5354)"
@@ -220,8 +222,10 @@ done
 			"test": []byte(`trap '/bin/busybox halt -f' EXIT
 B=/bin/busybox
 $B ip -o -4 addr show dev eth0
-i=0; until [ "$($B nc server 5432 < /dev/null 2> /dev/null)" = SERVER-OK ] || [ $i -ge 300 ]; do i=$((i+1)); $B sleep 0.1; done
-echo "server: $($B nc server 5432 < /dev/null)"
+# The answer is not asked for a second time: the server's program is started
+# anew for the next, and is not there for a moment.
+i=0; until got=$($B nc server 5432 < /dev/null 2> /dev/null); [ "$got" = SERVER-OK ] || [ $i -ge 300 ]; do i=$((i+1)); $B sleep 0.1; done
+echo "server: $got"
 # The server reaches this guest by its name, once.
 $B nc -l -p 8080 -e /bin/echo CLIENT-OK
 exec $B poweroff -f
