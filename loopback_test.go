@@ -61,6 +61,8 @@ func TestSharedLoopback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The connected echo below pauses for 400 ms between datagrams.
+	n.loopbackIdle = 200 * time.Millisecond
 	defer n.Close()
 
 	serve := func(what string) (string, *http.Server) {
@@ -94,8 +96,9 @@ func TestSharedLoopback(t *testing.T) {
 		}
 	}()
 	udpPort := strconv.Itoa(echo.LocalAddr().(*net.UDPAddr).Port)
-	free := freePorts(t, 9)
+	free := freePorts(t, 11)
 	closed, loop4, loop6, any, udp, stale, done, udpAny, udpFirst := free[0], free[1], free[2], free[3], free[4], free[5], free[6], free[7], free[8]
+	udpDual, udp6 := free[9], free[10]
 
 	// The host's programs, which reach the guest's once these listen.
 	type reply struct{ what, got, how string }
@@ -165,7 +168,7 @@ func TestSharedLoopback(t *testing.T) {
 		// that peer's for as long as they talk: longer than the guest
 		// takes to report that the socket is bound to the port no more
 		// as one that anyone may send to.
-		conversation := func(what, port string) {
+		conversation := func(what, port string, rounds int) {
 			var last, how string
 			for until := time.Now().Add(30 * time.Second); ctx.Err() == nil && time.Now().Before(until) && last != "all answered"; {
 				c, err := net.Dial("udp4", "127.0.0.1:"+port)
@@ -174,7 +177,7 @@ func TestSharedLoopback(t *testing.T) {
 					continue
 				}
 				answered := 0
-				for i := 0; i < 8 && answered == i; i++ {
+				for i := 0; i < rounds && answered == i; i++ {
 					sent := time.Since(began)
 					said := fmt.Sprintf("to the guest %d", i)
 					_, err := c.Write([]byte(said))
@@ -194,7 +197,7 @@ func TestSharedLoopback(t *testing.T) {
 					}
 				}
 				c.Close()
-				if last = fmt.Sprintf("%d of 8 answered", answered); answered == 8 {
+				if last = fmt.Sprintf("%d of %d answered", answered, rounds); answered == rounds {
 					last = "all answered"
 				} else if answered > 0 {
 					break // the service has its peer, and this was it
@@ -203,7 +206,9 @@ func TestSharedLoopback(t *testing.T) {
 			}
 			got = append(got, reply{what, last, how})
 		}
-		conversation("UDP that connects to its peer", udpFirst)
+		conversation("UDP that connects to its peer", udpFirst, 8)
+		conversation("dual-stack connected UDP", udpDual, 2)
+		conversation("IPv6 connected UDP", udp6, 2)
 		// The port that both have is the host's own here.
 		if r, err := http.Get("http://127.0.0.1:" + bothPort + "/"); err == nil {
 			b, _ := io.ReadAll(r.Body)
@@ -268,6 +273,8 @@ echo "stale: $(($($B date +%s) - start < 3))"
 /udpecho ` + udp + ` 4 &
 /udpecho ` + udpAny + ` &
 /udpecho ` + udpFirst + ` 4 first &
+/udpecho ` + udpDual + ` any first &
+/udpecho ` + udp6 + ` 6 first &
 echo "services from $(up)"
 while ! $B nc -l -p ` + done + ` -e /bin/echo DONE; do :; done
 # The guest's UDP sockets, with their peers, once the host is done.
@@ -298,10 +305,34 @@ exec $B poweroff -f
 		t.Fatalf("the guest connected to a port that nothing has\n%s", out)
 	}
 	want := map[string]string{"loopback of IPv4": "GUEST-LOOP4\n", "loopback of IPv6": "GUEST-LOOP6\n", "all addresses": "GUEST-ANY\n",
-		"from ::1": "GUEST-LOOP4\n", "UDP": "to the guest", "UDP at all addresses": "to the guest", "UDP that connects to its peer": "all answered", "own": "HOST-OWN from 127.0.0.1\n"}
+		"from ::1": "GUEST-LOOP4\n", "UDP": "to the guest", "UDP at all addresses": "to the guest", "UDP that connects to its peer": "all answered",
+		"dual-stack connected UDP": "all answered", "IPv6 connected UDP": "all answered", "own": "HOST-OWN from 127.0.0.1\n"}
 	for _, r := range <-fromHost {
 		if r.got != want[r.what] {
 			t.Errorf("the host's program, %s: %q, want %q%s\n%s", r.what, r.got, want[r.what], r.how, out)
+		}
+	}
+	// The guest's socket table lists each relay with the service as its
+	// remote port. Only the connected services still need their idle relays.
+	_, table, ok := strings.Cut(out, "sockets at ")
+	if !ok {
+		t.Fatal("missing guest UDP socket table")
+	}
+	relays := map[int]int{}
+	for line := range strings.SplitSeq(table, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 || fields[3] != "01" {
+			continue
+		}
+		_, port, ok := strings.Cut(fields[2], ":")
+		if n, err := strconv.ParseUint(port, 16, 16); ok && err == nil {
+			relays[int(n)]++
+		}
+	}
+	for port, count := range map[string]int{udp: 0, udpAny: 0, udpFirst: 1, udpDual: 1, udp6: 1} {
+		n, _ := strconv.Atoi(port)
+		if relays[n] != count {
+			t.Errorf("idle relays to guest UDP port %s: got %d, want %d\n%s", port, relays[n], count, table)
 		}
 	}
 	// The guest's ports are the host's no more.

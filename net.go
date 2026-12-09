@@ -102,7 +102,8 @@ type Network struct {
 	stop   func() bool
 	// loop is the guest's loopback as it is shared with the host's
 	// (Config.Loopback), while a guest runs with it.
-	loop atomic.Pointer[loopback]
+	loop         atomic.Pointer[loopback]
+	loopbackIdle time.Duration
 }
 
 // A lan is what the guests of a network share: the gateway's stack and
@@ -161,6 +162,7 @@ func (l *lan) add(i int, hostnames []string) *Network {
 	ip[3] += byte(i)
 	ip6[15] += byte(i)
 	n := &Network{lan: l, index: i, ip: netip.AddrFrom4(ip), ip6: netip.AddrFrom16(ip6), at: tcpip.AddrFrom4(ip), hostnames: hostnames}
+	n.loopbackIdle = udpIdle
 	n.link = &link{lan: l}
 	mac, _ := net.ParseMAC(netGuestMAC)
 	copy(n.link.mac[:], mac)
