@@ -7,9 +7,9 @@ import (
 )
 
 // The kernel computes CRC32C, which ext4 and its journal take of every block
-// of metadata they write, one byte at a time. The host's processor has
-// instructions for it, so Run answers the kernel's crc32c for buffers of
-// crcHostBytes and more.
+// of metadata they write, from tables, eight bytes at a time. The host's
+// processor has instructions for it, so Run answers the kernel's crc32c for
+// buffers of crcHostBytes and more.
 const (
 	crcExport    = "crc32c"
 	crcHostBytes = 128 // below this a call to the host costs more than the loop

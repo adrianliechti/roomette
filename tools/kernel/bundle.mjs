@@ -27,7 +27,12 @@ const files = [
     //  - nf_conntrack.hashsize=1024: tables of 8 KiB each for connection
     //    tracking and NAT, instead of 1/16384 of the memory each (512 KiB
     //    above 1 GiB).
-    ["roomette.cmdline", Buffer.from("console=hvc0 rdinit=/init virtio_net.napi_tx=0 dummy.numdummies=0 nf_conntrack.hashsize=1024")],
+    //  - page_reporting.page_reporting_order=10: the balloon reports free
+    //    memory in blocks of 4 MiB, which the host gives back whole. Linux
+    //    reports pageblocks, which are 256 KiB in the kernel for several
+    //    CPUs (smp.config), and the host would give back pieces of its huge
+    //    pages.
+    ["roomette.cmdline", Buffer.from("console=hvc0 rdinit=/init virtio_net.napi_tx=0 dummy.numdummies=0 nf_conntrack.hashsize=1024 page_reporting.page_reporting_order=10")],
     ["roomette.datadisk", readFileSync("datadisk.gz")],
 ];
 for (const [name, data] of files) {
