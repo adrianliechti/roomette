@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/adrianliechti/roomette/internal/host"
@@ -213,28 +214,70 @@ func TestBalloonReclaimSettles(t *testing.T) {
 	}
 }
 
-// A report is the free memory itself, which comes back to the guest with
-// the chain.
+// A slow release leaves the guest CPU free. The driver can reuse each
+// report's pages once the worker has released all its ranges.
 func TestBalloonReports(t *testing.T) {
+	synctest.Test(t, testBalloonReports)
+}
+
+func testBalloonReports(t *testing.T) {
 	var bal balloon
 	d := virtiotest.New(t, &bal, 1<<20)
-	var released []byte
-	bal.attach(d.Mem, func(b []byte) { released = b })
-	r := d.Add(balloonReports, nil, 3*balloonPage)
-	for i := range r.In[0] {
-		r.In[0][i] = 1
+	releasing := make(chan []byte, 1)
+	resume := make(chan struct{})
+	bal.attach(d.Mem, func(pages []byte) {
+		releasing <- pages
+		<-resume
+	})
+	first := d.Add(balloonReports, nil, 3*balloonPage, balloonPage)
+	second := d.Add(balloonReports, nil, balloonPage)
+	if d.Kick(balloonReports) {
+		t.Error("a pending report interrupted the guest")
 	}
-	if !d.Kick(balloonReports) {
-		t.Fatal("a report did not interrupt")
-	}
-	if used := d.Used(balloonReports); len(used) != 1 || used[0].Head != r.Head {
-		t.Fatalf("returned %v, want the report", used)
+	for _, req := range []*virtiotest.Request{first, second} {
+		for _, want := range req.In {
+			pages := <-releasing
+			if len(pages) != len(want) || &pages[0] != &want[0] {
+				t.Error("the reclaimer got the wrong pages")
+			}
+			if used := d.Used(balloonReports); len(used) != 0 {
+				t.Error("the driver got its pages back before the host released them")
+			}
+			resume <- struct{}{}
+		}
+		<-d.Woken
+		if !d.Poll() {
+			t.Error("a completed report did not interrupt")
+		}
+		if used := d.Used(balloonReports); len(used) != 1 || used[0].Head != req.Head {
+			t.Errorf("returned %v, want report %d", used, req.Head)
+		}
 	}
 	if bal.givenBytes() != 0 {
 		t.Fatal("reported memory counts as given")
 	}
-	if len(released) != len(r.In[0]) || &released[0] != &r.In[0][0] {
-		t.Fatal("the reported pages did not reach the guest memory reclaimer")
+
+	// Reset must wait for an outstanding release before the guest can
+	// reuse the memory. Its old completion is then stale.
+	d.Add(balloonReports, nil, balloonPage)
+	d.Kick(balloonReports)
+	<-releasing
+	stopped := make(chan struct{})
+	go func() {
+		bal.Stop()
+		close(stopped)
+	}()
+	synctest.Wait()
+	select {
+	case <-stopped:
+		t.Error("reset returned while the reclaimer still owned guest pages")
+	default:
+	}
+	close(resume)
+	<-stopped
+	<-d.Woken
+	if d.Poll() || len(d.Used(balloonReports)) != 0 {
+		t.Error("a stale report completed after reset")
 	}
 }
 

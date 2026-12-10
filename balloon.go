@@ -143,6 +143,12 @@ type balloon struct {
 	pages []uint32
 	// +checklocks:mu
 	wake func()
+	// report is separate from the inflate and deflate chain. Its buffers
+	// belong to the worker until it closes reportDone.
+	// +checklocks:mu
+	report virtio.Chain
+	// +checklocks:mu
+	reportDone <-chan struct{}
 	// target is how many pages the host asks for, and given how many the
 	// guest gave; changed, that the driver has to read target again.
 	// +checklocks:mu
@@ -196,12 +202,29 @@ func (b *balloon) Start(_ uint64, queues []*virtio.Queue, wake func()) {
 
 func (b *balloon) Stop() {
 	b.mu.Lock()
+	if b.reportDone != nil {
+		<-b.reportDone
+		b.reportDone = nil
+	}
+	b.report = virtio.Chain{}
 	b.queues, b.wake, b.given = nil, nil, 0
 	clear(b.held)
 	b.mu.Unlock()
 }
 
-func (b *balloon) Serve() {}
+func (b *balloon) Serve() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	select {
+	case <-b.reportDone:
+		q := b.queues[balloonReports]
+		q.Push(b.report.Head, 0)
+		q.Interrupt()
+		b.reportDone = nil
+		b.nextReport(q)
+	default:
+	}
+}
 
 func (b *balloon) ConfigChanged() bool {
 	b.mu.Lock()
@@ -241,18 +264,36 @@ func (b *balloon) Kick(i int) {
 		return
 	}
 	q := b.queues[i]
+	if i == balloonReports {
+		b.nextReport(q)
+		return
+	}
 	for q.Pop(&b.chain) {
-		switch i {
-		case balloonInflate, balloonDeflate:
-			b.runs(i == balloonInflate)
-		case balloonReports:
-			for _, free := range b.chain.In {
-				b.release(free)
-			}
-		}
+		b.runs(i == balloonInflate)
 		q.Push(b.chain.Head, 0)
 		q.Interrupt()
 	}
+}
+
+// Release one report at a time off the guest CPU, so a slow host discard
+// lets the guest run. Only the CPU touches the ring. Serve returns the
+// buffers after the last discard and picks up any report already queued.
+//
+// +checklocks:b.mu
+func (b *balloon) nextReport(q *virtio.Queue) {
+	if b.reportDone != nil || !q.Pop(&b.report) {
+		return
+	}
+	done := make(chan struct{})
+	b.reportDone = done
+	bufs, release, wake := b.report.In, b.release, b.wake
+	go func() {
+		for _, free := range bufs {
+			release(free)
+		}
+		close(done)
+		wake()
+	}()
 }
 
 // +checklocks:b.mu
