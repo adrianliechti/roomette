@@ -46,6 +46,9 @@ var vconst = func() []byte {
 		{cOne, 0x3f800000, 0x3ff0000000000000, 0},
 		{cIntMin, 0xcf000000, 0xc1e0000000000000, 0}, // -2^31
 		{cIntEnd, 0x4f000000, 0x41e0000000000000, 0}, // 2^31
+		{cHalfAbs, 0x7fff7fff, 0, 0},                 // halves without the sign
+		{cHalfLow, 0x07ff07ff, 0, 0},                 // halves below exponent 2
+		{cHalfHigh, 0x78007800, 0, 0},                // halves of exponent 30
 	} {
 		fill(c.at, c.s, 4)
 		fill(c.at+16, c.d, 8)
@@ -64,6 +67,9 @@ const (
 	cOne
 	cIntMin
 	cIntEnd
+	cHalfAbs
+	cHalfLow
+	cHalfHigh
 	cTotal
 )
 
@@ -143,6 +149,25 @@ func (t *translator) vguard(double bool, x uint8) {
 		all = 3
 	}
 	t.aluImm(xCmp, false, xr(rax), all)
+	t.step(ccNE)
+}
+
+// halvesGuard is vguard for the eight halves of XMM register x, as halfGuard
+// has one. It needs rcx and uses XMM5 to XMM7 and rax.
+func (t *translator) halvesGuard(x uint8) {
+	t.movaps(5, x)
+	t.sse(0x66, false, 5, cx(cHalfAbs, false), 0xdb) // pand: without the sign
+	t.movaps(6, 5)
+	t.sse(0x66, false, 7, cx(cHalfLow, false), 0x6f) // movdqa
+	t.p(0x65, 6, 7)                                  // pcmpgtw: above the low end
+	t.sse(0x66, false, 7, cx(cHalfHigh, false), 0x6f)
+	t.p(0x65, 7, 5) // below the high end
+	t.p(0xdb, 6, 7)
+	t.p(0xef, 7, 7)
+	t.p(0x75, 7, 5) // pcmpeqw: zero
+	t.p(0xeb, 6, 7)
+	t.sse(0x66, false, rax, xr(6), 0xd7) // pmovmskb
+	t.aluImm(xCmp, false, xr(rax), 0xffff)
 	t.step(ccNE)
 }
 
@@ -325,22 +350,41 @@ func (t *translator) vfpOne(inst uint32) bool {
 				t.movaps(0, 1)
 			}
 			guard = false
-		case 0x17: // fcvtl, fcvtl2: singles to doubles
-			if !double {
-				return false // halves
-			}
+		case 0x17: // fcvtl, fcvtl2: halves to singles, singles to doubles
 			at := int32(0)
 			if q {
 				at = 8
+			}
+			if !double {
+				if !hostF16C {
+					return false
+				}
+				// Exact: only a NaN or an infinity is the reference's.
+				t.vex66(2, 0x13, 0, vreg(rn, at)) // vcvtph2ps xmm0, the four halves
+				t.vguard(false, 0)
+				t.vstore(true, rd)
+				return true
 			}
 			t.sse(0xf3, false, 0, vreg(rn, at), 0x7e)
 			t.sse(0, false, 0, xr(0), 0x5a) // cvtps2pd
 			t.vguard(true, 0)
 			t.vstore(true, rd)
 			return true
-		case 0x16: // fcvtn, fcvtn2: doubles to singles
+		case 0x16: // fcvtn, fcvtn2: singles to halves, doubles to singles
 			if !double {
-				return false
+				if !hostF16C {
+					return false
+				}
+				t.vload(0, rn)
+				t.vex66(3, 0x1d, 0, xr(0)) // vcvtps2ph xmm0, xmm0: in the low half, zeros above
+				t.raw(4)                   // rounded as MXCSR says
+				t.halvesGuard(0)
+				if q { // into the high half, and the low one stays
+					t.sse(0x66, false, 0, vreg(rd, 8), 0xd6) // movq
+					return true
+				}
+				t.vstore(false, rd)
+				return true
 			}
 			t.vload(0, rn)
 			t.sse(0x66, false, 0, xr(0), 0x5a) // cvtpd2ps: in the low half

@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pi0x <x@pi0.io>
+Date: Tue, 8 Dec 2026 09:17:55 +0900
+Subject: [PATCH] wasm: raise a host interrupt again once its driver has a handler
+
+An interrupt that the host raises before its driver has requested it,
+which the host may do at any time after the kernel starts, reached
+handle_simple_irq() or handle_edge_irq() without an action, which only
+marked it pending in its irq_desc. request_irq() replays such an
+interrupt through the chip's irq_retrigger, or else through the
+software resend (HARDIRQS_SW_RESEND), and the port had neither: the
+interrupt was lost. The wall clock's, from a host that slept while the
+kernel booted, would be one such.
+
+The chip now has irq_retrigger, which sets the interrupt's bit again in
+the word of the CPU that requests it, as an IPI to itself would: the
+CPU takes it, with its handler, as soon as it enables interrupts.
+enable_irq() of an interrupt that came while it was disabled takes the
+same path.
+
+Unkernel's, as d90bc02 (pi0x, Pooya Parsa) changed its port, where the
+bit goes to CPU 0's word.
+
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -70,11 +70,30 @@ static void wasm_irq_noop(struct irq_data *data)
+ {
+ }
+ 
++/*
++ * An interrupt that the host raised before its driver had a handler, such
++ * as the clock's from a host that slept while the kernel booted, is only
++ * marked pending in its irq_desc (handle_simple_irq(), handle_edge_irq()).
++ * request_irq() and enable_irq() then have the chip raise it again: in
++ * this CPU's word, which the CPU takes once it enables interrupts.
++ */
++static int wasm_irq_retrigger(struct irq_data *data)
++{
++#ifdef CONFIG_SMP
++	kw_irq_raise(smp_processor_id(), BIT(data->irq));
++#else
++	/* The host writes the word only while the kernel waits for it. */
++	WRITE_ONCE(wasm_host_irqs, READ_ONCE(wasm_host_irqs) | BIT(data->irq));
++#endif
++	return 1;
++}
++
+ static struct irq_chip wasm_irq_chip = {
+ 	.name		= "wasm",
+ 	.irq_ack	= wasm_irq_noop,	/* handle_edge_irq() calls it */
+ 	.irq_mask	= wasm_irq_noop,
+ 	.irq_unmask	= wasm_irq_noop,
++	.irq_retrigger	= wasm_irq_retrigger,
+ 	.flags		= IRQCHIP_SKIP_SET_WAKE,
+ };
+ 

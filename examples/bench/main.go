@@ -153,8 +153,9 @@ var workloads = []workload{
 	{"net", "tcp6 host down", netMiB, `download @HOST6@ @HOSTDOWN@`},
 	{"net", "tcp6 host up", netMiB, `upload @HOST6@ @HOSTUP@`},
 	{"net", "tcp connect x500", 0, `i=0; while [ $i -lt 500 ]; do $B nc @HOST@ @HOSTECHO@ < /dev/null > /dev/null || break; i=$((i+1)); done; [ "$i" -eq 500 ]`},
-	// Four connections at once, over the device's one pair of queues: what
-	// -cpus gains for the network.
+	// Four connections at once: what -cpus gains for the network, whose
+	// device has a pair of queues for each CPU, of which each sends on its
+	// own and the first receives all.
 	{"net", "4x tcp gateway down", 4 * netMiB, `four download @GW@ @GWDOWN@`},
 	{"net", "4x tcp gateway up", 4 * netMiB, `four upload @GW@ @GWUP@`},
 

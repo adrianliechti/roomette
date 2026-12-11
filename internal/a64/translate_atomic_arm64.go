@@ -171,14 +171,17 @@ func (t *translator) atomic(inst uint32) bool {
 			return false
 		}
 		// As the reference: the monitor decides before the address is
-		// looked at, so a store that fails needs no writable page.
+		// looked at, so a store that fails needs no writable page. A key
+		// that differs is the reference's to judge: the monitor was
+		// cleared, or the address is tagged, and the reference's key is
+		// that of the address without its tag.
 		resume := t.pos()
 		b := base(rT0)
 		t.aligned(b, size)
 		t.exclKey(b, size)
 		t.loadSlot(rT2, slotExcl)
 		t.emit(0xca000000 | rT0<<16 | rT2<<5 | rT2) // eor x26, x26, x16
-		failed := t.cbnz(rT2)
+		t.late = append(t.late, late{kind: lateStep, branch: t.cbnz(rT2), k: t.n, pc: t.pc})
 		t.check(base(rT0), 1<<size, true, inst, resume)
 		t.emit(0x8b000000 | base(rT0)<<16 | rT1<<5 | rT1) // add x17, x17, base
 		v := t.getReg(rt, rT2)
@@ -226,14 +229,13 @@ func (t *translator) atomic(inst uint32) bool {
 			t.loadSlot(was, slotSpare)
 			t.loadSlot(status, slotSpare2)
 		}
-		done := t.pos()
-		t.emit(0x14000000)
-		t.bind(failed)
 		if changed >= 0 {
+			done := t.pos()
+			t.emit(0x14000000)
 			t.bind(changed)
+			t.emit(0xd2800020 | rT0) // mov x16, #1
+			t.bind(done)
 		}
-		t.emit(0xd2800020 | rT0) // mov x16, #1
-		t.bind(done)
 		t.emit(0x92800000 | rT2) // mov x26, #-1
 		t.storeSlot(rT2, slotExcl)
 		t.setReg(rs, func(h uint32) { t.movReg(h, rT0) })

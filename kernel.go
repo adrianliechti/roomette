@@ -90,6 +90,9 @@ type Config struct {
 	// Shares are the file systems of the host that the guest mounts, each
 	// by its tag: mount -t virtiofs TAG DIRECTORY.
 	Shares []Share
+	// Monitor, if set, reads how the guest's kernel uses its memory while
+	// the guest runs (Monitor.MemoryStats).
+	Monitor *Monitor
 	// Memory is the guest's memory in bytes: a multiple of 64 KiB, from
 	// MinMemory to MaxMemory. 0 means DefaultMemory. Only the pages the
 	// guest touches take the host's memory.
@@ -221,11 +224,17 @@ type machine struct {
 	spin bool
 	// The virtio devices, and what wakes the idle loop for them where the
 	// kernel's memory is the kernel goroutine's alone.
-	vio      *virtio.Bus
-	vioWake  chan struct{}
-	irq      uint64 // where the kernel keeps the interrupts that the host raised
-	boot     time.Time
-	finished chan error
+	vio     *virtio.Bus
+	vioWake chan struct{}
+	irq     uint64 // where the kernel keeps the interrupts that the host raised
+	// interruptFirst raises interrupts on the first CPU from any goroutine
+	// (irqClock). With one CPU the kernel's atomic accesses are plain
+	// ones, and the CPU raises them itself where it calls the host: held
+	// keeps them until then (pollVirtio).
+	interruptFirst func(bits uint32)
+	held           atomic.Uint32
+	boot           time.Time
+	finished       chan error
 }
 
 // monotonic is the guest's monotonic clock, in nanoseconds since boot: the

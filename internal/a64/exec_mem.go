@@ -267,7 +267,7 @@ func (s *Interpreter) exclusiveOrdered(i uint32) bool {
 	size, o2, l, o1, o0 := i>>30, i>>23&1, i>>22&1 != 0, i>>21&1, i>>15&1
 	bytes := 1 << size
 	n, t, st, t2 := Rn(i), Rd(i), Rm(i), Ra(i)
-	va := s.xsp(n)
+	va := untag(s.xsp(n)) // the monitor's key keeps the size in the top byte
 	switch {
 	case o2 == 0 && o1 == 0: // STXR, STLXR, LDXR, LDAXR
 		return s.exclusive1(va, bytes, l, t, st)

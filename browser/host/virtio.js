@@ -13,6 +13,8 @@ const F_VERSION_1 = 1n << 32n;
 const STATUS_DRIVER_OK = 4;
 const STATUS_FEATURES_OK = 8;
 const IRQ_VIRTIO = 1 << 10; // WASM_IRQ_VIRTIO
+// The kernel sets its wall clock to the host's again (WASM_IRQ_CLOCK).
+export const IRQ_CLOCK = 1 << 12;
 
 // What a device interrupts for: buffers that it returned, or a
 // configuration that changed.
@@ -120,11 +122,12 @@ export class Bus {
     for (const dev of devices) dev.bus = this;
   }
   // irqs is where the kernel's word of pending interrupts is, once the
-  // kernel is there: a device sets IRQ_VIRTIO in it and wakes the kernel.
-  raise() {
+  // kernel is there: a device sets IRQ_VIRTIO in it and wakes the kernel,
+  // and the worker IRQ_CLOCK.
+  raise(bits = IRQ_VIRTIO) {
     if (this.irqs !== 0) {
       const d = this.mem.data();
-      d.setUint32(this.irqs, d.getUint32(this.irqs, true) | IRQ_VIRTIO, true);
+      d.setUint32(this.irqs, d.getUint32(this.irqs, true) | bits, true);
     }
     this.wake();
   }

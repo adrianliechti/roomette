@@ -2125,21 +2125,12 @@ func (t *wtr) exclusive(inst uint32) bool {
 		// The monitor decides before the address is looked at.
 		t.gx(r)
 		c.LocalSet(t.t0)
-		c.I32Const(0)
-		c.Mem(w.I64Load, 1, 3, w.MonitorAt)
-		c.LocalGet(t.va)
-		c.I64Const(key)
-		c.Op(w.I64Or, w.I64Ne)
-		c.If(w.I64)
-		setMonitor(none)
-		c.I64Const(1)
-		c.Else()
+		t.monitorHolds(key)
 		t.host(bytes, true)
 		c.LocalGet(t.t0)
 		c.Mem(storeOp(bytes), 0, 0, 0)
 		setMonitor(none)
 		c.I64Const(0)
-		c.End()
 		t.sx(st)
 	}
 	return true

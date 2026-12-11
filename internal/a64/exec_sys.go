@@ -78,7 +78,7 @@ func (s *Interpreter) branchRegister(i uint32) bool {
 	if opc&1 != 0 {
 		s.r.x[30] = s.pc + 4
 	}
-	s.next = target
+	s.next = untag(target)
 	return true
 }
 

@@ -22,6 +22,12 @@
 // them. Roomette's own kwbox, which every guest has in its initramfs, opens
 // them for the programs that do not: see the README.
 //
+// ListenSeqpacket and DialSeqpacket are for sockets of the type
+// SOCK_SEQPACKET, which keep the bounds of messages: each Write of the
+// host is one message, which the guest's program reads with one recv, and
+// each Read takes one message that the guest's program sent with one send.
+// A port is a stream's or a sequenced one's, as in the guest's kernel.
+//
 // The device is the standard one, virtio-vsock, which Linux has a driver
 // for: in the guest's kernel a stream goes through stock drivers alone,
 // virtio-vsock's on virtio-mmio's.
@@ -90,7 +96,7 @@ func (d *Device) Virtio() virtio.Device { return &d.dev }
 // Port 0 takes one that is free. A port is open whether a guest runs or
 // not: what listens before the guest boots misses no connection.
 func (d *Device) Listen(port uint32) (*Listener, error) {
-	return d.dev.listen(port)
+	return d.dev.listen(port, typeStream)
 }
 
 // Dial connects to a port that a program of the guest listens on. It waits
@@ -98,7 +104,19 @@ func (d *Device) Listen(port uint32) (*Listener, error) {
 // boots, and fails at once where nothing listens: a program that the guest
 // starts later is best waited for by having it connect to the host first.
 func (d *Device) Dial(ctx context.Context, port uint32) (*Conn, error) {
-	return d.dev.dial(ctx, port)
+	return d.dev.dial(ctx, port, typeStream)
+}
+
+// ListenSeqpacket is Listen for the guest's sockets of the type
+// SOCK_SEQPACKET, whose streams keep the bounds of messages (Conn).
+func (d *Device) ListenSeqpacket(port uint32) (*Listener, error) {
+	return d.dev.listen(port, typeSeqpacket)
+}
+
+// DialSeqpacket is Dial for a program of the guest that listens on a
+// socket of the type SOCK_SEQPACKET.
+func (d *Device) DialSeqpacket(ctx context.Context, port uint32) (*Conn, error) {
+	return d.dev.dial(ctx, port, typeSeqpacket)
 }
 
 // Close ends the listeners and the streams. The device is of no use after.
@@ -111,6 +129,7 @@ func (d *Device) Close() error {
 type Listener struct {
 	d    *device
 	port uint32
+	typ  uint16 // of the guest's sockets that it takes
 	mu   sync.Mutex
 	cond sync.Cond
 	// +checklocks:mu

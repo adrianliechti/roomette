@@ -21,6 +21,14 @@ import (
 
 var hostFMA = cpu.X86.HasFMA
 
+// hostF16C says whether the host converts halves to singles and back
+// (VCVTPH2PS, VCVTPS2PH), which are VEX instructions: the system has to
+// keep the state of AVX too. A conversion from a half is exact, and one to
+// a half rounds as MXCSR says, which is the guest's rounding while its FPCR
+// is 0; a double goes to a half through the reference, since through a
+// single it would be rounded twice.
+var hostF16C = cpu.X86.HasF16C && cpu.X86.HasAVX
+
 // vreg is half of a V register: 0 the low 64 bits, 8 the high.
 func vreg(n uint8, half int32) opnd { return xm(xRegs, RegV+16*int32(n)+half) }
 
@@ -65,6 +73,19 @@ func (t *translator) commit(double bool, rd uint8, guard bool) {
 		t.bind(zero)
 	}
 	t.setV(rd)
+}
+
+// halfGuard makes the instruction the reference's unless the half in the
+// low 16 bits of eax is zero or a normal number with an exponent from 2 to
+// the largest but one, as commit has a single. It uses rcx.
+func (t *translator) halfGuard() {
+	t.mov(false, rcx, xr(rax))
+	t.aluImm(xAnd, false, xr(rcx), 0x7fff) // without the sign
+	zero := t.jcc(ccE)
+	t.aluImm(xSub, false, xr(rcx), 0x0800) // exponent 2
+	t.aluImm(xCmp, false, xr(rcx), 0x7000) // up to exponent 29
+	t.step(ccAE)
+	t.bind(zero)
 }
 
 // fpImm expands the 8-bit immediate of a floating-point constant.
@@ -185,6 +206,27 @@ func (t *translator) fp(inst uint32) bool {
 		t.fpDefault()
 		t.sse(pre, false, 0, vreg(rn, 0), 0x5a)
 		t.commit(!double, rd, true)
+	case hostF16C && (inst&0xfffffc00 == 0x1ee24000 || inst&0xfffffc00 == 0x1ee2c000): // fcvt from half, to single or double
+		// The half alone, so that what follows it in the register
+		// raises nothing. A NaN or an infinity is commit's to leave to
+		// the reference, which says what a NaN becomes.
+		toDouble := inst>>15&1 != 0
+		t.fpDefault()
+		t.movzx16(rax, vreg(rn, 0))
+		t.sse(0x66, false, 0, xr(rax), 0x6e) // movd xmm0, eax
+		t.vex66(2, 0x13, 0, xr(0))           // vcvtph2ps xmm0, xmm0
+		if toDouble {
+			t.sse(0xf3, false, 0, xr(0), 0x5a) // cvtss2sd: exact
+		}
+		t.commit(toDouble, rd, true)
+	case hostF16C && inst&0xfffffc00 == 0x1e23c000: // fcvt to half, from single
+		t.fpDefault()
+		t.sse(0x66, false, 0, vreg(rn, 0), 0x6e) // movd xmm0, the single alone
+		t.vex66(3, 0x1d, 0, xr(0))               // vcvtps2ph xmm0, xmm0: rounded as MXCSR says
+		t.raw(4)
+		t.sse(0x66, false, 0, xr(rax), 0x7e) // movd eax, xmm0: the half, and zeros above
+		t.halfGuard()
+		t.setV(rd)
 	case inst&0xff20fc07 == 0x1e202000 && inst>>23&1 == 0: // fcmp, fcmpe
 		t.fpDefault()
 		t.sse(pre, false, 0, vreg(rn, 0), 0x10)
