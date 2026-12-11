@@ -16,10 +16,18 @@ import (
 // Write returns once the guest's kernel has the bytes, so a guest that does
 // not read holds the writer back; and the guest's writer waits likewise
 // while the host is a megabyte behind with reading.
+//
+// A Conn of ListenSeqpacket or DialSeqpacket keeps the bounds of messages.
+// Each Write is one message, which fails with EMSGSIZE where it is larger
+// than the guest's socket has room for: 256 KiB unless its program asked
+// for more (SO_VM_SOCKETS_BUFFER_SIZE). Each Read takes one message; what
+// of it does not fit in its buffer is dropped, as recv does without
+// MSG_TRUNC.
 type Conn struct {
 	d     *device
 	local uint32 // the host's port
 	peer  uint32 // the guest's
+	typ   uint16 // typeStream or typeSeqpacket
 
 	wmu sync.Mutex // one Write at a time
 
@@ -42,6 +50,12 @@ type Conn struct {
 	crediting bool // a credit update is on its way
 	// +checklocks:mu
 	rerr error // what Read returns once buf is empty
+	// The lengths of the whole messages in buf, of a sequenced stream, and
+	// how much of the next one came.
+	// +checklocks:mu
+	msgs []int
+	// +checklocks:mu
+	partial int
 
 	// What the host sends: the bytes of the Write that waits, how many
 	// went, and the room at the guest's end as its last packet had it.
@@ -76,8 +90,8 @@ type Conn struct {
 	wdeadline deadline
 }
 
-func newConn(d *device, local, peer uint32) *Conn {
-	c := &Conn{d: d, local: local, peer: peer}
+func newConn(d *device, local, peer uint32, typ uint16) *Conn {
+	c := &Conn{d: d, local: local, peer: peer, typ: typ}
 	c.cond.L = &c.mu
 	return c
 }
@@ -103,8 +117,8 @@ func (c *Conn) Read(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for {
-		if n := c.buf.read(p); n > 0 {
-			c.fwd += uint32(n)
+		if n, taken := c.take(p); taken > 0 {
+			c.fwd += uint32(taken)
 			// The guest hears of the room in every packet that the host
 			// sends it, and in one of its own once it could be short.
 			if !c.crediting && !c.gone && c.fwd-c.told >= bufferSize/4 {
@@ -125,6 +139,27 @@ func (c *Conn) Read(p []byte) (int, error) {
 	}
 }
 
+// take reads what the guest sent into p: of a stream as much as there is,
+// of a sequenced stream the next message, of which it drops what p has no
+// room for. It returns how much it read and how much it took of the
+// buffer, which is 0 where there is nothing to read yet.
+//
+// +checklocks:c.mu
+func (c *Conn) take(p []byte) (n, taken int) {
+	if c.typ != typeSeqpacket {
+		n = c.buf.read(p)
+		return n, n
+	}
+	if len(c.msgs) == 0 {
+		return 0, 0
+	}
+	m := c.msgs[0]
+	c.msgs = c.msgs[1:]
+	n = c.buf.read(p[:min(len(p), m)])
+	c.buf.discard(m - n)
+	return n, m
+}
+
 // Write sends p to the guest, and returns once the guest's kernel has it.
 func (c *Conn) Write(p []byte) (int, error) {
 	c.wmu.Lock()
@@ -136,6 +171,11 @@ func (c *Conn) Write(p []byte) (int, error) {
 	}
 	if len(p) == 0 {
 		return 0, nil
+	}
+	if c.typ == typeSeqpacket && uint64(len(p)) > uint64(c.peerAlloc) {
+		// The guest's program reads whole messages: one that its socket
+		// has no room for would wait for room forever.
+		return 0, c.fail("write", syscall.EMSGSIZE)
 	}
 	c.wbuf, c.wdone = p, 0
 	c.d.write(c)
@@ -181,6 +221,9 @@ func (c *Conn) fill(in [][]byte, room int) int {
 	}
 	c.asked = false
 	h := header{op: opData, length: uint32(n)}
+	if c.typ == typeSeqpacket && c.wdone+n == len(c.wbuf) {
+		h.flags = endOfMessage
+	}
 	c.address(&h)
 	var raw [headerSize]byte
 	h.encode(raw[:])
@@ -204,7 +247,7 @@ func (c *Conn) fill(in [][]byte, room int) int {
 func (c *Conn) address(h *header) {
 	h.srcCID, h.dstCID = Host, Guest
 	h.srcPort, h.dstPort = c.local, c.peer
-	h.typ = typeStream
+	h.typ = c.typ
 	h.bufAlloc, h.fwdCnt = bufferSize, c.fwd
 	c.told = c.fwd
 	if h.op == opCreditUpdate {
@@ -250,6 +293,12 @@ func (c *Conn) packet(h *header, bufs [][]byte) (gone bool) {
 			return c.reset()
 		}
 		c.buf.write(bufs, int(h.length))
+		if c.typ == typeSeqpacket {
+			if c.partial += int(h.length); h.flags&endOfMessage != 0 {
+				c.msgs = append(c.msgs, c.partial)
+				c.partial = 0
+			}
+		}
 		c.cond.Broadcast()
 	case opCreditUpdate:
 	case opCreditRequest:
@@ -333,7 +382,7 @@ func (c *Conn) Close() error {
 	}
 	c.closed = true
 	c.rerr, c.werr = net.ErrClosed, net.ErrClosed
-	c.buf = ring{}
+	c.buf, c.msgs, c.partial = ring{}, nil, 0
 	c.cond.Broadcast()
 	c.mu.Unlock()
 	// The guest answers with a reset, which then is for a stream that the
@@ -363,7 +412,7 @@ func (c *Conn) shutdown(flags uint32) error {
 	}
 	if flags&shutdownReceive != 0 && c.rerr == nil {
 		c.rerr = io.EOF
-		c.buf = ring{}
+		c.buf, c.msgs, c.partial = ring{}, nil, 0
 	}
 	c.cond.Broadcast()
 	if flags &^= c.shut; flags != 0 && !c.gone {
@@ -454,6 +503,17 @@ func (q *ring) write(bufs [][]byte, n int) {
 		if n == 0 {
 			break
 		}
+	}
+}
+
+// discard drops the first n bytes, of which there are as many.
+func (q *ring) discard(n int) {
+	if n == 0 {
+		return
+	}
+	q.r = (q.r + n) % len(q.b)
+	if q.n -= n; q.n == 0 {
+		q.r = 0
 	}
 }
 

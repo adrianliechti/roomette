@@ -260,6 +260,9 @@ func (s *Interpreter) Run(cpu, frame, limit uint64) int {
 	}
 	left := min(budget, limit)
 	var n uint64
+	// The kernel's return to the task is an exception return, which
+	// branches as BR does.
+	s.r.pc = untag(s.r.pc)
 	for {
 		s.event, s.addr, s.acc = retired, 0, 0
 		if irq != 0 && le.Uint32(ram[irq:]) != 0 {
@@ -323,11 +326,15 @@ func (s *Interpreter) SetAddressSpace(base, pgd uint64) { s.mem.SetAddressSpace(
 // UserPage returns the page of va for a read, a write or a fetch, or nil if
 // the page tables do not allow it. A write makes the translators look at
 // the page again before they run code from it.
-func (s *Interpreter) UserPage(va uint64, access uint32) []byte { return s.mem.UserPage(va, access) }
+func (s *Interpreter) UserPage(va uint64, access uint32) []byte {
+	return s.mem.UserPage(untag(va), access)
+}
 
-// page is UserPage that records a fault.
+// page is UserPage that records a fault, at the address without its tag,
+// as Linux's fault handler takes it.
 func (s *Interpreter) page(va uint64, access uint32) []byte {
-	p := s.UserPage(va, access)
+	va = untag(va)
+	p := s.mem.UserPage(va, access)
 	if p == nil {
 		s.fault(va, access)
 	}

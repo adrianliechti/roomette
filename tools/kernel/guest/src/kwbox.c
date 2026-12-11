@@ -18,19 +18,21 @@
  * and the guest's end of the streams to the host (AF_VSOCK, which the host
  * has as roomette/vsock), for the programs that know files and TCP only:
  *
- *   kwbox vsock open FD[,FD...]=PORT... -- PROGRAM [ARGUMENT...]
+ *   kwbox vsock open [-s] FD[,FD...]=PORT... -- PROGRAM [ARGUMENT...]
  *                         run PROGRAM with each FD a stream to the host's
  *                         PORT: `kwbox vsock open 0=7000 1,2=7001 -- sh -c
  *                         ...` reads from one stream and writes to another.
  *                         The program has the sockets themselves: nothing
  *                         copies between it and the host.
- *   kwbox vsock listen [-d] PORT -- PROGRAM [ARGUMENT...]
+ *   kwbox vsock listen [-d] [-s] PORT -- PROGRAM [ARGUMENT...]
  *                         serve PORT: run PROGRAM for each stream that the
  *                         host opens, with the stream as its input and its
  *                         output, as inetd does.
  *
  * With -d the command returns once the port is open, and the service runs
  * on in the background: what follows it in a script may tell the host.
+ * With -s the sockets are of the type SOCK_SEQPACKET, which keep the bounds
+ * of messages: each write is one, and each read takes one.
  *
  * and the guest's loopback, shared with the host's (loopback.c):
  *
@@ -231,6 +233,7 @@ static int same(const char *a, const char *b)
 #define AF_INET 2
 #define AF_VSOCK 40
 #define SOCK_STREAM 1
+#define SOCK_SEQPACKET 5
 #define SOCK_CLOEXEC 02000000
 #define SHUT_WR 1
 #define SIGCHLD 17
@@ -333,10 +336,26 @@ static i64 run(char **argv)
 	return r;
 }
 
+/* The type of the sockets of a command: SOCK_STREAM, or with -s SOCK_SEQPACKET. */
+static i64 vsock_type = SOCK_STREAM;
+
+static char **vsock_options(char **argv, int *detach)
+{
+	for (; *argv; argv++) {
+		if (detach && same(*argv, "-d"))
+			*detach = 1;
+		else if (same(*argv, "-s"))
+			vsock_type = SOCK_SEQPACKET;
+		else
+			break;
+	}
+	return argv;
+}
+
 static i64 vsock_connect(u32 port)
 {
 	struct sockaddr_vm to = {AF_VSOCK, 0, port, VMADDR_CID_HOST, 0, {0}};
-	i64 fd = sys(SYS_socket, AF_VSOCK, SOCK_STREAM, 0, 0), r;
+	i64 fd = sys(SYS_socket, AF_VSOCK, vsock_type, 0, 0), r;
 
 	if (fd < 0)
 		return fd;
@@ -353,6 +372,7 @@ static int vsock_open(char **argv)
 {
 	i64 fd, r;
 
+	argv = vsock_options(argv, 0);
 	for (; *argv && !same(*argv, "--"); argv++) {
 		const char *s = *argv, *eq;
 		u32 port, to;
@@ -390,7 +410,7 @@ static int vsock_open(char **argv)
 static i64 vsock_listen(u32 port)
 {
 	struct sockaddr_vm at = {AF_VSOCK, 0, port, VMADDR_CID_ANY, 0, {0}};
-	i64 fd = sys(SYS_socket, AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0, 0), r;
+	i64 fd = sys(SYS_socket, AF_VSOCK, vsock_type | SOCK_CLOEXEC, 0, 0), r;
 
 	if (fd < 0)
 		return fd;
@@ -413,15 +433,14 @@ static void copy(i64 from, i64 to)
 	sys(SYS_shutdown, to, SHUT_WR, 0, 0);
 }
 
-/* vsock listen [-d] PORT -- PROGRAM... */
+/* vsock listen [-d] [-s] PORT -- PROGRAM... */
 static int vsock_serve(char **argv)
 {
 	int detach = 0;
 	u32 port;
 	i64 ln, fd, pid;
 
-	if (*argv && same(*argv, "-d"))
-		detach = 1, argv++;
+	argv = vsock_options(argv, &detach);
 	if (!*argv || !number(*argv, 0, &port))
 		return fail("no port", -22);
 	argv++;
@@ -474,8 +493,8 @@ static int kwbox(int argc, char **argv)
 {
 	static const char *const usage[] = {
 		"usage: kwbox growfs DEV DIR",
-		"       kwbox vsock open FD[,FD...]=PORT... -- PROGRAM [ARGUMENT...]",
-		"       kwbox vsock listen [-d] PORT -- PROGRAM [ARGUMENT...]",
+		"       kwbox vsock open [-s] FD[,FD...]=PORT... -- PROGRAM [ARGUMENT...]",
+		"       kwbox vsock listen [-d] [-s] PORT -- PROGRAM [ARGUMENT...]",
 		"       kwbox loopback",
 	};
 	u32 i;

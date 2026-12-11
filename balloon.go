@@ -16,7 +16,8 @@ import (
 
 // A guest has a virtio-balloon device (virtio 1.2, 5.5), through which the
 // host gets memory of the guest back, in the two ways that the stock driver
-// has, and with nothing for a program to call. One is free page reporting:
+// has, and with nothing for a program to call; and through which the guest
+// says how it uses its memory (MemoryStats). One is free page reporting:
 // the guest's kernel tells the host which memory it has no use for, in
 // blocks of 4 MiB, a while after it became free, and the host gives that
 // memory back to its own system. So a guest takes the memory that it uses,
@@ -26,17 +27,31 @@ import (
 // to, and tells the host which, and the host gives them back. Then the
 // host lets the guest have them again, and the guest takes memory back as
 // it needs it. What the guest gives so is mostly a copy of what the host
-// has in its own page cache: the files of its disks and shares.
+// has in its own page cache: the files of its disks and shares. The host
+// asks for as much as the guest's kernel counts as available, which it
+// says first, and else for all.
 const (
+	balloonStats        = 1 << 1 // VIRTIO_BALLOON_F_STATS_VQ
 	balloonDeflateOnOOM = 1 << 2 // VIRTIO_BALLOON_F_DEFLATE_ON_OOM
 	balloonReporting    = 1 << 5 // VIRTIO_BALLOON_F_REPORTING
 
 	// The queues that a driver has with those features: the two that
-	// inflate and deflate the balloon, and the one for the reports.
+	// inflate and deflate the balloon, the one for the statistics, and the
+	// one for the reports, which is the third for a driver that takes no
+	// statistics: a driver numbers the queues that it has one after the
+	// other.
 	balloonInflate   = 0
 	balloonDeflate   = 1
-	balloonReports   = 2
+	balloonStatsQ    = 2
+	balloonReports   = 3
 	balloonQueueSize = 64
+
+	// The statistics are records of a 16-bit tag and a 64-bit value; the
+	// stock driver sends at most balloonStatsMax of them.
+	balloonStatRecord = 10
+	balloonStatsMax   = 16
+	// statsWait is how long reclaim waits for the guest's statistics.
+	statsWait = time.Second
 
 	// balloonPage is the size of a page of the balloon, whatever the
 	// guest's own pages are.
@@ -86,9 +101,20 @@ func (b *balloon) watch(ctx context.Context) {
 // returns how much it gave. What the guest could spare, such as its page
 // cache, is the host's again, and the guest takes memory back as it needs
 // it. A guest that gives slowly keeps reclaim until ctx ends.
+//
+// It asks for what the guest's kernel counts as available (MemAvailable),
+// free memory and the caches that it would drop, where the guest says so
+// within statsWait: once the guest gave that, reclaim is over. A guest's
+// own programs then do not wait for memory that the balloon took from them.
 func (b *balloon) reclaim(ctx context.Context) int64 {
 	defer b.ask(0)
-	b.ask(MaxMemory / balloonPage)
+	target := int64(MaxMemory)
+	asking, cancel := context.WithTimeout(ctx, statsWait)
+	if s, err := b.memoryStats(asking); err == nil {
+		target = min(target, b.givenBytes()+int64(s.Available))
+	}
+	cancel()
+	b.ask(uint32(target / balloonPage))
 	// The stock driver gives a mebibyte with each request, and pauses for
 	// 200 ms where it found no page to give before it looks again: the
 	// guest has given all it can when it gave less for longer.
@@ -100,7 +126,7 @@ func (b *balloon) reclaim(ctx context.Context) int64 {
 	mark, since := most, time.Now()
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
-	for time.Since(since) < settle && b.started() {
+	for time.Since(since) < settle && b.started() && most < target/balloonPage*balloonPage {
 		select {
 		case <-ctx.Done():
 			return most
@@ -157,6 +183,30 @@ type balloon struct {
 	given uint32
 	// +checklocks:mu
 	changed bool
+
+	// The driver's queues for the statistics and for the reports, by their
+	// numbers among those that it has; statsQ is -1 without statistics.
+	// +checklocks:mu
+	statsQ int
+	// +checklocks:mu
+	reportsQ int
+	// The driver keeps a buffer of its statistics with the device, which
+	// the host returns when it wants them (want): the driver then sends
+	// another with what they are now (virtio 1.2, 5.5.6.3). statsBuf is
+	// the head of that buffer's chain while the host has it (holding). stats is what the last
+	// said; each one that comes closes statsCame and counts in statsSeen.
+	// +checklocks:mu
+	statsBuf uint16
+	// +checklocks:mu
+	holding bool
+	// +checklocks:mu
+	want bool
+	// +checklocks:mu
+	stats MemoryStats
+	// +checklocks:mu
+	statsSeen uint64
+	// +checklocks:mu
+	statsCame chan struct{}
 }
 
 // attach gives the balloon the memory of the guest that it is for.
@@ -173,8 +223,10 @@ func (b *balloon) detach() {
 	b.mu.Unlock()
 }
 
-func (b *balloon) ID() uint32       { return virtio.IDBalloon }
-func (b *balloon) Features() uint64 { return balloonDeflateOnOOM | balloonReporting }
+func (b *balloon) ID() uint32 { return virtio.IDBalloon }
+func (b *balloon) Features() uint64 {
+	return balloonStats | balloonDeflateOnOOM | balloonReporting
+}
 
 // Config is struct virtio_balloon_config: the pages that the host asks
 // for, and those that the guest gave.
@@ -188,14 +240,18 @@ func (b *balloon) Config() []byte {
 }
 
 func (b *balloon) Queues() []uint16 {
-	return []uint16{balloonQueueSize, balloonQueueSize, balloonQueueSize}
+	return []uint16{balloonQueueSize, balloonQueueSize, balloonQueueSize, balloonQueueSize}
 }
 
 // Start gives the device to a driver, with an empty balloon: the driver
 // reads what the host asks for as it starts.
-func (b *balloon) Start(_ uint64, queues []*virtio.Queue, wake func()) {
+func (b *balloon) Start(features uint64, queues []*virtio.Queue, wake func()) {
 	b.mu.Lock()
 	b.queues, b.wake, b.given, b.changed = queues, wake, 0, false
+	b.statsQ, b.reportsQ = balloonStatsQ, balloonReports
+	if features&balloonStats == 0 {
+		b.statsQ, b.reportsQ = -1, balloonReports-1
+	}
 	clear(b.held)
 	b.mu.Unlock()
 }
@@ -209,15 +265,29 @@ func (b *balloon) Stop() {
 	b.report = virtio.Chain{}
 	b.queues, b.wake, b.given = nil, nil, 0
 	clear(b.held)
+	b.holding, b.want = false, false
+	// Whoever waits for statistics hears that none come.
+	if b.statsCame != nil {
+		close(b.statsCame)
+		b.statsCame = nil
+	}
 	b.mu.Unlock()
 }
 
+// Serve returns a report that the host is done with, and the driver's
+// buffer of statistics when the host wants new ones.
 func (b *balloon) Serve() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.want && b.holding {
+		q := b.queues[b.statsQ]
+		q.Push(b.statsBuf, 0)
+		q.Interrupt()
+		b.holding, b.want = false, false
+	}
 	select {
 	case <-b.reportDone:
-		q := b.queues[balloonReports]
+		q := b.queues[b.reportsQ]
 		q.Push(b.report.Head, 0)
 		q.Interrupt()
 		b.reportDone = nil
@@ -264,8 +334,12 @@ func (b *balloon) Kick(i int) {
 		return
 	}
 	q := b.queues[i]
-	if i == balloonReports {
+	switch i {
+	case b.reportsQ:
 		b.nextReport(q)
+		return
+	case b.statsQ:
+		b.takeStats(q)
 		return
 	}
 	for q.Pop(&b.chain) {
@@ -273,6 +347,93 @@ func (b *balloon) Kick(i int) {
 		q.Push(b.chain.Head, 0)
 		q.Interrupt()
 	}
+}
+
+// takeStats takes the driver's buffer of statistics, which says how the
+// guest uses its memory now, and keeps it until the host wants new ones.
+// The stock driver has one: one that came before goes back as it was.
+//
+// +checklocks:b.mu
+func (b *balloon) takeStats(q *virtio.Queue) {
+	var c virtio.Chain
+	for q.Pop(&c) {
+		if b.holding {
+			q.Push(b.statsBuf, 0)
+			q.Interrupt()
+		}
+		b.stats = parseStats(c.Out)
+		b.statsBuf, b.holding, b.want = c.Head, true, false
+		b.statsSeen++
+		if b.statsCame != nil {
+			close(b.statsCame)
+			b.statsCame = nil
+		}
+	}
+}
+
+// parseStats reads the records of a buffer of statistics, each a tag and a
+// value (struct virtio_balloon_stat). A tag that it does not know counts
+// for nothing.
+func parseStats(bufs [][]byte) MemoryStats {
+	var raw [balloonStatRecord * balloonStatsMax]byte
+	n := virtio.Read(raw[:], bufs)
+	var s MemoryStats
+	for r := raw[:n-n%balloonStatRecord]; len(r) > 0; r = r[balloonStatRecord:] {
+		v := binary.LittleEndian.Uint64(r[2:])
+		switch binary.LittleEndian.Uint16(r) {
+		case 0: // VIRTIO_BALLOON_S_SWAP_IN
+			s.SwapIn = v
+		case 1: // VIRTIO_BALLOON_S_SWAP_OUT
+			s.SwapOut = v
+		case 2: // VIRTIO_BALLOON_S_MAJFLT
+			s.MajorFaults = v
+		case 3: // VIRTIO_BALLOON_S_MINFLT, which counts all of them
+			s.Faults = v
+		case 4: // VIRTIO_BALLOON_S_MEMFREE
+			s.Free = v
+		case 5: // VIRTIO_BALLOON_S_MEMTOT
+			s.Total = v
+		case 6: // VIRTIO_BALLOON_S_AVAIL
+			s.Available = v
+		case 7: // VIRTIO_BALLOON_S_CACHES
+			s.Caches = v
+		case 10: // VIRTIO_BALLOON_S_OOM_KILL
+			s.OOMKills = v
+		case 11: // VIRTIO_BALLOON_S_ALLOC_STALL
+			s.AllocStalls = v
+		}
+	}
+	return s
+}
+
+// memoryStats asks the guest's driver for its statistics, and waits for
+// them: ErrNoStats where there is no driver, or one without statistics, or
+// where the driver let go of the device meanwhile.
+func (b *balloon) memoryStats(ctx context.Context) (MemoryStats, error) {
+	b.mu.Lock()
+	if b.queues == nil || b.statsQ < 0 {
+		b.mu.Unlock()
+		return MemoryStats{}, ErrNoStats
+	}
+	seen := b.statsSeen
+	if b.statsCame == nil {
+		b.statsCame = make(chan struct{})
+	}
+	came, wake := b.statsCame, b.wake
+	b.want = true
+	b.mu.Unlock()
+	wake()
+	select {
+	case <-came:
+	case <-ctx.Done():
+		return MemoryStats{}, ctx.Err()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.statsSeen == seen {
+		return MemoryStats{}, ErrNoStats
+	}
+	return b.stats, nil
 }
 
 // Release one report at a time off the guest CPU, so a slow host discard

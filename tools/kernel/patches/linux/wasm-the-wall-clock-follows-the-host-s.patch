@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Fri, 11 Dec 2026 12:00:00 +0000
+Subject: [PATCH] wasm: the wall clock follows the host's
+
+The wall clock is the host's at boot and runs on with the counter, the
+host's monotonic clock. macOS and Linux stop that clock while they
+sleep, and a host's own clock may be set: either way the host's wall
+clock moves against the counter, and the guest's did not follow. After
+a laptop slept for a night the guest's clock was that night behind until
+it booted again, and TLS, package indexes and the signatures of requests
+check the time; files of a share had times in the future.
+
+The host watches its wall clock against the counter and raises
+WASM_IRQ_CLOCK when the two moved apart, as Hyper-V tells its guests
+after the host resumed (hv_utils' timesync). The interrupt queues work
+that sets the wall clock to the host's with do_settimeofday64(), which
+needs a task, unless the two are within a millisecond. A host that slept
+while the kernel booted raised the interrupt before it had a handler,
+and request_irq() raises it again (the patch before). Nothing else
+steps the clock: at boot it lags the host's by the millisecond or two
+that the kernel took to its clocksource, as it always has, and a host
+that never raises the interrupt leaves the kernel's clock as it was.
+
+diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
+--- a/arch/wasm/include/asm/irq.h
++++ b/arch/wasm/include/asm/irq.h
+@@ -9,6 +9,7 @@
+  * drivers and services that are gone. */
+ #define WASM_IRQ_TIMER			0	/* kernel-internal clockevent */
+ #define WASM_IRQ_VIRTIO			10	/* host: its virtio-mmio devices (virtio.c) */
++#define WASM_IRQ_CLOCK			12	/* host: its wall clock moved against the counter (time.c) */
+ 
+ /*
+  * SMP: inter-processor interrupts are bits of the target CPU's pending word
+diff --git a/arch/wasm/kernel/time.c b/arch/wasm/kernel/time.c
+--- a/arch/wasm/kernel/time.c
++++ b/arch/wasm/kernel/time.c
+@@ -5,6 +5,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/timekeeping.h>
+ #include <linux/sched_clock.h>
++#include <linux/workqueue.h>
+ 
+ #include <asm/irq.h>
+ #include <asm/time.h>
+@@ -75,6 +76,49 @@ void read_persistent_clock64(struct timespec64 *ts)
+ 	ts->tv_nsec = ns - ts->tv_sec * NSEC_PER_SEC;
+ }
+ 
++/*
++ * The wall clock is the host's at boot (read_persistent_clock64()), and
++ * from there runs on with the counter, the host's monotonic clock. A host
++ * whose own wall clock moved against that counter, because the host slept
++ * while the counter stood still or because its clock was set, raises
++ * WASM_IRQ_CLOCK, and the wall clock is set to the host's again, in a task
++ * as do_settimeofday64() needs. A wall clock within a millisecond of the
++ * host's stays as it is: the programs that watch for the clock to be set
++ * (TFD_TIMER_CANCEL_ON_SET) hear of no step for nothing. A host that
++ * slept while the kernel booted raised the interrupt before it had a
++ * handler, and request_irq() raises it again (irq.c).
++ */
++#define KW_CLOCK_SLACK_NS	NSEC_PER_MSEC
++
++static void kw_clock_set(struct work_struct *work)
++{
++	u64 host = wasm_clock_get_realtime();
++	s64 off = (s64)(host - ktime_get_real_ns());
++	struct timespec64 ts;
++
++	if (!host || (off > -KW_CLOCK_SLACK_NS && off < KW_CLOCK_SLACK_NS))
++		return;
++	ts = ns_to_timespec64(host);
++	if (do_settimeofday64(&ts))
++		return;
++	pr_info("wasm: wall clock set %s by %lld ms, to the host's\n",
++		off > 0 ? "forward" : "back", (long long)(abs(off) / NSEC_PER_MSEC));
++}
++
++static DECLARE_WORK(kw_clock_work, kw_clock_set);
++
++static irqreturn_t kw_clock_interrupt(int irq, void *dev_id)
++{
++	schedule_work(&kw_clock_work);
++	return IRQ_HANDLED;
++}
++
++static int __init kw_clock_init(void)
++{
++	return request_irq(WASM_IRQ_CLOCK, kw_clock_interrupt, 0, "wasm-clock", NULL);
++}
++device_initcall(kw_clock_init);
++
+ #ifdef CONFIG_SMP
+ /*
+  * One clockevent per CPU, each with its own expiry, checked by that CPU

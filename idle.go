@@ -26,7 +26,7 @@ func (m *machine) awaitDisks() {
 		return false
 	}
 	for start := time.Now(); busy() && time.Since(start) < spin; {
-		if m.vio.Waiting() || m.pending() {
+		if m.waiting() || m.pending() {
 			return
 		}
 	}
@@ -63,7 +63,7 @@ func (m *machine) poll(ctx context.Context, cpu listener, several bool, trim fun
 		if binary.LittleEndian.Uint16(sub[40:])&1 != 0 {
 			now := uint64(time.Since(m.boot))
 			if binary.LittleEndian.Uint32(sub[16:]) == 0 {
-				now = uint64(time.Now().UnixNano())
+				now = uint64(wallClock())
 			}
 			ns -= min(ns, now)
 		}
@@ -75,7 +75,7 @@ func (m *machine) poll(ctx context.Context, cpu listener, several bool, trim fun
 	if shortest > 0 {
 		m.awaitDisks()
 	}
-	if m.vio.Waiting() {
+	if m.waiting() {
 		m.pollVirtio()
 		return 0
 	}

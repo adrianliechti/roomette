@@ -654,11 +654,14 @@ func (t *translator) atomic(inst uint32) bool {
 			return false
 		}
 		// As the reference: the monitor decides before the address is
-		// looked at, so a store that fails needs no writable page.
+		// looked at, so a store that fails needs no writable page. A key
+		// that differs is the reference's to judge: the monitor was
+		// cleared, or the address is tagged, and the reference's key is
+		// that of the address without its tag.
 		address()
 		key()
 		t.alu(xCmp, true, rsi, slot(slotExcl))
-		failed := t.jcc(ccNE)
+		t.late = append(t.late, late{kind: lateStep, at: t.jcc(ccNE), k: t.n, pc: t.pc})
 		t.check(int(bytes), true, inst, resume)
 		t.load(true, rcx, rt, false)
 		changed := -1
@@ -671,13 +674,12 @@ func (t *translator) atomic(inst uint32) bool {
 			t.storeSized(here, rcx, bytes)
 		}
 		t.movAbs(rsi, 0)
-		done := t.jmp()
-		t.bind(failed)
 		if changed >= 0 {
+			done := t.jmp()
 			t.bind(changed)
+			t.movAbs(rsi, 1)
+			t.bind(done)
 		}
-		t.movAbs(rsi, 1)
-		t.bind(done)
 		t.movImm(true, slot(slotExcl), -1)
 		t.store(rs, false, rsi)
 	}

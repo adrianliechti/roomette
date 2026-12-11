@@ -188,15 +188,7 @@ func (t *wtr) exclusivePair(el int, load bool, r, r2, status uint32) {
 	c.LocalSet(t.t0)
 	t.gx(r2)
 	c.LocalSet(t.t1)
-	c.I32Const(0)
-	c.Mem(w.I64Load, 1, 3, w.MonitorAt)
-	c.LocalGet(t.va)
-	c.I64Const(key)
-	c.Op(w.I64Or, w.I64Ne)
-	c.If(w.I64)
-	setMonitor(none)
-	c.I64Const(1)
-	c.Else()
+	t.monitorHolds(key)
 	t.host(total, true)
 	c.LocalSet(t.h)
 	c.LocalGet(t.h)
@@ -207,8 +199,24 @@ func (t *wtr) exclusivePair(el int, load bool, r, r2, status uint32) {
 	c.Mem(storeOp(el), 0, 0, uint32(el))
 	setMonitor(none)
 	c.I64Const(0)
-	c.End()
 	t.sx(status)
+}
+
+// monitorHolds leaves the block for the interpreter unless the monitor
+// holds the key of the store exclusive at va, whose size is in key. A key
+// that differs is the interpreter's to judge: the monitor was cleared, and
+// the store fails there, or the address is tagged, and the interpreter's
+// key is that of the address without its tag.
+func (t *wtr) monitorHolds(key int64) {
+	c := &t.C
+	c.I32Const(0)
+	c.Mem(w.I64Load, 1, 3, w.MonitorAt)
+	c.LocalGet(t.va)
+	c.I64Const(key)
+	c.Op(w.I64Or, w.I64Ne)
+	c.If(w.Void)
+	t.exitAt(t.i, wbHost)
+	c.End()
 }
 
 // compareSwapPair translates CASP: the pair Rs, Rs+1 against the two

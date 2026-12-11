@@ -1143,6 +1143,70 @@ func TestWasmExclusive(t *testing.T) {
 	}
 }
 
+// Branches to tagged addresses, and loads, stores and exclusives through
+// tagged pointers, reach the addresses without their tags, as Linux sets
+// TCR_EL1.TBI0: the blocks leave them to the interpreter.
+func TestWasmTagged(t *testing.T) {
+	for name, tc := range map[string]struct {
+		code  []uint32
+		check func(regs func(int) uint64) string
+	}{
+		"branch": {[]uint32{
+			0xd2e20001, // mov x1, #1<<60
+			0x10000129, // adr x9, f
+			0xaa010129, // orr x9, x9, x1
+			0xd63f0120, // blr x9
+			0xd2ffe002, // mov x2, #0xff<<56
+			0x1000008a, // adr x10, g
+			0xaa02014a, // orr x10, x10, x2
+			0xd61f0140, // br x10
+			0xd4200020, // brk #1
+			0xd4000001, // g: svc #0
+			0xaa0103de, // f: orr x30, x30, x1
+			0xd2800540, // mov x0, #42
+			0xd65f03c0, // ret
+		}, func(x func(int) uint64) string {
+			if x(0) != 42 || x(30) != wtCode+0x10|1<<60 {
+				return fmt.Sprintf("x0 = %d, x30 = %#x", x(0), x(30))
+			}
+			return ""
+		}},
+		"data": {[]uint32{
+			0xd2e20001, // mov x1, #1<<60
+			0x910003e2, // mov x2, sp
+			0xaa010042, // orr x2, x2, x1
+			0xd2e0400a, // mov x10, #2<<56
+			0x910003eb, // mov x11, sp
+			0xaa0b014a, // orr x10, x10, x11
+			0xd2824683, // mov x3, #0x1234
+			0xf9000443, // str x3, [x2, #8]
+			0xf9400440, // ldr x0, [x2, #8]
+			0xa9010c43, // stp x3, x3, [x2, #16]
+			0xa9411544, // ldp x4, x5, [x10, #16]
+			0x885f7c46, // ldxr w6, [x2]
+			0x88077c43, // stxr w7, w3, [x2]
+			0xc85f7c48, // ldxr x8, [x2]
+			0xc8097d40, // stxr w9, x0, [x10]
+			0xd4000001, // svc #0
+		}, func(x func(int) uint64) string {
+			if x(0) != 0x1234 || x(5) != 0x1234 || x(8) != 0x1234 || x(7) != 0 || x(9) != 0 {
+				return fmt.Sprintf("x0 = %#x, x5 = %#x, x8 = %#x, w7 = %d, w9 = %d", x(0), x(5), x(8), x(7), x(9))
+			}
+			return ""
+		}},
+	} {
+		m := newWMachine(mmu.R | mmu.X)
+		m.code(wtCode, tc.code)
+		m.setReg(31, wtStack+0x800)
+		le.PutUint64(m.RAM[wtRegs+a64.RegPC:], wtCode)
+		g := compare(t, name, m.RAM, wtBudget)
+		mem := g.Memory()
+		if d := tc.check(func(r int) uint64 { return le.Uint64(mem[wtRegs+regOff(r):]) }); d != "" {
+			t.Errorf("%s: %s", name, d)
+		}
+	}
+}
+
 // wtTight sums the numbers below x0 in a loop of four instructions.
 var wtTight = []uint32{
 	0xd2800001, // mov x1, #0

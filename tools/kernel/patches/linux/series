@@ -37,3 +37,5 @@ mm-with-a-flat-vmalloc-a-large-kmalloc-empties-a-ran.patch
 percpu-km-give-back-the-pages-of-a-chunk-s-block-tha.patch
 radix-tree-a-task-that-only-disabled-bottom-halves-u.patch
 percpu-km-a-chunk-s-table-of-cgroups-lies-in-the-chun.patch
+wasm-raise-a-host-interrupt-again-once-its-driver-ha.patch
+wasm-the-wall-clock-follows-the-host-s.patch

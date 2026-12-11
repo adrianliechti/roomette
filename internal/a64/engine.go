@@ -1306,6 +1306,9 @@ func (e *Engine) Run(cpu, regsAt uint64, fresh bool) (steps uint64, event int) {
 
 run:
 	for {
+		// A branch to a tagged address leaves the code through its probe
+		// of the jump cache, which has no such address.
+		pc = untag(pc)
 		var entry uintptr
 		i := jcIndex(pc)
 		switch j := &st.jc[i]; pc {

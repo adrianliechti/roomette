@@ -345,6 +345,12 @@ func Run(parent context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
+	if c.Monitor != nil {
+		if err := c.Monitor.attach(bal.memoryStats); err != nil {
+			return err
+		}
+		defer c.Monitor.detach()
+	}
 	// The guest's memory is at the start of more address space than it
 	// has: the kernel's code is compiled without a check on its accesses,
 	// and the space is what none of them leaves. One past the memory
@@ -376,7 +382,8 @@ func Run(parent context.Context, c Config) error {
 		d.spin = m.spin
 	}
 	if c.Network != nil {
-		c.Network.link.spin = m.spin
+		// A pair of queues for each CPU.
+		c.Network.link.cpus = cpus
 	}
 	// The command line is the kernel's own, from its bundle, with what a
 	// host that shows the console has no use for left out.
@@ -809,7 +816,7 @@ func Run(parent context.Context, c Config) error {
 				var ns int64
 				switch uint32(s[0]) {
 				case 0:
-					ns = time.Now().UnixNano()
+					ns = wallClock()
 				case 1, 2, 3:
 					ns = int64(m.monotonic())
 				default:
@@ -894,10 +901,37 @@ func Run(parent context.Context, c Config) error {
 	m.irq, first.fork = irq, fork
 	// The devices stop once no CPU runs: Run's last step before it returns.
 	defer m.vio.Close()
+	// A goroutine of the host interrupts the first CPU by its word of
+	// interrupts where the kernel's atomic accesses are the host's, and else
+	// has the CPU raise the interrupts itself.
+	if cpus > 1 {
+		m.interruptFirst = func(bits uint32) {
+			m.raiseAt(m.irq, bits)
+			inst.Notify(m.irq, ^uint32(0))
+		}
+	} else {
+		m.interruptFirst = func(bits uint32) {
+			m.held.Or(bits)
+			select {
+			case m.vioWake <- struct{}{}:
+			default:
+			}
+		}
+	}
+	if earlyIRQs != 0 {
+		m.interruptFirst(earlyIRQs)
+	}
 	task := inst.NewTask()
 	if err := task.Go(start); err != nil {
 		return err
 	}
+	// The host keeps the kernel's wall clock with its own until the guest
+	// ends, and touches the guest's memory no longer after.
+	clocked := make(chan struct{})
+	go func() {
+		defer close(clocked)
+		m.watchClock(ctx)
+	}()
 	// The kernel runs until it turns the machine off (proc_exit) or the
 	// context ends: either ends the goroutine from inside an import. The
 	// imports that the kernel calls while it runs guest code and while it
@@ -920,6 +954,7 @@ func Run(parent context.Context, c Config) error {
 		err = parent.Err()
 	}
 	cancel()
+	<-clocked
 	// Each CPU ends where it next calls the host or waits. A CPU that
 	// spins for another one, which has ended, does neither: the kernel has
 	// a CPU stop where it spins once its word of interrupts tells it to.

@@ -23,8 +23,9 @@ const (
 // The size of a packet's header, and the packet types and operations of
 // virtio-vsock.
 const (
-	headerSize = 44
-	typeStream = 1
+	headerSize    = 44
+	typeStream    = 1
+	typeSeqpacket = 2
 
 	opRequest       = 1
 	opResponse      = 2
@@ -37,6 +38,14 @@ const (
 	// The flags of a shutdown: the sender receives no more, sends no more.
 	shutdownReceive = 1
 	shutdownSend    = 2
+
+	// The flag of a sequenced packet's data that ends a message
+	// (VIRTIO_VSOCK_SEQ_EOM).
+	endOfMessage = 1
+
+	// featureSeqpacket is VIRTIO_VSOCK_F_SEQPACKET: the device has
+	// sequenced packets (SOCK_SEQPACKET) besides streams.
+	featureSeqpacket = 1 << 1
 )
 
 // bufferSize is how much the guest may have sent that the host's reader
@@ -116,8 +125,9 @@ type device struct {
 	// +checklocks:mu
 	closed bool
 	// wake has a CPU of the guest call Serve, while the driver has the
-	// device.
-	wake atomic.Pointer[func()]
+	// device; seqpacket says whether that driver takes sequenced packets.
+	wake      atomic.Pointer[func()]
+	seqpacket atomic.Bool
 
 	// What the host has for the guest: packets without data, and the
 	// streams whose writers wait. Each stream is in ready once.
@@ -149,7 +159,7 @@ func (d *device) init() {
 }
 
 func (d *device) ID() uint32       { return virtio.IDSocket }
-func (d *device) Features() uint64 { return 0 }
+func (d *device) Features() uint64 { return featureSeqpacket }
 
 // Config is the guest's context ID, 64 bits wide.
 func (d *device) Config() []byte { return binary.LittleEndian.AppendUint64(nil, Guest) }
@@ -158,7 +168,8 @@ func (d *device) Config() []byte { return binary.LittleEndian.AppendUint64(nil, 
 // first, and sends packets of up to 64 KiB through the second.
 func (d *device) Queues() []uint16 { return []uint16{128, 128, 16} }
 
-func (d *device) Start(_ uint64, queues []*virtio.Queue, wake func()) {
+func (d *device) Start(features uint64, queues []*virtio.Queue, wake func()) {
+	d.seqpacket.Store(features&featureSeqpacket != 0)
 	d.rxmu.Lock()
 	d.rx = queues[queueRx]
 	d.rxmu.Unlock()
@@ -243,7 +254,7 @@ func (d *device) port() uint32 {
 	}
 }
 
-func (d *device) listen(port uint32) (*Listener, error) {
+func (d *device) listen(port uint32, typ uint16) (*Listener, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	addr := &Addr{CID: Host, Port: port}
@@ -258,7 +269,7 @@ func (d *device) listen(port uint32) (*Listener, error) {
 	case d.listeners[port] != nil:
 		return nil, &net.OpError{Op: "listen", Net: "vsock", Addr: addr, Err: syscall.EADDRINUSE}
 	}
-	l := &Listener{d: d, port: port}
+	l := &Listener{d: d, port: port, typ: typ}
 	l.cond.L = &l.mu
 	d.listeners[port] = l
 	return l, nil
@@ -280,7 +291,7 @@ func (d *device) unlisten(l *Listener) {
 	}
 }
 
-func (d *device) dial(ctx context.Context, port uint32) (*Conn, error) {
+func (d *device) dial(ctx context.Context, port uint32, typ uint16) (*Conn, error) {
 	fail := func(err error) (*Conn, error) {
 		return nil, &net.OpError{Op: "dial", Net: "vsock", Addr: &Addr{CID: Guest, Port: port}, Err: err}
 	}
@@ -300,8 +311,12 @@ func (d *device) dial(ctx context.Context, port uint32) (*Conn, error) {
 				return fail(ctx.Err())
 			}
 		}
+		if typ == typeSeqpacket && !d.seqpacket.Load() {
+			d.mu.Unlock()
+			return fail(syscall.EPROTONOSUPPORT)
+		}
 		// The stream is new: nobody else has its lock.
-		c, dialing := newConn(d, d.port(), port), make(chan error, 1)
+		c, dialing := newConn(d, d.port(), port, typ), make(chan error, 1)
 		c.mu.Lock()
 		c.dialing = dialing
 		c.mu.Unlock()
@@ -435,17 +450,23 @@ func (d *device) packet(bufs [][]byte) {
 	if uint64(h.length) > uint64(virtio.Size(bufs)) {
 		return
 	}
-	if h.dstCID != Host || h.typ != typeStream {
-		// Another machine, or a datagram or a sequenced packet: there are
-		// neither.
+	if h.dstCID != Host || h.typ != typeStream && h.typ != typeSeqpacket {
+		// Another machine, or a datagram: there are none.
 		d.reply(&h)
 		return
 	}
 	d.mu.Lock()
 	c := d.conns[key{local: h.dstPort, peer: h.srcPort}]
+	if c != nil && c.typ != h.typ {
+		// A stream's packets are of its type: the packet is answered with a
+		// reset, and the stream goes on, as in the guest's kernel.
+		d.mu.Unlock()
+		d.reply(&h)
+		return
+	}
 	if c == nil {
 		l := d.listeners[h.dstPort]
-		if h.op != opRequest || l == nil {
+		if h.op != opRequest || l == nil || l.typ != h.typ {
 			d.mu.Unlock()
 			d.reply(&h)
 			return
@@ -458,7 +479,7 @@ func (d *device) packet(bufs [][]byte) {
 			return
 		}
 		// The stream is new: nobody else has its lock.
-		c = newConn(d, h.dstPort, h.srcPort)
+		c = newConn(d, h.dstPort, h.srcPort, h.typ)
 		c.mu.Lock()
 		c.peerAlloc, c.peerFwd = h.bufAlloc, h.fwdCnt
 		c.mu.Unlock()

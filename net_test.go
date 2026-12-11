@@ -12,6 +12,7 @@ import (
 
 	"github.com/adrianliechti/roomette/internal/virtio/virtiotest"
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
 // arpRequest is the frame with which the guest asks who has an address.
@@ -161,6 +162,102 @@ func TestNetworkLink(t *testing.T) {
 	for _, probe := range [][2]string{{GuestIPv6, "fd4f:8024:e668:0:1::1"}, {"", "fd4f:8024:e668:0:1::1"}, {"", GuestIPv6}} {
 		if reply := ask(neighborSolicitation(guest, probe[0], probe[1])); reply != nil {
 			t.Fatalf("an answer for %s from %q: % x", probe[1], probe[0], reply)
+		}
+	}
+}
+
+// tcpSYN is the frame with which the guest opens a TCP connection to a
+// port of the gateway.
+func tcpSYN(from net.HardwareAddr, port uint16) []byte {
+	gateway, _ := net.ParseMAC(netGatewayMAC)
+	src := tcpip.AddrFrom4([4]byte(net.ParseIP(GuestIP).To4()))
+	dst := tcpip.AddrFrom4([4]byte(net.ParseIP(GatewayIP).To4()))
+	f := make([]byte, header.EthernetMinimumSize+header.IPv4MinimumSize+header.TCPMinimumSize)
+	header.Ethernet(f).Encode(&header.EthernetFields{SrcAddr: tcpip.LinkAddress(from), DstAddr: tcpip.LinkAddress(gateway), Type: header.IPv4ProtocolNumber})
+	ip := header.IPv4(f[header.EthernetMinimumSize:])
+	ip.Encode(&header.IPv4Fields{TotalLength: uint16(len(ip)), TTL: 64, Protocol: uint8(header.TCPProtocolNumber), SrcAddr: src, DstAddr: dst})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	tcp := header.TCP(ip[header.IPv4MinimumSize:])
+	tcp.Encode(&header.TCPFields{SrcPort: port, DstPort: 9, SeqNum: 1, DataOffset: header.TCPMinimumSize, Flags: header.TCPFlagSyn, WindowSize: 65535})
+	tcp.SetChecksum(^tcp.CalculateChecksum(header.PseudoHeaderChecksum(header.TCPProtocolNumber, src, dst, uint16(len(tcp)))))
+	return f
+}
+
+// A guest of several CPUs has a pair of queues for each, and sends on any
+// of them; what comes for it comes on the first receive queue. The guest's
+// commands are answered at once, as its driver waits for them.
+func TestNetworkQueuePairs(t *testing.T) {
+	n, err := NewNetwork(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	n.link.cpus = 2
+	d := virtiotest.New(t, n.link, 1<<20)
+	if d.Features&(netMQ|netCtrlVQ) != netMQ|netCtrlVQ {
+		t.Fatalf("features %#x: no queue pairs", d.Features)
+	}
+	if pairs := binary.LittleEndian.Uint16(d.Config(8, 2)); pairs != 2 {
+		t.Fatalf("%d pairs of queues", pairs)
+	}
+	const ctrl = 4
+	command := func(cmd ...byte) byte {
+		t.Helper()
+		r := d.Add(ctrl, [][]byte{cmd}, 1)
+		d.Kick(ctrl)
+		if used := d.Used(ctrl); len(used) != 1 || used[0].Head != r.Head || used[0].Len != 1 {
+			t.Fatalf("command % x: used %v", cmd, used)
+		}
+		return r.In[0][0]
+	}
+	if got := command(netCtrlMQ, netCtrlPairsSet, 3, 0); got != netCtrlErr {
+		t.Fatalf("three pairs of two: %d", got)
+	}
+	if got := command(1, 0, 1); got != netCtrlErr {
+		t.Fatalf("a command that the device does not know: %d", got)
+	}
+	if got := command(netCtrlMQ, netCtrlPairsSet, 2, 0); got != netCtrlOK {
+		t.Fatalf("two pairs: %d", got)
+	}
+	for _, q := range []int{0, 2} {
+		d.Add(q, nil, 2048)
+		d.Kick(q)
+	}
+	guest, _ := net.ParseMAC(netGuestMAC)
+	// answer sends a frame on a pair, and says on which receive queue the
+	// gateway's answer came.
+	answer := func(pair int, frame []byte) int {
+		t.Helper()
+		sent := d.Add(2*pair+1, [][]byte{make([]byte, netHeaderSize), frame})
+		d.Kick(2*pair + 1)
+		if used := d.Used(2*pair + 1); len(used) != 1 || used[0].Head != sent.Head {
+			t.Fatalf("the frame sent on pair %d came back as %v", pair, used)
+		}
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+			select {
+			case <-d.Woken:
+			case <-time.After(20 * time.Millisecond):
+			}
+			d.Poll()
+			for _, q := range []int{0, 2} {
+				if used := d.Used(q); len(used) > 0 {
+					d.Add(q, nil, 2048)
+					d.Kick(q)
+					return q / 2
+				}
+			}
+		}
+		t.Fatalf("no answer to the frame on pair %d", pair)
+		return -1
+	}
+	// The gateway learns the guest's address from its question, and
+	// refuses a connection to a port that nothing listens on.
+	if q := answer(1, arpRequest(guest, GuestIP, GatewayIP)); q != 0 {
+		t.Fatalf("the answer to ARP came on pair %d", q)
+	}
+	for i, pair := range []int{1, 0, 1} {
+		if q := answer(pair, tcpSYN(guest, uint16(40000+i))); q != 0 {
+			t.Fatalf("the answer to a connection sent on pair %d came on pair %d", pair, q)
 		}
 	}
 }

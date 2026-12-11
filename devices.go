@@ -71,12 +71,23 @@ func (m *machine) startVirtio(devices []virtio.Device, interrupt func(cpu int)) 
 
 // pollVirtio is for the first CPU where it calls the host: the devices that
 // wait for a CPU are served, and the kernel is interrupted for what they
-// returned.
+// returned, and for what the host's goroutines held for it.
 func (m *machine) pollVirtio() {
+	var bits uint32
 	if m.vio.Poll() {
-		m.raise(irqVirtio)
+		bits = irqVirtio
+	}
+	if m.held.Load() != 0 {
+		bits |= m.held.Swap(0)
+	}
+	if bits != 0 {
+		m.raise(bits)
 	}
 }
+
+// waiting says whether the first CPU has something to do where it would
+// idle: a device that called wake, or an interrupt that was held for it.
+func (m *machine) waiting() bool { return m.vio.Waiting() || m.held.Load() != 0 }
 
 // virtio answers one of the imports through which the kernel reads and
 // writes the registers of the virtio-mmio devices, for the CPU of a

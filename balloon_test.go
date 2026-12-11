@@ -71,7 +71,7 @@ func TestBalloonInflates(t *testing.T) {
 	var bal balloon
 	d := virtiotest.New(t, &bal, 1<<20)
 	bal.attach(d.Mem, host.Discard)
-	if want := uint64(balloonDeflateOnOOM | balloonReporting); d.Features&0xffffff != want {
+	if want := uint64(balloonStats | balloonDeflateOnOOM | balloonReporting); d.Features&0xffffff != want {
 		t.Fatalf("features %#x, want %#x", d.Features, want)
 	}
 
@@ -281,13 +281,31 @@ func testBalloonReports(t *testing.T) {
 	}
 }
 
+// stats is a driver's buffer of statistics: a record of each tag and
+// value, in pairs.
+func stats(pairs ...uint64) []byte {
+	var b []byte
+	for i := 0; i+1 < len(pairs); i += 2 {
+		b = binary.LittleEndian.AppendUint16(b, uint16(pairs[i]))
+		b = binary.LittleEndian.AppendUint64(b, pairs[i+1])
+	}
+	return b
+}
+
 // drive is a driver that gives what the host asks for as far as its 64
 // pages from page 128 go, 16 at a time, and takes them back as the host
-// asks for less, until the test ends.
-func drive(t *testing.T, d *virtiotest.Driver) {
+// asks for less, until the test ends. Without quiet it says that it has
+// those 64 pages available, whenever the host asks.
+func drive(t *testing.T, d *virtiotest.Driver, quiet ...bool) {
 	done := make(chan struct{})
 	driven := make(chan struct{})
 	t.Cleanup(func() { close(done); <-driven })
+	answers := len(quiet) == 0 || !quiet[0]
+	available := stats(6, 64*balloonPage)
+	if answers {
+		d.Add(balloonStatsQ, [][]byte{available})
+		d.Kick(balloonStatsQ)
+	}
 	go func() {
 		defer close(driven)
 		var held uint32
@@ -300,6 +318,10 @@ func drive(t *testing.T, d *virtiotest.Driver) {
 			}
 			d.Poll()
 			d.Interrupt()
+			if answers && len(d.Used(balloonStatsQ)) > 0 {
+				d.Add(balloonStatsQ, [][]byte{available})
+				d.Kick(balloonStatsQ)
+			}
 			target, _ := balloonConfig(d)
 			switch {
 			case target > held && held < 64:
@@ -329,26 +351,115 @@ func deflated(t *testing.T, bal *balloon) {
 	}
 }
 
-// reclaim asks for everything until the guest gives no more, then lets it
-// have its memory again. Without a driver, there is nothing to ask.
+// reclaim asks for what the guest has available, then lets it have its
+// memory again; of a guest that does not say, for everything until it
+// gives no more. Without a driver, there is nothing to ask.
 func TestBalloonReclaim(t *testing.T) {
 	var bal balloon
 	if got := bal.reclaim(t.Context()); got != 0 {
 		t.Fatalf("reclaim without a driver got %d bytes", got)
 	}
+	for _, quiet := range []bool{false, true} {
+		var bal balloon
+		d := virtiotest.New(t, &bal, 1<<20)
+		bal.attach(d.Mem, host.Discard)
+		drive(t, d, quiet)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		start := time.Now()
+		got := bal.reclaim(ctx)
+		took := time.Since(start)
+		if got != 64*balloonPage {
+			t.Fatalf("quiet %v: reclaim got %d bytes, want %d", quiet, got, 64*balloonPage)
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("quiet %v: reclaim did not settle", quiet)
+		}
+		cancel()
+		// A guest that says what it has available is done once it gave
+		// that, before reclaim would have settled.
+		if !quiet && took >= 500*time.Millisecond {
+			t.Errorf("reclaim of what the guest had available took %v", took)
+		}
+		deflated(t, &bal)
+	}
+}
+
+// The driver keeps a buffer of statistics with the device. When the host
+// asks, it gets the buffer back, and sends another with what is true now,
+// which the host reads.
+func TestBalloonStats(t *testing.T) {
+	var bal balloon
+	if _, err := bal.memoryStats(t.Context()); err != ErrNoStats {
+		t.Fatalf("statistics without a driver: %v", err)
+	}
 	d := virtiotest.New(t, &bal, 1<<20)
 	bal.attach(d.Mem, host.Discard)
-	drive(t, d)
+	d.Add(balloonStatsQ, [][]byte{stats(6, 1, 4, 2)})
+	if d.Kick(balloonStatsQ) {
+		t.Fatal("the statistics' buffer came back at once")
+	}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	if got := bal.reclaim(ctx); got != 64*balloonPage {
-		t.Fatalf("reclaim got %d bytes, want %d", got, 64*balloonPage)
+	got := make(chan MemoryStats, 1)
+	go func() {
+		s, err := bal.memoryStats(t.Context())
+		if err != nil {
+			t.Error(err)
+		}
+		got <- s
+	}()
+	<-d.Woken
+	if !d.Poll() {
+		t.Fatal("asking for statistics did not interrupt")
 	}
-	if ctx.Err() != nil {
-		t.Fatal("reclaim did not settle")
+	used := d.Used(balloonStatsQ)
+	if len(used) != 1 || used[0].Len != 0 {
+		t.Fatalf("returned %v, want the buffer of statistics", used)
 	}
-	deflated(t, &bal)
+	// A tag that the host does not know counts for nothing, and neither
+	// does a record that is cut short.
+	b := stats(5, 1<<30, 4, 100<<20, 6, 600<<20, 7, 300<<20, 2, 7, 3, 70, 10, 1, 11, 2, 0, 3, 1, 4, 99, 9)
+	d.Add(balloonStatsQ, [][]byte{append(b, 1, 2, 3)})
+	d.Kick(balloonStatsQ)
+	want := MemoryStats{Total: 1 << 30, Free: 100 << 20, Available: 600 << 20, Caches: 300 << 20,
+		MajorFaults: 7, Faults: 70, OOMKills: 1, AllocStalls: 2, SwapIn: 3, SwapOut: 4}
+	if s := <-got; s != want {
+		t.Fatalf("statistics %+v, want %+v", s, want)
+	}
+
+	// The driver lets go of the device while the host waits.
+	waited := make(chan error, 1)
+	go func() {
+		_, err := bal.memoryStats(t.Context())
+		waited <- err
+	}()
+	<-d.Woken
+	bal.Stop()
+	if err := <-waited; err != ErrNoStats {
+		t.Fatalf("statistics from a driver that let go: %v", err)
+	}
+}
+
+// A Monitor asks the guest that runs with it, and only that one.
+func TestMonitor(t *testing.T) {
+	var m Monitor
+	if _, err := m.MemoryStats(t.Context()); err != ErrNoGuest {
+		t.Fatalf("statistics without a guest: %v", err)
+	}
+	want := MemoryStats{Total: 1}
+	if err := m.attach(func(context.Context) (MemoryStats, error) { return want, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.attach(func(context.Context) (MemoryStats, error) { return MemoryStats{}, nil }); err == nil {
+		t.Fatal("a second guest took a monitor that another had")
+	}
+	if s, err := m.MemoryStats(t.Context()); err != nil || s != want {
+		t.Fatalf("statistics %+v, %v", s, err)
+	}
+	m.detach()
+	if _, err := m.MemoryStats(t.Context()); err != ErrNoGuest {
+		t.Fatalf("statistics after the guest ended: %v", err)
+	}
 }
 
 // The host reclaims a guest's memory when its own runs short, and only

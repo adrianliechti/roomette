@@ -139,6 +139,24 @@ func (a *x86) fma(double bool, op byte, reg, v uint8, rm opnd) {
 	a.modrm(reg, rm)
 }
 
+// vex66 emits an instruction of VEX.128.66 and W0 with no second source,
+// of the map 0F38 (2) or 0F3A (3): F16C's conversions. reg and rm are as
+// ins has them.
+func (a *x86) vex66(m byte, op byte, reg uint8, rm opnd) {
+	b1 := 0xe0 | m // R, X and B inverted: none of R8 to R15
+	if reg >= 8 {
+		b1 &^= 0x80
+	}
+	if rm.mem && rm.index != noIndex && rm.index >= 8 {
+		b1 &^= 0x40
+	}
+	if rm.reg >= 8 {
+		b1 &^= 0x20
+	}
+	a.b = append(a.b, 0xc4, b1, 0x79, op) // vvvv 1111, L 0, pp 66
+	a.modrm(reg, rm)
+}
+
 // bit is bts (5), btr (6) or btc (7) of one bit.
 func (a *x86) bit(ext uint8, w bool, x opnd, n uint8) {
 	a.flags = false

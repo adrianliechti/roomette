@@ -44,7 +44,7 @@ import { Console } from "./host/console.js";
 import { archive, join } from "./host/cpio.js";
 import { open } from "./host/disk.js";
 import { Entropy, fill } from "./host/entropy.js";
-import { Bus, Memory, gather } from "./host/virtio.js";
+import { Bus, IRQ_CLOCK, Memory, gather } from "./host/virtio.js";
 import { Sockets } from "./host/vsock.js";
 
 // Where the translators' runtimes leave, in 32-bit words of their memory,
@@ -604,6 +604,18 @@ async function boot({
   });
   const ex = instance.exports;
   bus.irqs = num(ex.wasm_host_irqs.value);
+  // The kernel's wall clock is the browser's at boot, and runs on with the
+  // monotonic clock, which a browser stops while the machine sleeps: once
+  // the browser's wall clock moved 100 ms against it, the kernel sets its
+  // own to the browser's again, as with the Go host (clock.go).
+  let told = Date.now() - performance.now();
+  setInterval(() => {
+    const drift = Date.now() - performance.now();
+    if (Math.abs(drift - told) >= 100) {
+      told = drift;
+      bus.raise(IRQ_CLOCK);
+    }
+  }, 1000);
   const abi = ex.kw_abi_version();
   if (abi !== 7 && abi !== 7n) throw new Error(`unsupported guest CPU ABI ${abi}`);
   fork = WebAssembly.promising(ex.ret_from_fork);

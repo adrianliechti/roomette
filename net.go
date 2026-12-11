@@ -583,6 +583,8 @@ const (
 	netHostTSO6  = 1 << 12
 	netMergeRx   = 1 << 15 // a packet for the guest may span buffers
 	netHasStatus = 1 << 16 // config.status is valid
+	netCtrlVQ    = 1 << 17 // the driver has a queue for commands
+	netMQ        = 1 << 22 // and a pair of queues for each of several CPUs
 
 	netHeaderSize = 12
 	netNeedsCsum  = 1 << 0 // the checksum at csum_start + csum_offset is the pseudo-header's
@@ -590,6 +592,14 @@ const (
 	netGSOTCPv4   = 1
 	netGSOTCPv6   = 4
 	netGSOECN     = 0x80 // with the other two: TCP has ECN
+
+	// The command that sets how many pairs of queues the driver uses
+	// (VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET), and the two
+	// answers to a command.
+	netCtrlMQ       = 4
+	netCtrlPairsSet = 0
+	netCtrlOK       = 0
+	netCtrlErr      = 1
 
 	netQueueSize = 256
 	netReceive   = 0
@@ -611,44 +621,67 @@ const (
 // window allows in every direction, not the MTU: the stack and the guests'
 // kernels each do the work of one large packet where a wire would have
 // them do that of forty small ones.
+//
+// A guest of several CPUs has a pair of queues for each (multiqueue), and
+// its kernel sends from each CPU on that CPU's transmit queue: the CPUs
+// send at once, and a goroutine for each pair routes what it sent. The
+// packets for the guest all come on the first receive queue, as with one
+// CPU. Spread over the pairs by their flows, as the driver allows, four
+// downloads at once were a third slower: each queue's packets interrupt,
+// are copied and are taken by the driver apart, in smaller batches.
 type link struct {
 	lan *lan
 	mac [6]byte // the guest's
 	// left is that the guest is off the network (Network.Close): what its
 	// device still sends is lost.
 	left atomic.Bool
+	// cpus is how many pairs of queues the device has, one for each CPU of
+	// the guest. Run sets it before the guest boots.
+	cpus int
 
 	// features is what the guest's driver took, and 0 while there is none.
 	features atomic.Uint64
-	// tx and rx let one CPU at a time move packets each way, in their
-	// order.
-	tx sync.Mutex
+	// rx lets one CPU at a time move packets to the guest, in their order.
 	rx sync.Mutex
-	// +checklocks:tx
-	chain virtio.Chain // tx
 	// +checklocks:rx
-	buffers virtio.Chain // rx
+	buffers virtio.Chain
 	// +checklocks:rx
 	room [][]byte
 	// +checklocks:rx
 	used []virtio.Used
 
 	mu sync.Mutex
+	// pairs is the driver's pairs of queues, while it has the device, and
+	// ctrl its queue for commands.
 	// +checklocks:mu
-	queues []*virtio.Queue
+	pairs []*pair
+	// +checklocks:mu
+	ctrl *virtio.Queue
 	// +checklocks:mu
 	wake func()
 	// +checklocks:mu
 	pending []packet
 
-	// sent is the guest's frames on their way into the stack, which a
-	// goroutine of the link's routes while the guest goes on: the stack's
-	// work for a packet is not the sending CPU's to wait for. spin has the
-	// goroutine look for the next frame for a while before it sleeps.
-	sent    chan *stack.PacketBuffer
+	// done ends the goroutines that route what the guest sends.
 	done    chan struct{}
 	routing sync.WaitGroup
-	spin    bool
+	// ctl is for one command of the driver at a time.
+	ctl     sync.Mutex
+	command virtio.Chain
+}
+
+// A pair is a receive queue and a transmit queue of the guest's driver. tx
+// lets one CPU at a time send on it, in order. What the guest sends on the
+// pair is on its way into the stack in sent, which a goroutine of the
+// pair's routes while the guest goes on: the stack's work for a packet is
+// not the sending CPU's to wait for.
+type pair struct {
+	first    bool // the pair of the receive queue that takes all
+	rxq, txq *virtio.Queue
+	tx       sync.Mutex
+	// +checklocks:tx
+	chain virtio.Chain
+	sent  chan *stack.PacketBuffer
 }
 
 // A packet is one on its way to a guest: the stack's, or a frame that
@@ -663,37 +696,68 @@ type packet struct {
 func (l *link) ID() uint32 { return virtio.IDNet }
 
 func (l *link) Features() uint64 {
-	return netCsum | netGuestCsum | netHasMTU | netHasMAC | netGuestTSO4 | netGuestTSO6 | netHostTSO4 | netHostTSO6 |
-		netMergeRx | netHasStatus
+	f := uint64(netCsum | netGuestCsum | netHasMTU | netHasMAC | netGuestTSO4 | netGuestTSO6 | netHostTSO4 | netHostTSO6 |
+		netMergeRx | netHasStatus)
+	if l.cpus > 1 {
+		f |= netCtrlVQ | netMQ
+	}
+	return f
 }
 
 // Config is struct virtio_net_config: the address, that the link is up,
-// one pair of queues, and the MTU.
+// how many pairs of queues there are, and the MTU.
 func (l *link) Config() []byte {
 	c := make([]byte, 12)
 	copy(c, l.mac[:])
-	c[6], c[8] = 1, 1
+	c[6] = 1
+	binary.LittleEndian.PutUint16(c[8:], uint16(max(l.cpus, 1)))
 	binary.LittleEndian.PutUint16(c[10:], netMTU)
 	return c
 }
 
-func (l *link) Queues() []uint16 { return []uint16{netQueueSize, netQueueSize} }
+// Queues is a receive and a transmit queue for each CPU, and the queue for
+// commands, which is the last.
+func (l *link) Queues() []uint16 {
+	if l.cpus <= 1 {
+		return []uint16{netQueueSize, netQueueSize}
+	}
+	q := make([]uint16, 2*l.cpus+1)
+	for i := range q {
+		q[i] = netQueueSize
+	}
+	return q
+}
 
 func (l *link) Start(features uint64, queues []*virtio.Queue, wake func()) {
-	sent, done := make(chan *stack.PacketBuffer, netQueueSize), make(chan struct{})
+	n := 1
+	if features&netMQ != 0 {
+		n = l.cpus
+	}
+	done := make(chan struct{})
+	pairs := make([]*pair, n)
+	for i := range pairs {
+		pairs[i] = &pair{first: i == 0, rxq: queues[2*i], txq: queues[2*i+1], sent: make(chan *stack.PacketBuffer, netQueueSize)}
+	}
 	l.mu.Lock()
-	l.queues, l.wake, l.sent, l.done = queues, wake, sent, done
+	l.pairs, l.wake, l.done = pairs, wake, done
+	// The queue for commands follows the pairs that the driver has.
+	l.ctrl = nil
+	if features&netCtrlVQ != 0 && 2*n < len(queues) {
+		l.ctrl = queues[2*n]
+	}
 	l.mu.Unlock()
 	l.features.Store(features)
-	l.routing.Add(1)
-	go l.route(sent, done)
+	for _, p := range pairs {
+		l.routing.Add(1)
+		go l.route(p.sent, done)
+	}
 }
 
 func (l *link) Stop() {
 	l.features.Store(0)
 	l.mu.Lock()
 	pending, done := l.pending, l.done
-	l.queues, l.wake, l.pending, l.sent, l.done = nil, nil, nil, nil, nil
+	l.pairs, l.ctrl, l.wake, l.pending, l.done = nil, nil, nil, nil, nil
 	l.mu.Unlock()
 	if done != nil {
 		close(done)
@@ -704,28 +768,25 @@ func (l *link) Stop() {
 	}
 }
 
-// route gives the stack the guest's frames, in their order.
+// route gives the stack the frames that the guest sent on a pair, in
+// their order. It sleeps as soon as there is none: one that looked for the
+// next for a while, as a disk's worker does, took the host's processors
+// from the goroutines that the guest's CPUs and the stack wake, and with it
+// four downloads at once on four CPUs were 7 % slower, and an upload to the
+// host a fifth slower.
 func (l *link) route(sent chan *stack.PacketBuffer, done chan struct{}) {
 	defer l.routing.Done()
 	for {
 		var pkt *stack.PacketBuffer
-		for start := time.Now(); l.spin && pkt == nil && time.Since(start) < spin; {
-			select {
-			case pkt = <-sent:
-			default:
-			}
-		}
-		if pkt == nil {
-			select {
-			case pkt = <-sent:
-			case <-done:
-				for {
-					select {
-					case pkt := <-sent:
-						pkt.DecRef()
-					default:
-						return
-					}
+		select {
+		case pkt = <-sent:
+		case <-done:
+			for {
+				select {
+				case pkt := <-sent:
+					pkt.DecRef()
+				default:
+					return
 				}
 			}
 		}
@@ -737,11 +798,26 @@ func (l *link) route(sent chan *stack.PacketBuffer, done chan struct{}) {
 	}
 }
 
-// Kick: the driver has packets to send, or new buffers for packets to it.
+// pair is the driver's pair of queues of that number, or nil.
+func (l *link) pair(i int) *pair {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if i < len(l.pairs) {
+		return l.pairs[i]
+	}
+	return nil
+}
+
+// Kick: the driver has packets to send, or new buffers for packets to it,
+// or a command.
 func (l *link) Kick(i int) {
-	if i == netTransmit {
-		l.send()
-	} else {
+	p := l.pair(i / 2)
+	switch {
+	case p == nil:
+		l.control()
+	case i%2 == netTransmit:
+		l.send(p)
+	case i == netReceive:
 		l.fill()
 	}
 }
@@ -749,29 +825,52 @@ func (l *link) Kick(i int) {
 // Serve is for the packets that came for the guest since a CPU last looked.
 func (l *link) Serve() { l.fill() }
 
-// send has the frames that the guest sent go their ways.
-func (l *link) send() {
-	l.tx.Lock()
-	defer l.tx.Unlock()
+// control answers the driver's commands, of which it waits for each before
+// it goes on: the one that sets how many pairs it uses, and no other.
+func (l *link) control() {
+	l.ctl.Lock()
+	defer l.ctl.Unlock()
 	l.mu.Lock()
-	queues := l.queues
+	q, pairs := l.ctrl, len(l.pairs)
 	l.mu.Unlock()
-	if len(queues) <= netTransmit {
+	if q == nil {
 		return
 	}
-	q := queues[netTransmit]
+	for q.Pop(&l.command) {
+		var cmd [4]byte
+		status := byte(netCtrlErr)
+		if virtio.Read(cmd[:], l.command.Out) == len(cmd) && cmd[0] == netCtrlMQ && cmd[1] == netCtrlPairsSet {
+			if n := int(binary.LittleEndian.Uint16(cmd[2:])); n >= 1 && n <= pairs {
+				status = netCtrlOK
+			}
+		}
+		virtio.Write(l.command.In, []byte{status})
+		q.Push(l.command.Head, 1)
+	}
+	q.Interrupt()
+}
+
+// send has the frames that the guest sent on a pair go their ways.
+func (l *link) send(p *pair) {
+	p.tx.Lock()
+	defer p.tx.Unlock()
+	q := p.txq
 	sent := false
-	for q.Pop(&l.chain) {
-		l.forward(l.chain.Out)
-		q.Push(l.chain.Head, 0)
+	for q.Pop(&p.chain) {
+		l.forward(p, p.chain.Out)
+		q.Push(p.chain.Head, 0)
 		sent = true
 	}
 	if sent {
 		q.Interrupt()
 		// What the stack answered meanwhile, such as TCP's
-		// acknowledgements, is for the CPU that sends: it need not wait
-		// for another to be woken for it.
-		l.fill()
+		// acknowledgements, is for the CPU that sends on the first pair,
+		// whose receive queue takes it: it need not wait for another to be
+		// woken for it. The other CPUs leave it to the one that is woken:
+		// four that took turns at the one queue sent a tenth less.
+		if p.first {
+			l.fill()
+		}
 	}
 }
 
@@ -781,8 +880,8 @@ func (l *link) send() {
 // group's (broadcast, multicast). The frame is copied out of the guest's
 // memory, which the guest uses again.
 //
-// +checklocks:l.tx
-func (l *link) forward(out [][]byte) {
+// +checklocks:p.tx
+func (l *link) forward(p *pair, out [][]byte) {
 	size := virtio.Size(out) - netHeaderSize
 	if size < header.EthernetMinimumSize || size > netFrameMax || l.left.Load() {
 		return
@@ -816,7 +915,7 @@ func (l *link) forward(out [][]byte) {
 	}
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithView(view)})
 	select {
-	case l.sent <- pkt:
+	case p.sent <- pkt:
 	case <-l.done:
 		pkt.DecRef()
 	}
@@ -868,12 +967,12 @@ func (l *link) fill() {
 	l.mu.Lock()
 	pending := l.pending
 	l.pending = nil
-	queues := l.queues
+	pairs := l.pairs
 	l.mu.Unlock()
-	if len(queues) == 0 {
+	if len(pairs) == 0 {
 		return
 	}
-	q, features := queues[netReceive], l.features.Load()
+	q, features := pairs[0].rxq, l.features.Load()
 	done := 0
 	for ; done < len(pending); done++ {
 		if takes(features, pending[done]) && !l.receive(q, pending[done], features) {
