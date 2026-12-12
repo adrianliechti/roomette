@@ -17,10 +17,14 @@ kwvirtio's hosts that answered on every CPU: the interrupt takes the
 edge flow, with which a CPU that finds another one in the handler
 leaves it pending for that one.
 
+A readq() or writeq() of a device's registers is two accesses of 32 bits,
+the low half first: virtio-mmio has no access of 64 bits (virtio 1.2,
+4.2.2.2), and the host keeps 32 bits of one.
+
 diff --git a/arch/wasm/include/asm/io.h b/arch/wasm/include/asm/io.h
 --- a/arch/wasm/include/asm/io.h
 +++ b/arch/wasm/include/asm/io.h
-@@ -3,10 +3,61 @@
+@@ -3,10 +3,85 @@
  #ifndef _ASM_WASM_IO_H
  #define _ASM_WASM_IO_H
  
@@ -69,16 +73,40 @@ diff --git a/arch/wasm/include/asm/io.h b/arch/wasm/include/asm/io.h
 +__wasm_raw_read(__raw_readw, u16, 2)
 +#define __raw_readl __raw_readl
 +__wasm_raw_read(__raw_readl, u32, 4)
-+#define __raw_readq __raw_readq
-+__wasm_raw_read(__raw_readq, u64, 8)
 +#define __raw_writeb __raw_writeb
 +__wasm_raw_write(__raw_writeb, u8, 1)
 +#define __raw_writew __raw_writew
 +__wasm_raw_write(__raw_writew, u16, 2)
 +#define __raw_writel __raw_writel
 +__wasm_raw_write(__raw_writel, u32, 4)
++
++/*
++ * virtio-mmio has no access of 64 bits: its registers are 32 bits wide, and
++ * a 64-bit field of a device's configuration is two accesses of 32 (virtio
++ * 1.2, 4.2.2.2), which the host answers. A readq() or writeq() of a device
++ * is two such, the low half first, as lo_hi_readq() and lo_hi_writeq().
++ */
++#define __raw_readq __raw_readq
++static inline u64 __raw_readq(const volatile void __iomem *addr)
++{
++	u64 lo;
++
++	if (!wasm_is_mmio(addr))
++		return *(const volatile u64 __force *)addr;
++	lo = (u32)wasm_mmio_read((unsigned long)addr, 4);
++	return lo | (u64)(u32)wasm_mmio_read((unsigned long)addr + 4, 4) << 32;
++}
++
 +#define __raw_writeq __raw_writeq
-+__wasm_raw_write(__raw_writeq, u64, 8)
++static inline void __raw_writeq(u64 value, volatile void __iomem *addr)
++{
++	if (!wasm_is_mmio(addr)) {
++		*(volatile u64 __force *)addr = value;
++		return;
++	}
++	wasm_mmio_write((unsigned long)addr, 4, (u32)value);
++	wasm_mmio_write((unsigned long)addr + 4, 4, value >> 32);
++}
 +
  static inline void __iomem *ioremap(phys_addr_t addr, size_t size)
  {

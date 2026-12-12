@@ -30,6 +30,10 @@ that orders loads less keeps a barrier.
 
 The vDSO has the task's rt_sigreturn trampoline, in place of the
 [sigpage] of arm64 tasks, and AT_SYSINFO_EHDR names it for every task.
+
+The vDSO's mapping may be made writable (VM_MAYWRITE), as arm64's and
+x86's, so that a debugger's breakpoint in it (ptrace's FOLL_FORCE) writes
+a copy of the page of the task's own.
 The kernel checks that the layout that the vDSOs read is the one that it
 writes.
 
@@ -510,7 +514,7 @@ diff --git a/arch/wasm/vdso/vdso.c b/arch/wasm/vdso/vdso.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/vdso/vdso.c
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,157 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * The vDSOs: arm64's for arm64 tasks, x86-64's for x86 tasks. Each is
@@ -650,8 +654,13 @@ new file mode 100644
 +		ret = PTR_ERR(vma);
 +		goto out;
 +	}
++	/*
++	 * VM_MAYWRITE, as arm64's and x86's: a debugger's breakpoint in the
++	 * vDSO (ptrace's FOLL_FORCE) writes a copy of the page of its own.
++	 */
 +	vma = _install_special_mapping(mm, addr + data, image->size,
-+				       VM_READ | VM_EXEC | VM_MAYREAD | VM_MAYEXEC,
++				       VM_READ | VM_EXEC | VM_MAYREAD |
++				       VM_MAYWRITE | VM_MAYEXEC,
 +				       &image->mapping);
 +	if (IS_ERR(vma)) {
 +		ret = PTR_ERR(vma);

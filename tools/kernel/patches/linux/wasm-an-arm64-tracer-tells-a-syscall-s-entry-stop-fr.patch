@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 14:26:12 +0100
+Subject: [PATCH] wasm: an arm64 tracer tells a syscall's entry stop from its
+ exit by x7
+
+arm64 has a tracer tell the stop at a syscall's entry from the one at its
+exit by x7, which is 0 at the entry and 1 at the exit and has the task's
+own value again after the stop, whatever the tracer wrote there
+(report_syscall_enter() and report_syscall_exit() in
+arch/arm64/kernel/ptrace.c). Tracers that do not use
+PTRACE_GET_SYSCALL_INFO count on it. The port left x7 as it was, so that
+such a tracer took every stop of a task that had x7 at 0 for an entry.
+
+The generic entry code has hooks for an architecture's reports, which
+the port now has: an arm64 task's x7 is 0 or 1 for the stop and its own
+again after it. A single step's stop at the exit is a trap, which leaves
+x7 alone, as on arm64. x86-64 tasks are as before: x86-64 tells the stops
+apart by rax, which is -ENOSYS at the entry.
+
+diff --git a/arch/wasm/include/asm/entry-common.h b/arch/wasm/include/asm/entry-common.h
+--- a/arch/wasm/include/asm/entry-common.h
++++ b/arch/wasm/include/asm/entry-common.h
+@@ -3,8 +3,51 @@
+ #ifndef _ASM_WASM_ENTRY_COMMON_H
+ #define _ASM_WASM_ENTRY_COMMON_H
+ 
++#include <linux/ptrace.h>
+ #include <asm/stacktrace.h>
+ 
++/*
++ * As arm64's syscall stops (report_syscall_enter() and
++ * report_syscall_exit() in arch/arm64/kernel/ptrace.c): an arm64 task's x7
++ * tells its tracer whether it stopped at the entry of a call (0) or at its
++ * exit (1), and has its own value again after the stop, whatever the
++ * tracer wrote there. A single step's stop at the exit is a trap, with x7
++ * as it is. An x86-64 task's registers are as they are.
++ */
++#define WASM_SYSCALL_STOP_ENTRY	0
++#define WASM_SYSCALL_STOP_EXIT	1
++
++static __always_inline bool arch_ptrace_report_syscall_permit_entry(struct pt_regs *regs)
++{
++	unsigned long x7;
++	bool permit;
++
++	if (pt_regs_is_x86(regs))
++		return ptrace_report_syscall_permit_entry(regs);
++	x7 = regs->user.x[7];
++	regs->user.x[7] = WASM_SYSCALL_STOP_ENTRY;
++	permit = ptrace_report_syscall_permit_entry(regs);
++	regs->user.x[7] = x7;
++	return permit;
++}
++#define arch_ptrace_report_syscall_permit_entry arch_ptrace_report_syscall_permit_entry
++
++static __always_inline void arch_ptrace_report_syscall_exit(struct pt_regs *regs,
++							    int step)
++{
++	unsigned long x7;
++
++	if (pt_regs_is_x86(regs) || step) {
++		ptrace_report_syscall_exit(regs, step);
++		return;
++	}
++	x7 = regs->user.x[7];
++	regs->user.x[7] = WASM_SYSCALL_STOP_EXIT;
++	ptrace_report_syscall_exit(regs, 0);
++	regs->user.x[7] = x7;
++}
++#define arch_ptrace_report_syscall_exit arch_ptrace_report_syscall_exit
++
+ #ifdef CONFIG_SMP
+ /*
+  * A user task's stack lives in the host thread of its CPU; it may move to

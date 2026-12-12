@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 13:44:26 +0100
+Subject: [PATCH] wasm: seccomp's table of allowed calls keeps x86-64's apart
+
+seccomp keeps for each filter a table of the system calls that it allows
+whatever their arguments, found when the filter is attached by running
+it for every number with the arch's AUDIT_ARCH, and a call in the table
+is allowed without running the filter. An arch with one ABI defines
+SECCOMP_ARCH_NATIVE alone, and the lookup then takes every call's
+number for one of that table: it need not look at seccomp_data.arch.
+
+An x86 task's calls have x86-64's numbers and AUDIT_ARCH_X86_64, but the
+port had only arm64's table, so the lookup took an x86-64 number for
+arm64's. A filter that an arm64 program attaches before it runs an
+x86-64 one, as a container runtime or a sandbox does, and which allows
+arm64's getrusage (165) or nanosleep (101), let the x86-64 program call
+mount (165) or ptrace (101) without running, and a filter that kills
+every call of another architecture let it make any it allowed for
+arm64.
+
+x86-64 is the table's second arch now, as compat ABIs are elsewhere:
+SECCOMP_ARCH_COMPAT, with a table of x86-64's numbers that the filter is
+run for with AUDIT_ARCH_X86_64, which the lookup takes for a call with
+that arch. /proc/PID/seccomp_cache (SECCOMP_CACHE_DEBUG) lists it as
+x86_64.
+
+diff --git a/arch/wasm/include/asm/seccomp.h b/arch/wasm/include/asm/seccomp.h
+--- a/arch/wasm/include/asm/seccomp.h
++++ b/arch/wasm/include/asm/seccomp.h
+@@ -1,9 +1,13 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+- * seccomp for the arm64 user ABI (as arch/arm64, without compat): filters
+- * see AUDIT_ARCH_AARCH64 and arm64's syscall numbers. SECCOMP_ARCH_NATIVE
++ * seccomp for the arm64 user ABI: filters see AUDIT_ARCH_AARCH64 and
++ * arm64's syscall numbers, and those of an x86 task (CONFIG_WASM_X86)
++ * AUDIT_ARCH_X86_64 and x86-64's (syscall_get_arch()). SECCOMP_ARCH_NATIVE
+  * turns on the per-filter cache of syscalls that are always allowed, so
+- * those skip the BPF interpreter (the arch has no BPF JIT).
++ * those skip the BPF interpreter (the arch has no BPF JIT). x86-64 is the
++ * cache's "compat" arch: without it the cache took an x86 task's number
++ * for arm64's, which the filter may allow (x86-64's mount, 165, is arm64's
++ * getrusage), and the filter never ran.
+  */
+ #ifndef _ASM_WASM_SECCOMP_H
+ #define _ASM_WASM_SECCOMP_H
+@@ -15,6 +19,12 @@
+ #define SECCOMP_ARCH_NATIVE_NAME	"aarch64"
+ 
+ #ifdef CONFIG_WASM_X86
++#include <asm/unistd_x86_64.h>
++
++#define SECCOMP_ARCH_COMPAT		AUDIT_ARCH_X86_64
++#define SECCOMP_ARCH_COMPAT_NR		__NR_x86_syscalls
++#define SECCOMP_ARCH_COMPAT_NAME	"x86_64"
++
+ /* x86 tasks: strict mode allows x86-64's numbers (x86_sys.c). */
+ extern const int x86_seccomp_mode1_syscalls[];
+ #define arch_seccomp_mode1_syscalls(native) \

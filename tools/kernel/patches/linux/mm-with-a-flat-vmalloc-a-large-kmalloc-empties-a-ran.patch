@@ -30,6 +30,12 @@ wait for a folio that the caller may hold locked. The block is a
 frozen compound page like the page allocator's and is charged to the
 memory cgroup like it, so kfree() frees it as any other.
 
+When a range may follow, the block from the free lists is charged to the
+memory cgroup here, not by the page allocator: that gives NULL when the
+charge fails, as when it has no block, and a range would be emptied for a
+block that the cgroup could not have either. A charge that fails ends the
+allocation.
+
 Not for __GFP_NORETRY, which is kvmalloc()'s first try and is followed
 by vmalloc(), not for a caller in a NOIO or NOFS scope, and not from
 reclaim itself. Only the failure of the free lists leads here: an
@@ -52,7 +58,7 @@ diff --git a/mm/slub.c b/mm/slub.c
  #include <linux/random.h>
  #include <linux/prandom.h>
  #include <kunit/test.h>
-@@ -5414,6 +5415,70 @@ unsigned int kmem_cache_sheaf_size(struct slab_sheaf *sheaf)
+@@ -5414,6 +5415,118 @@ unsigned int kmem_cache_sheaf_size(struct slab_sheaf *sheaf)
  {
  	return sheaf->size;
  }
@@ -120,41 +126,69 @@ diff --git a/mm/slub.c b/mm/slub.c
 +}
 +#endif
 +
++/*
++ * The block of a large kmalloc: frozen pages from the free lists or, where
++ * that may be, from a range that is emptied for it.
++ */
++static struct page *kmalloc_large_block(gfp_t flags, unsigned int order,
++					int node)
++{
++	bool empty_range = kmalloc_large_may_empty_range(flags, order);
++	gfp_t lists = flags;
++	struct page *page;
++
++	/*
++	 * The free lists first; their failure is none if a range is next. The
++	 * page allocator would charge the block to the memory cgroup and give
++	 * NULL when that fails, as when it has no block, and a range would be
++	 * emptied for a block that the cgroup could not have either. So the
++	 * block from the free lists is charged here, and a charge that fails
++	 * is the end.
++	 */
++	if (empty_range)
++		lists = (flags | __GFP_NOWARN) & ~__GFP_ACCOUNT;
++
++	if (node == NUMA_NO_NODE)
++		page = alloc_frozen_pages_noprof(lists, order);
++	else
++		page = __alloc_frozen_pages_noprof(lists, order, node, NULL,
++						   ALLOC_DEFAULT);
++
++	if (page) {
++		if (empty_range && memcg_kmem_online() &&
++		    (flags & __GFP_ACCOUNT) &&
++		    unlikely(__memcg_kmem_charge_page(page, flags, order))) {
++			free_frozen_pages(page, order);
++			return NULL;
++		}
++		return page;
++	}
++
++	if (!empty_range)
++		return NULL;
++	page = kmalloc_large_empty_range(flags, order, node);
++	if (!page)
++		warn_alloc(flags, NULL,
++			   "kmalloc: no block of order %u, free or in a range to empty",
++			   order);
++	return page;
++}
++
  /*
   * To avoid unnecessary overhead, we pass through large allocation requests
   * directly to the page allocator. We use __GFP_COMP, because we will need to
-@@ -5424,18 +5489,32 @@ static void *___kmalloc_large_node(size_t size, gfp_t flags, int node)
- 	struct page *page;
- 	void *ptr = NULL;
- 	unsigned int order = get_order(size);
-+	bool empty_range;
-+	gfp_t lists;
- 
- 	if (unlikely(flags & GFP_SLAB_BUG_MASK))
+@@ -5429,13 +5542,7 @@ static void *___kmalloc_large_node(size_t size, gfp_t flags, int node)
  		flags = kmalloc_fix_flags(flags);
  
  	flags |= __GFP_COMP;
- 
-+	/* the free lists first; their failure is none if a range is next */
-+	empty_range = kmalloc_large_may_empty_range(flags, order);
-+	lists = empty_range ? flags | __GFP_NOWARN : flags;
-+
- 	if (node == NUMA_NO_NODE)
+-
+-	if (node == NUMA_NO_NODE)
 -		page = alloc_frozen_pages_noprof(flags, order);
-+		page = alloc_frozen_pages_noprof(lists, order);
- 	else
+-	else
 -		page = __alloc_frozen_pages_noprof(flags, order, node, NULL,
-+		page = __alloc_frozen_pages_noprof(lists, order, node, NULL,
- 						   ALLOC_DEFAULT);
- 
-+	if (unlikely(!page) && empty_range) {
-+		page = kmalloc_large_empty_range(flags, order, node);
-+		if (!page)
-+			warn_alloc(flags, NULL,
-+				   "kmalloc: no block of order %u, free or in a range to empty",
-+				   order);
-+	}
-+
+-						   ALLOC_DEFAULT);
+-
++	page = kmalloc_large_block(flags, order, node);
  	if (page) {
  		ptr = page_address(page);
  		mod_lruvec_page_state(page, NR_SLAB_UNRECLAIMABLE_B,

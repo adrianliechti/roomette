@@ -30,15 +30,35 @@ if (!!(flags & 2) !== several) {
 if (several && fences(bytes) < 1000) {
     throw new Error(`a kernel for several CPUs with ${fences(bytes)} memory barriers`);
 }
+// The kernel imports what its hosts have, and nothing else. It is linked
+// with --import-undefined, so that a function that nothing defines is an
+// import, which no host has: the kernel would build and not start. The
+// imports are the memory; WASI's clocks, randomness, standard output and
+// error (the boot console and a panic's message), idle, yield and exit, the
+// command line and the initrd; and the Go host's, in module "roomette": the
+// guest CPUs (cpu_*, which the CPU adapter calls), task switching, a stack
+// trace and the registers of the virtio-mmio devices, the console's among
+// them; with several CPUs, those that count and start them. The kernel
+// has none of the drivers or transports that the port had for the
+// console, disks, Ethernet, a display, input, sound, sockets of its own,
+// shared memory or virtio (wasm_driver_*), no JIT of the port's CPU
+// (kw_host_jit_*), and takes no snapshots of itself, samples no tasks for
+// a profile and writes no filesystems back when the host says so
+// (wasm_snapshot*, wasm_prof*, wasm_sync*).
 const imports = WebAssembly.Module.imports(wasm);
-const cpus = several ? ["wasm_cpu_count", "wasm_cpu_start", "wasm_stack_drop", "wasm_init_flag"] : [];
-for (const name of ["cpu_run", "cpu_x64_run", "cpu_x64_isa_supported", "cpu_x64_set_isa", "cpu_x64_load_segment", "cpu_flush", "cpu_clear", "cpu_set_isa", ...cpus]) {
-    if (!imports.some(i => i.module === "roomette" && i.name === name && i.kind === "function")) {
-        throw new Error(`missing Go host import ${name}`);
-    }
+const wasi = ["args_get", "args_sizes_get", "clock_time_get", "fd_close", "fd_filestat_get", "fd_prestat_get",
+    "fd_read", "fd_write", "path_open", "poll_oneoff", "proc_exit", "random_get", "sched_yield"];
+const host = ["cpu_clear", "cpu_flush", "cpu_run", "cpu_set_isa", "cpu_x64_isa_supported", "cpu_x64_load_segment",
+    "cpu_x64_run", "cpu_x64_set_isa", "wasm_dump_stacktrace", "wasm_mmio_read", "wasm_mmio_write", "wasm_switch_to",
+    ...(several ? ["wasm_cpu_count", "wasm_cpu_start", "wasm_init_flag", "wasm_stack_drop"] : [])];
+const wanted = ["env.memory memory", ...wasi.map(n => `wasi_snapshot_preview1.${n} function`),
+    ...host.map(n => `roomette.${n} function`)];
+const have = imports.map(i => `${i.module}.${i.name} ${i.kind}`);
+const missing = wanted.filter(i => !have.includes(i)), unexpected = have.filter(i => !wanted.includes(i));
+if (missing.length || unexpected.length || have.length !== wanted.length) {
+    throw new Error(`kernel imports: missing ${missing.join(", ") || "none"}; unexpected ${unexpected.join(", ") || "none"}`);
 }
-if (imports.some(i => i.name.startsWith("kw_host_jit_")) ||
-    WebAssembly.Module.exports(wasm).some(e => e.name === "kw_debug_run_ref") ||
+if (WebAssembly.Module.exports(wasm).some(e => e.name === "kw_debug_run_ref") ||
     WebAssembly.Module.customSections(wasm, "unkernel.kernel.smp.kwpatch").length) {
     throw new Error("unexpected embedded emulator or code to patch per CPU");
 }
@@ -48,26 +68,6 @@ const expected = several
     : "_start crc32c kw_abi_version ret_from_fork wasm_host_irqs";
 if (exported !== expected) {
     throw new Error(`unexpected kernel exports: ${exported}`);
-}
-// The kernel's devices are the host's virtio-mmio devices, its console
-// among them: it reads and writes their registers through two imports, and
-// has none of the drivers or transports that the port had for the
-// console, disks, Ethernet, a display, input, sound, sockets of its own,
-// shared memory or virtio.
-for (const name of ["wasm_mmio_read", "wasm_mmio_write"]) {
-    if (!imports.some(i => i.module === "roomette" && i.name === name && i.kind === "function")) {
-        throw new Error(`missing Go host import ${name}`);
-    }
-}
-const unused = imports.find(i => /^wasm_driver_/.test(i.name));
-if (unused) {
-    throw new Error(`unexpected import ${unused.name}: the kernel has no such driver`);
-}
-// Nor does it take snapshots of itself, sample its tasks for a profile or
-// write its filesystems back when the host says so.
-const gone = imports.find(i => /^wasm_(snapshot|prof|sync)/.test(i.name));
-if (gone) {
-    throw new Error(`unexpected import ${gone.name}: the port has no such service`);
 }
 if (WebAssembly.Module.customSections(wasm, ".modinfo").length) {
     throw new Error("unstripped built-in module metadata in the boot image");

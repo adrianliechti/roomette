@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 14:25:49 +0100
+Subject: [PATCH] wasm: an x86-64 task's core dump has x86-64's NT_PRSTATUS
+
+arch/wasm runs x86-64 programs beside arm64 ones (CONFIG_WASM_X86), and
+a core dump has the notes of the dumping task's regsets, x86-64's for an
+x86-64 program. Its NT_PRSTATUS note was arm64's size all the same, 392
+bytes, which struct elf_prstatus has with arm64's 34 registers: x86-64's
+registers were in it, and pr_fpvalid 56 bytes past where x86-64 has it.
+gdb and readelf know x86-64's note by its size, 336 bytes, and found no
+registers in such a core.
+
+Now an x86-64 task's note is x86-64's, with pr_fpvalid after its 27
+registers, as x86-64 sizes its compat tasks' notes (PRSTATUS_SIZE and
+SET_PR_FPVALID).
+
+diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
+--- a/arch/wasm/include/asm/elf.h
++++ b/arch/wasm/include/asm/elf.h
+@@ -88,6 +88,28 @@ extern int arch_setup_additional_pages(struct linux_binprm *bprm,
+ /* Core dump notes come from the ptrace regsets (ptrace.c), as on arm64. */
+ #define CORE_DUMP_USE_REGSET
+ 
++#ifdef CONFIG_WASM_X86
++/*
++ * An x86-64 program's NT_PRSTATUS is x86-64's: its 27 registers (struct
++ * x86_user_regs_struct, x86_ptrace.c) in pr_reg and pr_fpvalid after them,
++ * 336 bytes, which is how gdb and readelf know the note. struct
++ * elf_prstatus has arm64's 34 registers, which hold the 27, as x86-64's
++ * compat_elf_prstatus holds i386's (asm/elfcore-compat.h there). A process
++ * is of one ISA, and the dump is made by one of its threads.
++ */
++#define X86_ELF_NGREG		27
++#define X86_PRSTATUS_FPVALID	(offsetof(struct elf_prstatus, pr_reg) + \
++				 X86_ELF_NGREG * sizeof(elf_greg_t))
++#define PRSTATUS_SIZE							\
++	(test_thread_flag(TIF_X86) ?					\
++	 ALIGN(X86_PRSTATUS_FPVALID + sizeof(int), sizeof(elf_greg_t)) :	\
++	 sizeof(struct elf_prstatus))
++#define SET_PR_FPVALID(S)						\
++	(*(test_thread_flag(TIF_X86) ?					\
++	   (int *)((char *)(S) + X86_PRSTATUS_FPVALID) :		\
++	   &(S)->pr_fpvalid) = 1)
++#endif
++
+ /* struct user_pt_regs: x0..x30, sp, pc, pstate (NZCV, DIT, EL0t). */
+ #define ELF_CORE_COPY_REGS(dest, regs)					\
+ do {									\

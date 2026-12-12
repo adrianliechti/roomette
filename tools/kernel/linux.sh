@@ -9,7 +9,9 @@ while IFS= read -r patch; do
         am --committer-date-is-author-date "/build/patches/linux/$patch"
 done < patches/linux/series
 
-# Linux allocates the register/CPU frames. The Go host owns the translation caches.
+# The contract between the kernel and the CPU adapter (cpu.c), which the
+# series does not carry: the kernel has it only from here. Linux allocates
+# the register/CPU frames. The Go host owns the translation caches.
 install -m 644 include/kw_emu.h "$src/arch/wasm/include/asm/kw_emu.h"
 mkdir -p "$wrap" "$real"
 for tool in clang llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-ranlib llvm-readelf llvm-strip; do

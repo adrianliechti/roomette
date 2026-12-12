@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 14:25:27 +0100
+Subject: [PATCH] wasm: an arm64 task's alignment fault has its address in the
+ signal frame
+
+An arm64 signal frame has the address of the last fault in
+uc_mcontext.fault_address, which the port keeps in regs->badaddr and set
+only at a page fault. An exclusive or ordered access that is not aligned
+(KW_EV_MISALIGNED) raised SIGBUS with the address in si_addr, but the
+frame had the address of whatever page fault came before, or 0. arm64
+sets it to the address of the access (do_alignment_fault()), and clears
+it for an alignment fault of the pc, an undefined instruction or a trap
+(arm64_notify_die()). The port now does the same; a breakpoint leaves it,
+as there.
+
+rt_sigreturn also printed the frame of a bad sigreturn uninitialized when
+the stack pointer was not aligned, the first check; the frame is the
+stack pointer from the start.
+
+diff --git a/arch/wasm/kernel/signal.c b/arch/wasm/kernel/signal.c
+--- a/arch/wasm/kernel/signal.c
++++ b/arch/wasm/kernel/signal.c
+@@ -190,7 +190,8 @@ static int restore_sigframe(struct pt_regs *regs,
+ SYSCALL_DEFINE0(rt_sigreturn)
+ {
+ 	struct pt_regs *regs = current_pt_regs();
+-	struct rt_sigframe __user *frame;
++	struct rt_sigframe __user *frame =
++		(struct rt_sigframe __user *)regs->user.sp;
+ 
+ 	/* Always make any pending restarted system calls return -EINTR */
+ 	current->restart_block.fn = do_no_restart_syscall;
+@@ -202,8 +203,6 @@ SYSCALL_DEFINE0(rt_sigreturn)
+ 	if (regs->user.sp & 15)
+ 		goto badframe;
+ 
+-	frame = (struct rt_sigframe __user *)regs->user.sp;
+-
+ 	if (!access_ok(frame, sizeof(*frame)))
+ 		goto badframe;
+ 
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -212,13 +212,22 @@ static void a64_user_mode_loop(struct pt_regs *regs)
+ 		case KW_EV_FAULT:
+ 			do_user_fault(regs, cpu->ev.addr, cpu->ev.access);
+ 			break;
++		/*
++		 * The signal frame's fault_address is regs->badaddr. As on
++		 * arm64, an alignment fault of a data access sets it to the
++		 * address (do_alignment_fault()), and one of the pc, an
++		 * undefined instruction or a trap clears it
++		 * (arm64_notify_die()); a breakpoint leaves it.
++		 */
+ 		case KW_EV_ILLEGAL:
++			regs->badaddr = 0;
+ 			do_user_trap(regs, SIGILL, ILL_ILLOPC, regs->user.pc);
+ 			break;
+ 		case KW_EV_BREAKPOINT:
+ 			do_user_trap(regs, SIGTRAP, TRAP_BRKPT, regs->user.pc);
+ 			break;
+ 		case KW_EV_MISALIGNED:
++			regs->badaddr = regs->user.pc & 3 ? 0 : cpu->ev.addr;
+ 			do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);
+ 			break;
+ 		case KW_EV_BUDGET:
+@@ -227,6 +236,7 @@ static void a64_user_mode_loop(struct pt_regs *regs)
+ 			cpu->budget = KW_SLICE;
+ 			break;
+ 		default:
++			regs->badaddr = 0;
+ 			do_user_trap(regs, SIGILL, ILL_ILLTRP, regs->user.pc);
+ 			break;
+ 		}

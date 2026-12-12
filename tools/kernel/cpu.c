@@ -116,9 +116,3 @@ void kw_host_reset(struct kw_cpu *cpu)
 	kw_clear_reservation(cpu);
 	kw_flush_tlb_all(cpu);
 }
-uint32_t kw_debug_last_stop(struct kw_cpu *cpu, uint64_t *block)
-{
-	(void)cpu;
-	*block = 0;
-	return 0;
-}

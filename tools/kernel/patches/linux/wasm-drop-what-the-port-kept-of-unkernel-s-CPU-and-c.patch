@@ -1,0 +1,906 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 14:29:02 +0100
+Subject: [PATCH] wasm: drop what the port kept of unkernel's CPU and console
+
+The port came from unkernel with a guest CPU of its own, kwemu, built
+with Zig, and Roomette's build links its own CPU adapter instead
+(tools/kernel/cpu.c, KWEMU=), which runs user code on the Go host's
+CPUs. What the port kept for kwemu is gone:
+
+- arch/wasm/include/asm/kw_emu.h, kwemu's contract (ABI 6, a 9 MiB
+  struct kw_cpu, its JIT's imports), which the build replaced with
+  Roomette's (tools/kernel/include/kw_emu.h, ABI 7) before every build.
+  The build installs that one; the tree has no other.
+- kwemu_stub.c, a CPU that ran nothing, for a build without KWEMU=, and
+  its kw_debug_last_stop(), which nothing declares. The kernel is linked
+  with --import-undefined, so that without the adapter its calls of the
+  CPU would be imports that no host has; such a build now stops at once
+  (archprepare).
+- KW_ATOMICS and KW_SHARED_MEMORY, the knobs of the time when the kernel
+  "stays UP": CONFIG_SMP alone has the kernel built with atomics and
+  linked against a shared memory, with the same flags.
+- KBUILD_DEFCONFIG, kw_defconfig, which the tree does not have; the build
+  installs its two configurations.
+- kw_host_call(), unused: it ran a function on CPU 0, where the host's
+  devices answered. They answer on every CPU now (virtio.c), which the
+  SMP comment says.
+- The note on kwemu's JIT imports (kw_host_jit_*), which the kernel does
+  not have (verify.mjs checks), and the comments that name Zig, kwemu's
+  sources and the build of unkernel's CPU.
+
+The console was hvc_wasm, on WASI's standard input and output, until
+virtio-console took over; wasi.h kept the events and flags of polling
+standard input, two error numbers and fd_prestat_dir_name, which nothing
+uses. They are gone.
+
+The retrigger of a host interrupt (irq.c) said that the CPU takes it once
+it enables interrupts, which is so with several CPUs; one CPU alone polls
+its word in the idle loop, on the way back to user mode and in
+cond_resched(), and takes it there. The comment says so.
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -3,12 +3,12 @@
+ menu "Wasm-specific options"
+ 
+ #
+-# Execution model (unkernel): the kernel is a single Wasm instance running
+-# on one host thread. Kernel tasks are separate Wasm stacks switched with JSPI
+-# (JavaScript Promise Integration). User mode is not Wasm: unmodified arm64
+-# (AArch64) Linux ELF programs run on a software CPU ("kwemu", see
+-# include/kw_emu.h in the unkernel repository) that walks the kernel's
+-# Sv48-format page tables.
++# Execution model: the kernel is a Wasm module, one instance per CPU, each on
++# a host thread of its own (SMP, below). Kernel tasks are separate Wasm
++# stacks, which the host switches (in a browser with JSPI, JavaScript
++# Promise Integration). User mode is not Wasm: unmodified arm64 and x86-64
++# Linux ELF programs run on the host's CPUs, through the CPU adapter
++# (KWEMU=, asm/kw_emu.h), which walk the kernel's Sv48-format page tables.
+ #
+ 
+ config WASM
+@@ -55,20 +55,20 @@ config MMU
+ 	def_bool y
+ 
+ # One instance of the kernel module per CPU, each on its own host thread
+-# (a worker), all on one shared memory (KW_SHARED_MEMORY in the arch
+-# Makefile). A task's wasm stack lives in the thread that started it, so
+-# a task stays on that CPU (ARCH_TASKS_STAY_ON_CPU) except where it can
+-# start again on a fresh stack: a user task on its way to user mode, a
+-# kthread at a restart point. Interrupts and IPIs are bits in a word per CPU,
+-# polled at user slice ends, in idle, when interrupts are enabled and in
+-# cpu_relax(). Host devices stay on CPU 0.
++# (a worker), all on one shared memory (the arch Makefile). A task's wasm
++# stack lives in the thread that started it, so a task stays on that CPU
++# (ARCH_TASKS_STAY_ON_CPU) except where it can start again on a fresh
++# stack: a user task on its way to user mode, a kthread at a restart point.
++# Interrupts and IPIs are bits in a word per CPU, polled at user slice ends,
++# in idle, when interrupts are enabled and in cpu_relax(). The host's
++# devices answer on every CPU and interrupt the one that notified them
++# (virtio.c).
+ config SMP
+ 	bool "Symmetric multi-processing (experimental)"
+ 	help
+ 	  Build a kernel that runs on as many CPUs as the host offers
+ 	  (wasm_cpu_count(), at most NR_CPUS). Needs a host that starts one
+-	  worker per CPU and kwemu built with atomics
+-	  (zig build -Dkwemu-atomics=true).
++	  worker per CPU, and the CPU adapter (KWEMU=) built with atomics.
+ 
+ config WASM_X86
+ 	bool "x86-64 user space beside arm64"
+@@ -76,8 +76,8 @@ config WASM_X86
+ 	# sigaltstack()'s least stack is the task's ABI's (asm/signal.h).
+ 	select DYNAMIC_SIGFRAME
+ 	help
+-	  Run x86-64 Linux ELF programs too, on kwemu's x86 front end
+-	  (kw_x64_run in include/kw_emu.h): each task runs arm64 or x86-64
++	  Run x86-64 Linux ELF programs too, on the host's x86-64 CPU
++	  (kw_x64_run in asm/kw_emu.h): each task runs arm64 or x86-64
+ 	  code, picked at exec from the ELF header's e_machine. x86 tasks
+ 	  get the x86-64 syscall table, signal frames and registers;
+ 	  arm64 tasks are unchanged.
+diff --git a/arch/wasm/Makefile b/arch/wasm/Makefile
+--- a/arch/wasm/Makefile
++++ b/arch/wasm/Makefile
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+-KBUILD_DEFCONFIG := kw_defconfig
++# The tree has no configuration of its own: Roomette's build
++# (tools/kernel/linux.sh) installs its two as
++# arch/wasm/configs/roomette_{smp,up}_defconfig.
+ 
+ # User mode is arm64.
+ UTS_MACHINE := aarch64
+@@ -10,23 +12,14 @@ KCFLAGS += -march=wasm64
+ KAFLAGS += -march=wasm64
+ KBUILD_LDFLAGS += -mwasm64
+ 
+-# An SMP kernel (CONFIG_SMP) always links against a shared memory.
++# A kernel for several CPUs (CONFIG_SMP) is built with the wasm atomics
++# feature, so that the __atomic_* builtins behind atomic.h, cmpxchg.h and
++# barrier.h are atomic instructions, and vmlinux is linked against a shared
++# imported memory: every data segment is passive, and __wasm_init_memory
++# (the start function) initialises them once. The CPU adapter (KWEMU=,
++# below) is built with atomics too.
+ ifeq ($(CONFIG_SMP),y)
+-KW_SHARED_MEMORY := 1
+-endif
+-
+-# Experimental (SMP groundwork; the kernel stays UP): KW_ATOMICS=1 builds
+-# with the wasm atomics feature, so the __atomic_* builtins behind
+-# atomic.h, cmpxchg.h and barrier.h become real atomic instructions.
+-# KW_SHARED_MEMORY=1 (implies KW_ATOMICS=1) also links vmlinux against a
+-# shared imported memory: every data segment becomes passive and
+-# __wasm_init_memory (the start function) initialises them once. kwemu
+-# (KWEMU=) must be built with atomics too (zig build -Dkwemu-atomics=true).
+-ifeq ($(KW_SHARED_MEMORY),1)
+-KW_ATOMICS := 1
+ LDFLAGS_vmlinux += --shared-memory
+-endif
+-ifeq ($(KW_ATOMICS),1)
+ KCFLAGS += -matomics -mbulk-memory
+ KAFLAGS += -matomics -mbulk-memory
+ endif
+@@ -36,16 +29,23 @@ core-y += arch/wasm/mm/
+ core-y += arch/wasm/vdso/
+ libs-y += arch/wasm/lib/
+ 
+-# Prebuilt guest CPU emulator (wasm64 static library or relocatable object
+-# from unkernel's `zig build`: zig-out/lib/libkwemu.a or kwemu.o).
+-ifneq ($(KWEMU),)
++# The guest CPUs: KWEMU= names the library of Roomette's CPU adapter
++# (tools/kernel/cpu.c, built as libcpu.a), through which the Go host runs
++# user code, to the contract of asm/kw_emu.h, which the build installs from
++# tools/kernel/include. The kernel is linked with --import-undefined, so
++# that without the library its calls would be imports that no host has:
++# the build stops instead.
+ libs-y += $(KWEMU)
+-endif
++
++archprepare: kwemu
++PHONY += kwemu
++kwemu:
++	$(if $(KWEMU),,$(error KWEMU= must name the CPU adapter's library, libcpu.a of tools/kernel/cpu.c))
+ 
+ # The x86-64 syscall table's headers (kernel/syscalls/Makefile).
+ archheaders:
+ 	$(Q)$(MAKE) $(build)=arch/wasm/kernel/syscalls all
+ 
+ define archhelp
+-	echo  '* vmlinux        - Standard Wasm kernel (KWEMU=/path/libkwemu.a)'
++	echo  '* vmlinux        - Standard Wasm kernel (KWEMU=: the CPU adapter, libcpu.a)'
+ endef
+diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
+deleted file mode 100644
+--- a/arch/wasm/include/asm/kw_emu.h
++++ /dev/null
+@@ -1,434 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-or-later */
+-/*
+- * Contract between the wasm Linux kernel (arch side) and the guest CPU
+- * emulator ("kwemu", Zig, src/a64 on top of the MMU in src/emu). The
+- * emulator is a freestanding library with no allocator and no global
+- * mutable state: everything lives in the kernel-owned struct kw_cpu, and
+- * guest registers in a kernel-owned struct kw_regs (normally inside the
+- * task's pt_regs).
+- *
+- * Guest ISAs: AArch64 (struct kw_regs, kw_run and the functions without
+- * an x64 in their name) and, in a build with the x86 front end (src/x64),
+- * x86-64 and i386 (struct kw_x64_regs, kw_x64_run; "x86 user mode",
+- * below). One struct kw_cpu runs either: the kernel picks the entry point
+- * per task, and blocks of the two ISAs never share a cache entry.
+- *
+- * AArch64: A64 instruction set, ARMv8.0-A user mode (EL0),
+- * little-endian, with FP and AdvSIMD. The crypto extensions, LSE atomics,
+- * SHA-512, SHA-3, the later user features up to ARMv8.6-A's BF16 and
+- * ARMv8.7-A's AFP, and SVE with 128-bit vectors (KW_ISA_*, below) are
+- * optional, enabled only when this build implements them. No SVE2, SME,
+- * MTE, BTI or SSBS: the BTI encodings in the hint space run as NOPs, and
+- * so do the PAC ones while KW_ISA_PAUTH is off.
+- * .agents/a64.md lists which instructions are implemented; every other
+- * encoding raises KW_EV_ILLEGAL.
+- *
+- * Memory model: kernel and emulator share one wasm64 linear memory. A
+- * "physical address" is a linear-memory address minus cpu->phys_base.
+- * The emulator walks the kernel's user page tables itself, like hardware:
+- * the kernel writes PTEs and calls the flush hooks below.
+- *
+- * Page-table format (the RISC-V Sv48 layout, independent of the guest ISA:
+- * 4 KiB pages, 4 levels, 512 entries per level, 8-byte little-endian PTEs;
+- * user virtual addresses below 2^48, all four levels' index bits, with no
+- * sign-extended upper half):
+- *   bit 0 V, 1 R, 2 W, 3 X, 4 U, 5 G, 6 A, 7 D, bits 8-9 software,
+- *   bits 10..53 PPN (physical address >> 12).
+- * A valid PTE with R=W=X=0 points to the next level. Leaves are only
+- * honoured at the last level (no huge pages). User access needs U=1.
+- * The emulator never writes PTEs: an access with A=0, or a store with
+- * D=0, raises KW_EV_FAULT so the kernel can set the bits.
+- *
+- * Decoded-code cache: kw_run decodes guest code into blocks of up
+- * to 64 instructions inside one page (src/a64/tier.zig) and keeps them in
+- * struct kw_cpu, keyed by virtual pc and trusted only under the exec-TLB
+- * fill they were checked against. Every flush below (kw_flush_tlb_range()
+- * of a page that maps the code, kw_flush_tlb_all(), kw_set_pgd()) makes
+- * each block be checked again (same physical page, same instruction
+- * words) before it runs; kw_set_isa() and kw_host_reset() drop them all.
+- * So:
+- *  - Stores by this CPU's guest code into decoded code are tracked exactly
+- *    and take effect at the next instruction (self-modifying code needs no
+- *    flush), including stores through another virtual alias of the page.
+- *  - Code the kernel writes (or another CPU's guest writes) is seen after
+- *    a flush of a page that maps it on this CPU, or after IC IVAU of the
+- *    line by any guest on any CPU (+ ISB), as on hardware with
+- *    CTR_EL0.DIC = IDC = 0. A kernel that rewrites code in place must
+- *    therefore flush the page (it already must when it changes a mapping).
+- *  - Several CPUs: IC IVAU on one CPU is seen by every other CPU at its
+- *    next decoded-block boundary (at most 64 instructions later) or kw_run
+- *    entry, through a code epoch in kwemu's static data; no kernel action
+- *    is needed.
+- * Decoded blocks hold no state the kernel must save: a task's registers
+- * are in struct kw_regs whenever kw_run returns.
+- *
+- * Several CPUs: an SMP kernel gives each CPU its own struct
+- * kw_cpu, used only by that CPU's thread, on one shared memory. kwemu
+- * built with wasm atomics (zig build -Dkwemu-atomics) makes barriers (DMB,
+- * DSB) full barriers, exclusives and LSE atomics atomic, and IC IVAU
+- * visible to every CPU (above); without atomics everything assumes one CPU.
+- *
+- * jit_busy / flush_all: the window in which a CPU compiles JIT code and
+- * another CPU may skip waiting for its TLB flush. kwemu sets jit_busy while
+- * it compiles (with the JIT built in), a window in which it reads no guest
+- * memory or page table; a CPU that finds it set may set flush_all instead
+- * of waiting for this CPU's TLB flush, and kwemu then flushes its whole TLB
+- * when the compile ends, before it runs guest code again.
+- */
+-#ifndef KW_EMU_H
+-#define KW_EMU_H
+-
+-#ifdef __KERNEL__
+-#include <linux/types.h>
+-#else
+-#include <stdint.h>
+-#endif
+-
+-#ifdef __cplusplus
+-extern "C" {
+-#endif
+-
+-#define KW_ABI_VERSION 6
+-
+-/*
+- * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
+- * at 0, sp 248, pc 256, nzcv 264, fpcr 268, fpsr 272, pstate 276,
+- * tpidr_el0 280, the 32 128-bit V registers at 288 (16-byte aligned;
+- * each is two little-endian 64-bit halves, low half first, i.e. the memory
+- * image of a little-endian __uint128_t), SVE's P0..P15 at 800 and FFR at
+- * 832. Register number 31 is SP or XZR depending on the instruction, as in
+- * the architecture; there is no x[31]. With KW_ISA_SVE the Z registers are
+- * the V registers, and a predicate has a bit for each byte of one, the
+- * lowest for byte 0: v, p and ffr are laid out as SVE's registers are in
+- * a signal frame (SVE_SIG_REGS_OFFSET on) and in NT_ARM_SVE.
+- */
+-struct kw_regs {
+-	uint64_t x[31];
+-	uint64_t sp;       /* SP_EL0 */
+-	uint64_t pc;
+-	uint32_t nzcv;     /* PSTATE.{N,Z,C,V} in bits 31..28 (as MRS NZCV
+-			      reads them); the other bits are zero */
+-	uint32_t fpcr;     /* FPCR as MSR/MRS see it */
+-	uint32_t fpsr;     /* FPSR (cumulative exception flags, QC) */
+-	uint32_t pstate;   /* the other PSTATE bits EL0 changes, where
+-			      SPSR_EL1 and MRS keep them: DIT in bit 24
+-			      (KW_ISA_DIT); the other bits are zero */
+-	uint64_t tpidr_el0;
+-	uint64_t v[32][2] __attribute__((aligned(16)));
+-	uint16_t p[16];
+-	uint16_t ffr;
+-} __attribute__((aligned(16)));
+-
+-enum kw_event_kind {
+-	KW_EV_BUDGET = 0,      /* instruction budget used up (timer tick point) */
+-	KW_EV_SYSCALL = 1,     /* SVC #imm (any imm); pc already past it; the
+-				  number is in x8, the arguments in x0..x5 */
+-	KW_EV_FAULT = 2,       /* page fault; pc at the faulting instruction */
+-	KW_EV_ILLEGAL = 3,     /* unallocated or unimplemented encoding, UDF,
+-				  HLT, HVC, SMC, a system register EL0 may not
+-				  access; pc at it, ev.insn = the raw word */
+-	KW_EV_BREAKPOINT = 4,  /* BRK #imm; pc at it, ev.insn = the raw word */
+-	KW_EV_MISALIGNED = 5,  /* pc not 4-byte aligned (ev.addr = pc), or an
+-				  exclusive or acquire/release access that is
+-				  not naturally aligned (ev.addr = the
+-				  address); pc at the instruction */
+-	KW_EV_INTERRUPT = 6,   /* *cpu->irq_pending became non-zero */
+-	KW_EV_FPE = 7,         /* x86 only: #DE, #MF or #XM (KW_FPE_*) */
+-	KW_EV_GPF = 8,         /* x86 only: #GP and the other protection
+-				  exceptions (x86 user mode, below) */
+-	KW_EV_ENTROPY = 9,     /* x86 only: RDRAND/RDSEED wants a random u64
+-				  (kw_x64_complete_entropy) */
+-};
+-
+-enum kw_access {
+-	KW_ACCESS_READ = 0,
+-	KW_ACCESS_WRITE = 1,
+-	KW_ACCESS_EXEC = 2,
+-};
+-
+-struct kw_event {
+-	uint32_t kind;    /* enum kw_event_kind */
+-	uint32_t access;  /* enum kw_access, for KW_EV_FAULT */
+-	uint64_t addr;    /* faulting guest virtual address (FAULT: any byte of
+-			     the faulting page; MISALIGNED: the address;
+-			     ILLEGAL/BREAKPOINT: the pc) */
+-	uint64_t insn;    /* raw instruction, for KW_EV_ILLEGAL and
+-			     KW_EV_BREAKPOINT */
+-};
+-
+-/*
+- * Bytes the kernel must reserve for a struct kw_cpu (8-byte aligned): TLBs,
+- * the decoded-block cache and its op arena, JIT bookkeeping.
+- */
+-#define KW_CPU_SIZE (9 * 1024 * 1024)
+-
+-/*
+- * Only the leading fields are public. The rest of the KW_CPU_SIZE bytes
+- * (TLBs, exclusive monitor, caches) belong to the emulator.
+- */
+-struct kw_cpu {
+-	uint64_t phys_base;            /* linear address of physical address 0 */
+-	uint64_t pgd;                  /* physical address of the root table */
+-	const volatile uint32_t *irq_pending; /* polled at least every 64
+-						 instructions; may be NULL */
+-	uint64_t budget;               /* instructions kw_run may execute */
+-	uint64_t icount;               /* total instructions executed (stats) */
+-	struct kw_event ev;            /* details of the last event */
+-	/* see "jit_busy / flush_all" above */
+-	uint32_t jit_busy;             /* written by kwemu only */
+-	uint32_t flush_all;            /* set by other CPUs, cleared by kwemu */
+-};
+-
+-/* Zero and initialise the whole KW_CPU_SIZE block. */
+-void kw_cpu_init(struct kw_cpu *cpu);
+-
+-/*
+- * Run guest code from regs until an event. Returns enum kw_event_kind and
+- * fills cpu->ev. Never blocks, never re-enters the kernel.
+- * cpu->budget is decremented per retired instruction (SVC retires;
+- * faulting/illegal instructions do not) and cpu->icount advanced by the
+- * same amount; KW_EV_BUDGET when it reaches exactly 0 (returns at once if
+- * 0 on entry). *irq_pending is checked on entry and at the end of every
+- * decoded block, which is at least every 64 instructions and at every
+- * taken branch out of a block (a branch the decoder followed
+- * inside a page is not a check point). Every event leaves regs (incl. pc)
+- * exactly at an instruction boundary. Data accesses may be unaligned
+- * (SCTLR_EL1.A = 0); SP alignment is not checked.
+- */
+-uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs);
+-
+-/* Switch address space: sets cpu->pgd, drops the TLB and the exclusive monitor. */
+-void kw_set_pgd(struct kw_cpu *cpu, uint64_t pgd);
+-
+-/*
+- * Switch address space without dropping what the host keeps of others:
+- * with keep, also what it kept of the one at pgd, which the kernel did not
+- * change since this CPU last had it. Clears the exclusive monitor.
+- */
+-void kw_switch_pgd(struct kw_cpu *cpu, uint64_t pgd, int keep);
+-
+-void kw_flush_tlb_all(struct kw_cpu *cpu);	/* of every address space */
+-void kw_flush_tlb_mm(struct kw_cpu *cpu);	/* all of cpu->pgd's */
+-void kw_flush_tlb_range(struct kw_cpu *cpu, uint64_t start, uint64_t end);
+-
+-/*
+- * Clear the exclusive monitor (LDXR/STXR; call on every context switch /
+- * trap return, as exception entry and return clear it on hardware).
+- */
+-void kw_clear_reservation(struct kw_cpu *cpu);
+-
+-uint32_t kw_abi_version(void);
+-
+-/*
+- * Optional ISA features beyond ARMv8.0-A with FP and AdvSIMD, one bit each
+- * (they map to the AT_HWCAP and AT_HWCAP2 bits the kernel reports). Bits
+- * 24, 25, 28, 29 and 31..63 are reserved. An instruction of a feature that
+- * is not implemented, or not enabled, raises KW_EV_ILLEGAL like any other
+- * unknown encoding, and the ID registers MRS reads describe the enabled
+- * set. A feature that needs another is only enabled together with it: the
+- * kernel never asks for it alone, and kw_set_isa may drop it.
+- * kw_isa_supported() says which ones this build implements.
+- */
+-#define KW_ISA_AES	(1ULL << 0)	/* AESE, AESD, AESMC, AESIMC (HWCAP_AES) */
+-#define KW_ISA_PMULL	(1ULL << 1)	/* PMULL/PMULL2 with 64-bit elements (HWCAP_PMULL);
+-					   needs KW_ISA_AES */
+-#define KW_ISA_SHA1	(1ULL << 2)	/* SHA1C, SHA1P, SHA1M, SHA1H, SHA1SU0/1 (HWCAP_SHA1) */
+-#define KW_ISA_SHA2	(1ULL << 3)	/* SHA256H, SHA256H2, SHA256SU0/1 (HWCAP_SHA2) */
+-#define KW_ISA_CRC32	(1ULL << 4)	/* CRC32B/H/W/X, CRC32CB/H/W/X (HWCAP_CRC32) */
+-#define KW_ISA_LSE	(1ULL << 5)	/* LSE atomics: CAS, CASP, SWP, LDADD, LDCLR,
+-					   LDEOR, LDSET, LD{S,U}{MAX,MIN} (HWCAP_ATOMICS) */
+-#define KW_ISA_SHA512	(1ULL << 6)	/* SHA512H, SHA512H2, SHA512SU0/1 (HWCAP_SHA512);
+-					   needs KW_ISA_SHA2: kw_set_isa drops it without */
+-#define KW_ISA_SHA3	(1ULL << 7)	/* EOR3, BCAX, RAX1, XAR (HWCAP_SHA3) */
+-#define KW_ISA_RDM	(1ULL << 8)	/* SQRDMLAH, SQRDMLSH (HWCAP_ASIMDRDM) */
+-#define KW_ISA_FP16	(1ULL << 9)	/* half-precision FP and AdvSIMD arithmetic,
+-					   FPCR.FZ16 (HWCAP_FPHP, HWCAP_ASIMDHP) */
+-#define KW_ISA_DOTPROD	(1ULL << 10)	/* SDOT, UDOT (HWCAP_ASIMDDP) */
+-#define KW_ISA_FHM	(1ULL << 11)	/* FMLAL, FMLAL2, FMLSL, FMLSL2 (HWCAP_ASIMDFHM);
+-					   needs KW_ISA_FP16 */
+-#define KW_ISA_JSCVT	(1ULL << 12)	/* FJCVTZS (HWCAP_JSCVT) */
+-#define KW_ISA_FCMA	(1ULL << 13)	/* FCMLA, FCADD (HWCAP_FCMA) */
+-#define KW_ISA_LRCPC	(1ULL << 14)	/* LDAPR, LDAPRB, LDAPRH (HWCAP_LRCPC) */
+-#define KW_ISA_LRCPC2	(1ULL << 15)	/* LDAPUR*, STLUR* (HWCAP_ILRCPC);
+-					   needs KW_ISA_LRCPC */
+-#define KW_ISA_DPB	(1ULL << 16)	/* DC CVAP (HWCAP_DCPOP) */
+-#define KW_ISA_DPB2	(1ULL << 17)	/* DC CVADP (HWCAP2_DCPODP); needs KW_ISA_DPB */
+-#define KW_ISA_FLAGM	(1ULL << 18)	/* CFINV, RMIF, SETF8, SETF16 (HWCAP_FLAGM) */
+-#define KW_ISA_FLAGM2	(1ULL << 19)	/* AXFLAG, XAFLAG (HWCAP2_FLAGM2);
+-					   needs KW_ISA_FLAGM */
+-#define KW_ISA_FRINTTS	(1ULL << 20)	/* FRINT32Z, FRINT32X, FRINT64Z, FRINT64X
+-					   (HWCAP2_FRINT) */
+-#define KW_ISA_LSE2	(1ULL << 21)	/* single-copy atomicity of aligned 16-byte
+-					   LDP/STP and of unaligned accesses within
+-					   16 bytes (HWCAP_USCAT) */
+-#define KW_ISA_DIT	(1ULL << 22)	/* PSTATE.DIT: MSR/MRS DIT, kept in struct
+-					   kw_regs pstate (HWCAP_DIT) */
+-#define KW_ISA_SB	(1ULL << 23)	/* SB (HWCAP_SB) */
+-/* Bit 24 (SSBS) and bit 25 (BTI) are reserved. */
+-#define KW_ISA_PAUTH	(1ULL << 26)	/* PAC*, AUT*, XPAC*, PACGA, BRA*, BLRA*,
+-					   RETA*, LDRA* and the hint-space forms, with
+-					   an IMPLEMENTATION DEFINED algorithm whose
+-					   PAC is 0, and no keys (HWCAP_PACA, HWCAP_PACG) */
+-#define KW_ISA_BF16	(1ULL << 27)	/* BFCVT, BFCVTN/N2, BFDOT, BFMLALB/T, BFMMLA
+-					   (HWCAP2_BF16) */
+-/* Bit 28 (I8MM) and bit 29 (ECV) are reserved. */
+-#define KW_ISA_AFP	(1ULL << 30)	/* FPCR.FIZ, AH and NEP: alternate FP behaviour
+-					   (HWCAP2_AFP) */
+-#define KW_ISA_SVE	(1ULL << 31)	/* SVE with 128-bit vectors, its P0..P15 and
+-					   FFR in struct kw_regs (HWCAP_SVE), and
+-					   with KW_ISA_BF16 its BF16 forms
+-					   (HWCAP2_SVEBF16); needs KW_ISA_FP16 */
+-/* Bits 32..63 are reserved. */
+-
+-/* The KW_ISA_* features this kwemu build implements. */
+-uint64_t kw_isa_supported(void);
+-
+-/*
+- * Enable the features in `isa` that are implemented (isa &
+- * kw_isa_supported()) and disable all others; returns the enabled set.
+- * kw_cpu_init enables every implemented feature. Call it once at boot,
+- * after kw_cpu_init and before the first kw_run. The kernel advertises
+- * exactly the returned set to user space (AT_HWCAP, AT_HWCAP2).
+- */
+-uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
+-
+-/*
+- * The host changed under a live struct kw_cpu: the kernel's memory was
+- * restored into a new module instance (a snapshot). Drop everything that
+- * belongs to the old instance (compiled code, if a JIT is built in) and
+- * all decoded code. Call it before the first kw_run on the new instance.
+- */
+-void kw_host_reset(struct kw_cpu *cpu);
+-
+-/*
+- * x86 user mode (x86-64 and i386 user mode on the same struct kw_cpu, the
+- * same page tables and the same block cache; src/x64). kw_x64_isa_supported()
+- * is 0 in a build without it, and the kernel then runs no x86 task.
+- */
+-struct kw_x64_st {
+-	uint64_t sig;
+-	uint16_t exp;
+-	uint16_t _pad[3];
+-};
+-
+-struct kw_x64_regs {
+-	uint64_t gpr[16];
+-	uint64_t rip;
+-	uint64_t rflags;
+-	uint64_t orig_rax;
+-	uint64_t fs_base;
+-	uint64_t gs_base;
+-	uint16_t cs;
+-	uint16_t ss;
+-	uint16_t ds;
+-	uint16_t es;
+-	uint16_t fs;
+-	uint16_t gs;
+-	uint32_t is_compat;
+-	uint32_t tls_base[3];
+-	uint32_t tls_limit[3];
+-	uint32_t tls_flags[3];
+-	/* Hidden segment caches: bases ES/CS/SS/DS; limits/rights ES..GS. */
+-	uint32_t seg_base[4];
+-	uint32_t seg_limit[6];
+-	uint32_t seg_attr[6];
+-	uint32_t mxcsr;
+-	uint64_t xcr0;
+-	uint16_t fpu_cw;
+-	uint16_t fpu_sw;
+-	uint16_t fpu_tw;
+-	uint16_t fpu_fop;
+-	uint64_t fpu_rip;
+-	uint64_t fpu_rdp;
+-	struct kw_x64_st st[8];
+-	/* ZMM0-31; XMMn and YMMn are the low 16 and 32 bytes of ZMMn. */
+-	uint64_t zmm[32][8] __attribute__((aligned(64)));
+-	/* The opmask registers k0-k7 of AVX-512. */
+-	uint64_t k[8];
+-	/* MOV/POP SS and LSS inhibit interrupts/debug traps until the next instruction. */
+-	uint64_t interrupt_shadow;
+-	uint64_t _debug_pad[7];
+-} __attribute__((aligned(64)));
+-
+-/* x86 KW_EV_SYSCALL: ev.insn is how it was entered. */
+-#define KW_SYSCALL_64       0
+-#define KW_SYSCALL_INT80    1
+-#define KW_SYSCALL_SYSENTER 2
+-#define KW_SYSCALL_COMPAT   3
+-
+-#define KW_FPE_INTDIV 1
+-#define KW_FPE_INTOVF 2
+-#define KW_FPE_FLT    3
+-/* Floating-point event.insn[31:0] uses Linux FPE_FLT* codes 3 through 8.
+- * Bits 39:32 select #MF=16 or #XM=19 (zero keeps the legacy #XM default). */
+-
+-/* KW_EV_ENTROPY retires RDRAND/RDSEED and advances RIP. Before running the
+- * CPU again, obtain a fresh cryptographic random u64 and complete the event.
+- * On entropy-source failure pass success=0; the instruction returns CF=0 and
+- * a zero destination. The emulator retains no pseudo-random generator state.
+- */
+-
+-/* GPF also carries other protection exceptions: insn[39:32] is the
+- * vector (zero means #GP=13), insn[31:0] the error code. Bit 63 marks a
+- * retired trap (e.g. INTO); otherwise RIP remains on the faulting instruction.
+- * BREAKPOINT is a retired INT1/INT3: RIP points after all prefixes and
+- * the instruction; insn is its opcode (F1, CC or CD). */
+-
+-uint32_t kw_x64_run(struct kw_cpu *cpu, struct kw_x64_regs *regs);
+-void kw_x64_complete_entropy(struct kw_cpu *cpu, struct kw_x64_regs *regs,
+-			     uint64_t value, uint32_t success);
+-/* Load ES=0, CS=1, SS=2, DS=3, FS=4 or GS=5; return 0 or vector/error. */
+-uint64_t kw_x64_load_segment(struct kw_x64_regs *regs, uint32_t segment, uint32_t selector);
+-
+-#define KW_X64_ISA_SSE3      (1ULL << 0)
+-#define KW_X64_ISA_PCLMULQDQ (1ULL << 1)
+-#define KW_X64_ISA_SSSE3     (1ULL << 2)
+-#define KW_X64_ISA_FMA       (1ULL << 3)
+-#define KW_X64_ISA_CX16      (1ULL << 4)
+-#define KW_X64_ISA_SSE4_1    (1ULL << 5)
+-#define KW_X64_ISA_SSE4_2    (1ULL << 6)
+-#define KW_X64_ISA_MOVBE     (1ULL << 7)
+-#define KW_X64_ISA_POPCNT    (1ULL << 8)
+-#define KW_X64_ISA_AES       (1ULL << 9)
+-#define KW_X64_ISA_XSAVE     (1ULL << 10)
+-#define KW_X64_ISA_AVX       (1ULL << 11)
+-#define KW_X64_ISA_F16C      (1ULL << 12)
+-#define KW_X64_ISA_RDRAND    (1ULL << 13)
+-#define KW_X64_ISA_BMI1      (1ULL << 14)
+-#define KW_X64_ISA_AVX2      (1ULL << 15)
+-#define KW_X64_ISA_BMI2      (1ULL << 16)
+-#define KW_X64_ISA_RDSEED    (1ULL << 17)
+-#define KW_X64_ISA_SHA       (1ULL << 18)
+-#define KW_X64_ISA_LZCNT     (1ULL << 19)
+-#define KW_X64_ISA_LAHF_LM   (1ULL << 20)
+-#define KW_X64_ISA_XSAVEOPT  (1ULL << 21)
+-#define KW_X64_ISA_XSAVEC    (1ULL << 22)
+-#define KW_X64_ISA_FSGSBASE  (1ULL << 23)
+-#define KW_X64_ISA_IA32      (1ULL << 24)
+-#define KW_X64_ISA_AVX512F   (1ULL << 25)
+-#define KW_X64_ISA_AVX512DQ  (1ULL << 26)
+-#define KW_X64_ISA_AVX512CD  (1ULL << 27)
+-#define KW_X64_ISA_AVX512BW  (1ULL << 28)
+-#define KW_X64_ISA_AVX512VL  (1ULL << 29)
+-
+-/* The KW_X64_ISA_* features this build implements (0: no x86 front end),
+- * and their enabled set, as kw_isa_supported() and kw_set_isa() for A64. */
+-uint64_t kw_x64_isa_supported(void);
+-uint64_t kw_x64_set_isa(struct kw_cpu *cpu, uint64_t isa);
+-
+-/*
+- * Optional JIT tier (-Dkwemu-jit; not part of the ABI version): hot decoded
+- * blocks are compiled to wasm (src/a64/jit on the ISA-neutral core in
+- * src/emu/jitcore.zig). A library built with it imports these from wasm
+- * module "roomette" (see src/emu/jitcore.zig for their contract):
+- *   uint32_t kw_host_jit_caps(void);
+- *   int32_t kw_host_jit_compile(const uint8_t *module, size_t len, uint32_t slot,
+- *                               uint32_t flags);
+- *   void kw_host_jit_free(uint32_t slot);
+- */
+-
+-#ifdef __cplusplus
+-}
+-#endif
+-
+-#endif /* KW_EMU_H */
+diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
+--- a/arch/wasm/include/asm/ptrace.h
++++ b/arch/wasm/include/asm/ptrace.h
+@@ -50,9 +50,9 @@ struct pt_regs {
+ #define NO_SYSCALL		(-1)
+ 
+ /*
+- * The FPCR and FPSR bits kwemu keeps (src/a64/common.zig, FPCR_MASK,
+- * FPSR_MASK), and the FPCR bits it keeps with KW_ISA_AFP: NEP, AH and FIZ
+- * (hwcap.h's kw_fpcr_bits is the set the task has).
++ * The FPCR and FPSR bits the host's CPU keeps (fpcrMask and FpsrMask of
++ * the Go host's internal/a64), and the FPCR bits it keeps with KW_ISA_AFP:
++ * NEP, AH and FIZ (hwcap.h's kw_fpcr_bits is the set the task has).
+  */
+ #define KW_FPCR_MASK	((1U << 26) | (1U << 25) | (1U << 24) | (3U << 22) | (1U << 19))
+ #define KW_FPCR_AFP	((1U << 2) | (1U << 1) | (1U << 0))
+diff --git a/arch/wasm/include/asm/wasi.h b/arch/wasm/include/asm/wasi.h
+--- a/arch/wasm/include/asm/wasi.h
++++ b/arch/wasm/include/asm/wasi.h
+@@ -24,23 +24,15 @@
+ 	__attribute__((import_module("wasi_snapshot_preview1"), import_name(#name)))
+ 
+ /* errno */
+-#define WASI_ESUCCESS		0
+-#define WASI_EAGAIN		6
+ #define WASI_EBADF		8
+-#define WASI_EINVAL		28
+ #define WASI_ENOENT		44
+ 
+ /* clockid */
+ #define WASI_CLOCK_REALTIME	0
+ #define WASI_CLOCK_MONOTONIC	1
+ 
+-/* eventtype (subscription tag / event type) */
++/* eventtype (subscription tag / event type): the kernel waits for a clock */
+ #define WASI_EVENTTYPE_CLOCK	0
+-#define WASI_EVENTTYPE_FD_READ	1
+-#define WASI_EVENTTYPE_FD_WRITE	2
+-
+-/* eventrwflags */
+-#define WASI_EVENT_FD_READWRITE_HANGUP	1
+ 
+ /* preopentype */
+ #define WASI_PREOPENTYPE_DIR	0
+@@ -70,19 +62,17 @@ struct wasi_subscription {
+ 			u64 precision;	/* ns */
+ 			u16 flags;	/* bit 0: timeout is absolute */
+ 		} clock;
+-		struct {
+-			u32 fd;
+-		} fd_readwrite;
+ 	} u;
+ };
+ 
++/* What poll_oneoff() writes back, a clock's event being as large as an fd's. */
+ struct wasi_event {
+ 	u64 userdata;
+ 	u16 error;
+ 	u8 type;
+ 	struct {
+ 		u64 nbytes;
+-		u16 flags;		/* WASI_EVENT_FD_READWRITE_* */
++		u16 flags;
+ 	} fd_readwrite;
+ };
+ 
+@@ -121,7 +111,6 @@ int wasi_fd_read(u32 fd, u32 iovs, u32 iovs_len, u32 nread) __wasi_import(fd_rea
+ int wasi_fd_close(u32 fd) __wasi_import(fd_close);
+ int wasi_fd_filestat_get(u32 fd, u32 buf) __wasi_import(fd_filestat_get);
+ int wasi_fd_prestat_get(u32 fd, u32 buf) __wasi_import(fd_prestat_get);
+-int wasi_fd_prestat_dir_name(u32 fd, u32 path, u32 path_len) __wasi_import(fd_prestat_dir_name);
+ int wasi_path_open(u32 fd, u32 dirflags, u32 path, u32 path_len, u32 oflags,
+ 		   u64 fs_rights_base, u64 fs_rights_inheriting, u32 fdflags,
+ 		   u32 opened_fd) __wasi_import(path_open);
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -10,19 +10,18 @@
+ /*
+  * The host interface has two parts:
+  *
+- *  - Generic services (clocks, randomness, the console, idle, exit, the
+- *    command line and the initrd) are WASI preview 1 imports (asm/wasi.h).
++ *  - Generic services (clocks, randomness, the boot console and a panic's
++ *    message, idle, exit, the command line and the initrd) are WASI
++ *    preview 1 imports (asm/wasi.h).
+  *    The wrappers below are in arch/wasm/kernel/wasi.c.
+  *  - Everything else is imported from module "roomette" (__roomette_import),
+  *    which only the Roomette host provides (run.go and kernel.go):
+  *    task switching, the registers of its virtio-mmio devices (asm/io.h,
+  *    virtio.c), the guest CPU and a host stack trace. The console is one of
+  *    those devices (virtio-console).
+- *  - When kwemu is built with its JIT tier (unkernel's default), the kwemu
+- *    library itself also imports kw_host_jit_caps, kw_host_jit_compile and
+- *    kw_host_jit_free from module "roomette" (contract in asm/kw_emu.h).
+- *    The kernel never calls them; a host without a JIT returns 0 from
+- *    kw_host_jit_caps(), and kwemu then only interprets.
++ *  - The CPU adapter (KWEMU=, to the contract of asm/kw_emu.h) imports the
++ *    guest CPUs from module "roomette" too: cpu_run, cpu_x64_run and the
++ *    calls that flush and configure them.
+  *
+  * Functions marked (JSPI) may suspend the current Wasm stack: in the
+  * JavaScript host they are WebAssembly.Suspending imports.
+@@ -93,15 +92,6 @@ int wasm_cpu_start(int cpu, struct task_struct *idle)
+  */
+ void wasm_stack_drop(struct task_struct *task)
+ 	__roomette_import(wasm_stack_drop);
+-
+-/*
+- * The host's device imports answer on CPU 0 alone (its devices live in
+- * CPU 0's thread; another CPU's host ends the session if one is called
+- * there). Run @fn(@arg) on CPU 0 and return its result: at once on CPU 0,
+- * else in a work item there while the caller sleeps (smp.c). Process
+- * context only; the caller may hold locks that @fn does not take.
+- */
+-long kw_host_call(long (*fn)(void *), void *arg);
+ #endif
+ 
+ /* Bits set by the host in wasm_host_irqs (see irq.h). */
+diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
+--- a/arch/wasm/kernel/Makefile
++++ b/arch/wasm/kernel/Makefile
+@@ -21,10 +21,3 @@ obj-y += time.o
+ obj-y += traps.o
+ obj-y += wasi.o
+ obj-$(CONFIG_WASM_X86) += x86_cpu.o x86_fpu.o x86_ptrace.o x86_signal.o x86_sys.o x86_syscall_table.o
+-
+-# The kwemu guest CPU: linked from the unkernel Zig build when KWEMU= is
+-# given (path to libkwemu.a or kwemu.o), otherwise a stub that cannot run
+-# user code.
+-ifeq ($(KWEMU),)
+-obj-y += kwemu_stub.o
+-endif
+diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
+--- a/arch/wasm/kernel/cpu.c
++++ b/arch/wasm/kernel/cpu.c
+@@ -33,9 +33,9 @@
+  * (MIDR_EL1, MPIDR_EL1, REVIDR_EL1 and the ID_AA64* space, which Linux
+  * emulates on hardware). kwemu answers those MRS itself, with Linux's EL0
+  * view and the ID_AA64ISAR* fields built from the enabled KW_ISA_* bits
+- * (.agents/a64.md), so the kernel never emulates MRS: an MRS kwemu
+- * refuses is an illegal instruction, SIGILL. Set KW_HWCAP_CPUID to 0 for a
+- * kwemu that does not answer them.
++ * (the Go host's internal/a64), so the kernel never emulates MRS: an MRS
++ * kwemu refuses is an illegal instruction, SIGILL. Set KW_HWCAP_CPUID to 0
++ * for a kwemu that does not answer them.
+  *
+  * EVTSTRM (HWCAP bit 2) promises that a WFE wakes up at least as often as
+  * arm64's event stream (every 100 us), so that a WFE loop without a SEV
+@@ -305,8 +305,8 @@ int kw_sve_get_vl(void)
+ #ifdef CONFIG_PROC_FS
+ 
+ /*
+- * MIDR_EL1 as kwemu answers MRS (src/a64/branch.zig): implementer 0, so
+- * nothing picks code for a particular core.
++ * MIDR_EL1 as the host's CPU answers MRS (the Go host's internal/a64):
++ * implementer 0, so nothing picks code for a particular core.
+  */
+ #define KW_MIDR	0x000f0000U
+ 
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -74,8 +74,10 @@ static void wasm_irq_noop(struct irq_data *data)
+  * An interrupt that the host raised before its driver had a handler, such
+  * as the clock's from a host that slept while the kernel booted, is only
+  * marked pending in its irq_desc (handle_simple_irq(), handle_edge_irq()).
+- * request_irq() and enable_irq() then have the chip raise it again: in
+- * this CPU's word, which the CPU takes once it enables interrupts.
++ * request_irq() and enable_irq() then have the chip raise it again, in
++ * this CPU's word. With several CPUs, the CPU takes it once it enables
++ * interrupts; one CPU alone polls its word only in the idle loop, on the
++ * way back to user mode and in cond_resched(), and takes it there.
+  */
+ static int wasm_irq_retrigger(struct irq_data *data)
+ {
+diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
+deleted file mode 100644
+--- a/arch/wasm/kernel/kwemu_stub.c
++++ /dev/null
+@@ -1,83 +0,0 @@
+-// SPDX-License-Identifier: GPL-2.0-only
+-/* Placeholder kwemu (include/kw_emu.h) used when building without KWEMU=. */
+-
+-#include <linux/kernel.h>
+-#include <linux/string.h>
+-#include <asm/kw_emu.h>
+-
+-void kw_cpu_init(struct kw_cpu *cpu)
+-{
+-	memset(cpu, 0, KW_CPU_SIZE);
+-}
+-
+-uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs)
+-{
+-	cpu->ev.kind = KW_EV_ILLEGAL;
+-	cpu->ev.insn = 0;
+-	cpu->ev.addr = regs->pc;
+-	return KW_EV_ILLEGAL;
+-}
+-
+-void kw_set_pgd(struct kw_cpu *cpu, uint64_t pgd)
+-{
+-	cpu->pgd = pgd;
+-}
+-
+-void kw_switch_pgd(struct kw_cpu *cpu, uint64_t pgd, int keep)
+-{
+-	cpu->pgd = pgd;
+-}
+-
+-void kw_flush_tlb_all(struct kw_cpu *cpu) { }
+-void kw_flush_tlb_mm(struct kw_cpu *cpu) { }
+-void kw_flush_tlb_range(struct kw_cpu *cpu, uint64_t start, uint64_t end) { }
+-void kw_clear_reservation(struct kw_cpu *cpu) { }
+-
+-uint32_t kw_abi_version(void)
+-{
+-	return KW_ABI_VERSION;
+-}
+-
+-uint64_t kw_isa_supported(void)
+-{
+-	return 0;
+-}
+-
+-uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa)
+-{
+-	return 0;
+-}
+-
+-void kw_host_reset(struct kw_cpu *cpu) { }
+-
+-u32 kw_debug_last_stop(struct kw_cpu *cpu, u64 *block)
+-{
+-	*block = 0;
+-	return 0;
+-}
+-
+-uint32_t kw_x64_run(struct kw_cpu *cpu, struct kw_x64_regs *regs)
+-{
+-	cpu->ev.kind = KW_EV_ILLEGAL;
+-	cpu->ev.insn = 0;
+-	cpu->ev.addr = regs->rip;
+-	return KW_EV_ILLEGAL;
+-}
+-
+-void kw_x64_complete_entropy(struct kw_cpu *cpu, struct kw_x64_regs *regs,
+-			     uint64_t value, uint32_t success) { }
+-
+-uint64_t kw_x64_load_segment(struct kw_x64_regs *regs, uint32_t segment, uint32_t selector)
+-{
+-	return 0;
+-}
+-
+-uint64_t kw_x64_isa_supported(void)
+-{
+-	return 0;
+-}
+-
+-uint64_t kw_x64_set_isa(struct kw_cpu *cpu, uint64_t isa)
+-{
+-	return 0;
+-}
+diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
+--- a/arch/wasm/kernel/smp.c
++++ b/arch/wasm/kernel/smp.c
+@@ -24,7 +24,6 @@
+ #include <linux/sched/mm.h>
+ #include <linux/sched/task_stack.h>
+ #include <linux/smp.h>
+-#include <linux/workqueue.h>
+ #include <asm/irq.h>
+ #include <asm/kwcpu.h>
+ #include <asm/time.h>
+@@ -157,15 +156,6 @@ void kw_handle_ipis(u32 bits)
+ 		kw_ipi_stop();
+ }
+ 
+-long kw_host_call(long (*fn)(void *), void *arg)
+-{
+-	might_sleep();
+-	/* A task in the kernel stays on its CPU (ARCH_TASKS_STAY_ON_CPU). */
+-	if (!raw_smp_processor_id())
+-		return fn(arg);
+-	return work_on_cpu(0, fn, arg);
+-}
+-
+ void smp_send_stop(void)
+ {
+ 	unsigned long timeout = USEC_PER_SEC;

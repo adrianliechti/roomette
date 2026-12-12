@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 14:25:36 +0100
+Subject: [PATCH] wasm: an x86-64 task's syscall restarts as on x86-64, after
+ its tracer
+
+arch/wasm runs x86-64 programs beside arm64 ones (CONFIG_WASM_X86), and
+restarted an x86-64 task's interrupted syscall as arm64 does: rip went
+back to the syscall instruction and rax to its number before
+get_signal(), and a signal with a handler that the call was not to
+restart for took them forward again, without looking whether a tracer
+had moved rip meanwhile, as arm64 does. A tracer that had the task
+continue elsewhere at its signal-delivery stop had it continue after the
+syscall instead. Nor did the tracer see what x86-64 shows it there, rip
+after the syscall and the result -ERESTARTSYS in rax, and orig_rax kept
+the last syscall's number at every stop, so that gdb's -1 there, by
+which it keeps a call from being restarted when it moves rip, did
+nothing.
+
+Now the restart is x86-64's: decided after get_signal(), on the
+registers that the tracer left, for a task whose orig_ax is not -1.
+orig_ax is -1 for every entry but a syscall, as on x86-64, and after
+rt_sigreturn. The number of restart_syscall comes from the x86-64 table
+instead of a copy.
+
+diff --git a/arch/wasm/include/asm/x86.h b/arch/wasm/include/asm/x86.h
+--- a/arch/wasm/include/asm/x86.h
++++ b/arch/wasm/include/asm/x86.h
+@@ -66,9 +66,6 @@
+ #define ARCH_GET_FS		0x1003
+ #define ARCH_GET_GS		0x1004
+ 
+-/* x86-64's numbers the kernel itself needs (syscall restart). */
+-#define X86_NR_restart_syscall	219
+-
+ /* The x86 open(2) flags that arm64 numbers differently (bits 14..17). */
+ #define X86_O_DIRECT		00040000
+ #define X86_O_LARGEFILE		00100000
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -537,7 +537,14 @@ void x86_user_mode_loop(struct pt_regs *regs)
+ 		u64 step_rest = 0;
+ 		bool step;
+ 
++		/*
++		 * As x86-64's entry: orig_ax is the syscall's number in a
++		 * syscall (x86_do_syscall()) and -1 for every other entry,
++		 * which a tracer sees, and has no syscall restarted
++		 * (x86_signal.c).
++		 */
+ 		regs->cause = PT_CAUSE_NONE;
++		regs->orig_ax = -1;
+ 
+ 		step = unlikely(test_thread_flag(TIF_SINGLESTEP) ||
+ 				(regs->x86.rflags & X86_EFLAGS_TF)) && cpu->budget;
+diff --git a/arch/wasm/kernel/x86_signal.c b/arch/wasm/kernel/x86_signal.c
+--- a/arch/wasm/kernel/x86_signal.c
++++ b/arch/wasm/kernel/x86_signal.c
+@@ -20,6 +20,7 @@
+ #include <asm/kw_emu.h>
+ #include <asm/ptrace.h>
+ #include <asm/syscall.h>
++#include <asm/unistd_x86_64.h>
+ #include <asm/x86.h>
+ 
+ struct x86_rt_sigframe {
+@@ -277,6 +278,8 @@ SYSCALL_DEFINE0(x86_rt_sigreturn)
+ 		goto badframe;
+ 	if (sc.fpstate && restore_xstate_from_user(&regs->x86, (const void __user *)sc.fpstate))
+ 		goto badframe;
++	/* As x86-64's: the frame's rax is no syscall's result to restart. */
++	regs->orig_ax = -1;
+ 	regs->cause = PT_CAUSE_NONE;
+ 	return regs->x86.gpr[X64_RAX];
+ 
+@@ -285,61 +288,78 @@ SYSCALL_DEFINE0(x86_rt_sigreturn)
+ 	return 0;
+ }
+ 
++/*
++ * As x86-64's syscall_get_nr(): the syscall that the task entered the
++ * kernel with, or -1 (orig_ax, which every other entry sets to -1). A
++ * tracer that writes orig_rax -1 has the call not restarted.
++ */
++static bool x86_in_syscall(struct pt_regs *regs)
++{
++	return (int)regs->orig_ax != -1;
++}
++
++/*
++ * As x86-64's handle_signal(): a syscall that the signal interrupts returns
++ * -EINTR or starts again after the handler, decided now that get_signal()
++ * has let a tracer see and change the registers. The tracer saw what x86-64
++ * shows it, rip after the syscall and its result in rax.
++ */
+ static void x86_handle_signal(struct ksignal *ksig, struct pt_regs *regs)
+ {
+ 	sigset_t *oldset = sigmask_to_save();
+ 	int ret;
+ 
++	if (x86_in_syscall(regs)) {
++		switch (syscall_get_error(current, regs)) {
++		case -ERESTART_RESTARTBLOCK:
++		case -ERESTARTNOHAND:
++			regs->x86.gpr[X64_RAX] = (u64)-EINTR;
++			break;
++		case -ERESTARTSYS:
++			if (!(ksig->ka.sa.sa_flags & SA_RESTART)) {
++				regs->x86.gpr[X64_RAX] = (u64)-EINTR;
++				break;
++			}
++			fallthrough;
++		case -ERESTARTNOINTR:
++			regs->x86.gpr[X64_RAX] = regs->orig_ax;
++			regs->x86.rip -= 2;
++			break;
++		}
++	}
++
+ 	rseq_signal_deliver(ksig, regs);
+ 	ret = setup_rt_frame_64(ksig, oldset, regs);
+ 
+ 	signal_setup_done(ret, ksig, test_thread_flag(TIF_SINGLESTEP));
+ }
+ 
++/* As x86-64's arch_do_signal_or_restart(). */
+ void x86_do_signal_or_restart(struct pt_regs *regs)
+ {
+ 	struct ksignal ksig;
+-	bool syscall = regs->cause == PT_CAUSE_SYSCALL;
+-	unsigned long continue_addr = 0, restart_addr = 0;
+-	long retval = 0;
+-	bool has_signal;
+ 
+-	if (syscall) {
+-		continue_addr = regs->x86.rip;
+-		restart_addr = continue_addr - 2;
+-		retval = (long)regs->x86.gpr[X64_RAX];
++	if (get_signal(&ksig)) {
++		x86_handle_signal(&ksig, regs);
++		return;
++	}
+ 
+-		regs->cause = PT_CAUSE_NONE;
+-		switch (retval) {
++	/* A syscall to start again, with no handler to run first. */
++	if (x86_in_syscall(regs)) {
++		switch (syscall_get_error(current, regs)) {
+ 		case -ERESTARTNOHAND:
+ 		case -ERESTARTSYS:
+ 		case -ERESTARTNOINTR:
+-		case -ERESTART_RESTARTBLOCK:
+ 			regs->x86.gpr[X64_RAX] = regs->orig_ax;
+-			regs->x86.rip = restart_addr;
++			regs->x86.rip -= 2;
++			break;
++		case -ERESTART_RESTARTBLOCK:
++			regs->x86.gpr[X64_RAX] = __NR_x86_restart_syscall;
++			regs->x86.rip -= 2;
+ 			break;
+ 		}
+ 	}
+ 
+-	has_signal = get_signal(&ksig);
+-	if (syscall && has_signal &&
+-	    (retval == -ERESTARTNOHAND ||
+-	     retval == -ERESTART_RESTARTBLOCK ||
+-	     (retval == -ERESTARTSYS &&
+-	      !(ksig.ka.sa.sa_flags & SA_RESTART)))) {
+-		regs->x86.gpr[X64_RAX] = (u64)(long)(-EINTR);
+-		regs->x86.rip = continue_addr;
+-	}
+-
+-	if (has_signal) {
+-		x86_handle_signal(&ksig, regs);
+-		return;
+-	}
+-
+-	if (syscall && regs->x86.rip == restart_addr &&
+-	    retval == -ERESTART_RESTARTBLOCK)
+-		regs->x86.gpr[X64_RAX] = X86_NR_restart_syscall;
+-
+ 	restore_saved_sigmask();
+ }
+ 

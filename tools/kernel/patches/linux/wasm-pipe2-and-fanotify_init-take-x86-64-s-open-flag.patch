@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 14:26:23 +0100
+Subject: [PATCH] wasm: pipe2 and fanotify_init take x86-64's open flags from
+ x86-64 tasks
+
+arch/wasm runs x86-64 programs beside arm64 ones (CONFIG_WASM_X86), and
+x86-64 numbers O_DIRECT, O_LARGEFILE, O_DIRECTORY and O_NOFOLLOW
+otherwise than arm64, whose numbers the kernel has. The arch translated
+them for open, openat, open_by_handle_at and fcntl, and the kernel for
+openat2 and fdinfo, but not for the two other calls that take them:
+pipe2 with x86-64's O_DIRECT, a pipe of packets, which is arm64's
+O_DIRECTORY, failed with EINVAL, and so did fanotify_init with x86-64's
+O_LARGEFILE (arm64's O_NOFOLLOW) in the flags of the files that the
+group opens. Every other call that takes flags of open takes only flags that the
+two number alike, such as O_CLOEXEC and O_NONBLOCK.
+
+Now pipe2 and fanotify_init of an x86-64 task translate the flags, and
+the group's fdinfo shows such a reader its event flags in x86-64's
+numbers, as fdinfo does a file's.
+
+diff --git a/arch/wasm/kernel/syscalls/syscall_x86_64.tbl b/arch/wasm/kernel/syscalls/syscall_x86_64.tbl
+--- a/arch/wasm/kernel/syscalls/syscall_x86_64.tbl
++++ b/arch/wasm/kernel/syscalls/syscall_x86_64.tbl
+@@ -301,14 +301,14 @@
+ 290	common	eventfd2			sys_eventfd2
+ 291	common	epoll_create1			sys_epoll_create1
+ 292	common	dup3			sys_dup3
+-293	common	pipe2			sys_pipe2
++293	common	pipe2			sys_x86_pipe2
+ 294	common	inotify_init1			sys_inotify_init1
+ 295	64	preadv			sys_preadv
+ 296	64	pwritev			sys_pwritev
+ 297	64	rt_tgsigqueueinfo			sys_rt_tgsigqueueinfo
+ 298	common	perf_event_open			sys_perf_event_open
+ 299	64	recvmmsg			sys_recvmmsg
+-300	common	fanotify_init			sys_fanotify_init
++300	common	fanotify_init			sys_x86_fanotify_init
+ 301	common	fanotify_mark			sys_fanotify_mark
+ 302	common	prlimit64			sys_prlimit64
+ 303	common	name_to_handle_at			sys_name_to_handle_at
+diff --git a/arch/wasm/kernel/x86_sys.c b/arch/wasm/kernel/x86_sys.c
+--- a/arch/wasm/kernel/x86_sys.c
++++ b/arch/wasm/kernel/x86_sys.c
+@@ -6,8 +6,11 @@
+  * (syscalls/syscall_x86_64.tbl) points at these where x86-64 lays out or
+  * numbers something differently:
+  *  - open flags: O_DIRECT, O_LARGEFILE, O_DIRECTORY and O_NOFOLLOW are
+- *    bits 14..17 in another order (open, openat, open_by_handle_at,
+- *    fcntl's F_GETFL and F_SETFL; openat2 is left out);
++ *    bits 14..17 in another order (open, openat, open_by_handle_at, pipe2,
++ *    fanotify_init's flags of the files it opens, and fcntl's F_GETFL and
++ *    F_SETFL here; openat2 and fdinfo in fs/). The other calls that take
++ *    flags of open, such as dup3, accept4 or eventfd2, take only O_CLOEXEC
++ *    and O_NONBLOCK, which x86-64 numbers as arm64;
+  *  - struct stat (stat, fstat, lstat, newfstatat);
+  *  - clone's argument order (arm64 is CLONE_BACKWARDS);
+  *  - epoll_ctl's struct epoll_event, packed on x86-64 (epoll_wait's are
+@@ -129,6 +132,8 @@ asmlinkage long __wasm_sys_open(const struct pt_regs *regs);
+ asmlinkage long __wasm_sys_openat(const struct pt_regs *regs);
+ asmlinkage long __wasm_sys_open_by_handle_at(const struct pt_regs *regs);
+ asmlinkage long __wasm_sys_fcntl(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_pipe2(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_fanotify_init(const struct pt_regs *regs);
+ asmlinkage long __wasm_sys_clone(const struct pt_regs *regs);
+ asmlinkage long __wasm_sys_newuname(const struct pt_regs *regs);
+ 
+@@ -200,6 +205,24 @@ SYSCALL_DEFINE0(x86_fcntl)
+ 	return ret;
+ }
+ 
++/* A pipe of packets is x86-64's O_DIRECT. */
++SYSCALL_DEFINE0(x86_pipe2)
++{
++	struct pt_regs *regs = current_pt_regs();
++
++	regs->user.x[1] = x86_oflags_from_user(regs->user.x[1]);
++	return __wasm_sys_pipe2(regs);
++}
++
++/* The flags of the files that the group opens, O_LARGEFILE among them. */
++SYSCALL_DEFINE0(x86_fanotify_init)
++{
++	struct pt_regs *regs = current_pt_regs();
++
++	regs->user.x[1] = x86_oflags_from_user(regs->user.x[1]);
++	return __wasm_sys_fanotify_init(regs);
++}
++
+ /* x86-64: clone(flags, newsp, parent_tid, child_tid, tls). */
+ SYSCALL_DEFINE0(x86_clone)
+ {
+diff --git a/fs/notify/fdinfo.c b/fs/notify/fdinfo.c
+--- a/fs/notify/fdinfo.c
++++ b/fs/notify/fdinfo.c
+@@ -18,6 +18,9 @@
+ #include "fdinfo.h"
+ #include "fsnotify.h"
+ #include "../internal.h"
++#ifdef CONFIG_WASM_X86
++#include <asm/x86.h>
++#endif
+ 
+ #if defined(CONFIG_PROC_FS)
+ 
+@@ -138,10 +141,16 @@ static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)
+ void fanotify_show_fdinfo(struct seq_file *m, struct file *f)
+ {
+ 	struct fsnotify_group *group = f->private_data;
++	unsigned int f_flags = group->fanotify_data.f_flags;
++
++#ifdef CONFIG_WASM_X86
++	/* An x86-64 task of arch/wasm reads them as x86-64 numbers them. */
++	if (test_thread_flag(TIF_X86))
++		f_flags = x86_oflags_to_user(f_flags);
++#endif
+ 
+ 	seq_printf(m, "fanotify flags:%x event-flags:%x\n",
+-		   group->fanotify_data.flags & FANOTIFY_INIT_FLAGS,
+-		   group->fanotify_data.f_flags);
++		   group->fanotify_data.flags & FANOTIFY_INIT_FLAGS, f_flags);
+ 
+ 	show_fdinfo(m, f, fanotify_fdinfo);
+ }

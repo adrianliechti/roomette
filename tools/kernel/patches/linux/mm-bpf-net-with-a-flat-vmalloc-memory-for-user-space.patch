@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 14:34:06 +0100
+Subject: [PATCH] mm, bpf, net: with a flat vmalloc, memory for user space has
+ page references
+
+With a flat vmalloc, vmalloc() is a kmalloc(), whose pages have no
+reference count: slab pages and the blocks of a large kmalloc are frozen
+(a count of 0) and have a page type. Memory that is mapped into user
+space needs both counted and untyped pages. vm_insert_page() refuses a
+page with a count of 0 or a type, so remap_vmalloc_range() failed with
+EINVAL. A fault handler that takes a reference itself, as an mmapable
+BPF array's (array_map_mmap_fault()) does with get_page(), made the
+count 1, and the munmap() made it 0 again and freed the pages, a slab's
+or a large kmalloc's, while the map still had them: the map's later
+writes went to whatever reused them, and freeing the map warned "Not a
+kmalloc allocation". The rmap of the mapped page also counted its
+mapping in fields that the slab and the page type use.
+
+vmalloc_user(), vmalloc_32_user() and __vmalloc_node_range() with
+VM_USERMAP, the vmalloc of memory that user space maps, now return a
+compound page of the page allocator with a reference, as vmalloc()'s
+own pages have one: from the free lists or from a range that is emptied
+for it, as a large kmalloc's block is (kmalloc_large_block(), no longer
+static), charged to the memory cgroup with __GFP_ACCOUNT. The block's
+folio->private marks it. kfree() frees it, and with it vfree() and
+kvfree() (which ends in kfree(), as is_vmalloc_addr() is false): it
+drops the owner's reference, and the block goes back with the last
+mapping's. remap_vmalloc_range() maps only such a block, and only what
+lies within it, as vmalloc.c maps only a VM_USERMAP area.
+
+AF_PACKET's ring falls back to vmalloc_user() instead of vzalloc() when
+the free lists have no block: vzalloc() is a kmalloc() here, whose pages
+packet_mmap() could not insert and free_pg_vec() freed with free_pages()
+(a count of -1 on a frozen page, which was then lost). vmalloc_user()'s
+block is a plain compound page, which free_pages() of its order frees.
+The fallback also keeps what it is for: a range is emptied for the
+block. Elsewhere vmalloc_user() differs from vzalloc() only in that its
+area may be remapped.
+
+A BPF ring buffer maps its data pages twice, one copy after the other,
+in the kernel as in user space, which memory that is directly mapped
+cannot do: creating one warned in vmap() and failed with ENOMEM. It
+fails with EOPNOTSUPP now, as an arena does without a JIT, before
+allocating anything.
+
+The comments of vmalloc_32() and vmalloc_32_user() said that their
+memory lay below 4 GiB, which it need not here.
+
+diff --git a/kernel/bpf/ringbuf.c b/kernel/bpf/ringbuf.c
+--- a/kernel/bpf/ringbuf.c
++++ b/kernel/bpf/ringbuf.c
+@@ -210,6 +210,15 @@ static struct bpf_map *ringbuf_map_alloc(union bpf_attr *attr)
+ 	    !PAGE_ALIGNED(attr->max_entries))
+ 		return ERR_PTR(-EINVAL);
+ 
++	/*
++	 * The ring maps its data pages twice, one copy after the other, in the
++	 * kernel as in user space. A vmalloc that returns directly mapped
++	 * memory (CONFIG_VMALLOC_FLAT) cannot alias pages, and its vmap()
++	 * maps only pages that follow each other.
++	 */
++	if (IS_ENABLED(CONFIG_VMALLOC_FLAT))
++		return ERR_PTR(-EOPNOTSUPP);
++
+ 	rb_map = bpf_map_area_alloc(sizeof(*rb_map), NUMA_NO_NODE);
+ 	if (!rb_map)
+ 		return ERR_PTR(-ENOMEM);
+diff --git a/mm/slab.h b/mm/slab.h
+--- a/mm/slab.h
++++ b/mm/slab.h
+@@ -450,6 +450,21 @@ kmalloc_slab(size_t size, kmem_buckets *b, gfp_t flags, kmalloc_token_t token,
+ 
+ gfp_t kmalloc_fix_flags(gfp_t flags);
+ 
++/*
++ * The frozen block of a large kmalloc; where vmalloc() is a kmalloc()
++ * (CONFIG_VMALLOC_FLAT), vmalloc_user()'s memory is such a block with a
++ * reference, which kfree() gives to vfree_flat_user().
++ */
++struct page *kmalloc_large_block(gfp_t flags, unsigned int order, int node);
++#ifdef CONFIG_VMALLOC_FLAT
++bool vfree_flat_user(struct page *page, const void *addr);
++#else
++static inline bool vfree_flat_user(struct page *page, const void *addr)
++{
++	return false;
++}
++#endif
++
+ /* Functions provided by the slab allocators */
+ int do_kmem_cache_create(struct kmem_cache *s, const char *name,
+ 			 unsigned int size, struct kmem_cache_args *args,
+diff --git a/mm/slub.c b/mm/slub.c
+--- a/mm/slub.c
++++ b/mm/slub.c
+@@ -5486,8 +5486,7 @@ static struct page *kmalloc_large_empty_range(gfp_t flags, unsigned int order,
+  * The block of a large kmalloc: frozen pages from the free lists or, where
+  * that may be, from a range that is emptied for it.
+  */
+-static struct page *kmalloc_large_block(gfp_t flags, unsigned int order,
+-					int node)
++struct page *kmalloc_large_block(gfp_t flags, unsigned int order, int node)
+ {
+ 	bool empty_range = kmalloc_large_may_empty_range(flags, order);
+ 	gfp_t lists = flags;
+@@ -6929,6 +6928,10 @@ static void free_large_kmalloc(struct page *page, void *object)
+ {
+ 	unsigned int order = compound_order(page);
+ 
++	/* With a flat vmalloc, kfree() frees what vmalloc_user() returned. */
++	if (vfree_flat_user(page, object))
++		return;
++
+ 	if (WARN_ON_ONCE(!PageLargeKmalloc(page))) {
+ 		dump_page(page, "Not a kmalloc allocation");
+ 		return;
+diff --git a/mm/vmalloc-flat.c b/mm/vmalloc-flat.c
+--- a/mm/vmalloc-flat.c
++++ b/mm/vmalloc-flat.c
+@@ -9,6 +9,11 @@
+  * so kvfree()/vfree() and friends all end up in kfree(). vmap() of
+  * non-contiguous pages is impossible and fails.
+  *
++ * Memory that may be mapped into user space (vmalloc_user(),
++ * vmalloc_32_user(), __vmalloc_node_range() with VM_USERMAP) is a compound
++ * page of the page allocator instead, with a reference, as a vmalloc()'s
++ * pages have one: see vmalloc_flat_user().
++ *
+  * Mostly lifted from mm/nommu.c.
+  */
+ 
+@@ -22,8 +27,68 @@
+ #include <linux/uio.h>
+ #include <linux/seq_file.h>
+ #include "internal.h"
++#include "slab.h"
+ #include "vmalloc.h"
+ 
++/*
++ * The memory that vmalloc_user() and its kin return. A mapping in user space
++ * takes references on its pages (vm_insert_page(), the get_page() of a
++ * fault handler such as array_map_mmap_fault()) and its munmap() drops
++ * them, so that the pages go back when the last of mapping and owner is
++ * gone. kmalloc()'s pages have no reference to take: slab pages and the
++ * blocks of a large kmalloc are frozen, with a count of 0, and have a page
++ * type. vm_insert_page() refuses them, and a fault handler's reference made
++ * the count 1 and munmap() 0 again, which freed the pages while the slab or
++ * the owner still had them.
++ *
++ * So such memory is a compound page of the page allocator with a
++ * reference: from the free lists or from a range that is emptied for it,
++ * as a large kmalloc's block (kmalloc_large_block()), and charged to the
++ * memory cgroup if the caller asks so (__GFP_ACCOUNT). The block's
++ * folio->private marks it. kfree() frees it, and with it vfree() and
++ * kvfree(), which end up there: it drops the owner's reference, and the
++ * block goes back with the last mapping's (vfree_flat_user()). As it is a
++ * plain compound page, free_pages() of its order frees it too (AF_PACKET's
++ * rings, whose blocks come from __get_free_pages() or from here).
++ */
++static const char vmalloc_flat_user_mark;
++#define VMALLOC_FLAT_USER	((void *)&vmalloc_flat_user_mark)
++
++static bool vmalloc_flat_is_user(struct folio *folio)
++{
++	return folio->private == VMALLOC_FLAT_USER;
++}
++
++static void *vmalloc_flat_user(unsigned long size, gfp_t gfp_mask, int node)
++{
++	struct page *page;
++
++	if (!size)
++		return NULL;
++	page = kmalloc_large_block((gfp_mask | __GFP_COMP) & ~__GFP_HIGHMEM,
++				   get_order(size), node);
++	if (!page)
++		return NULL;
++	set_page_refcounted(page);
++	page_folio(page)->private = VMALLOC_FLAT_USER;
++	return page_address(page);
++}
++
++/* kfree() of a page that is no slab page: a block of vmalloc_flat_user()? */
++bool vfree_flat_user(struct page *page, const void *addr)
++{
++	struct folio *folio = page_folio(page);
++
++	if (!vmalloc_flat_is_user(folio))
++		return false;
++	/* As vfree() of an address within an area only warns. */
++	if (WARN_ON_ONCE(addr != folio_address(folio)))
++		return true;
++	folio->private = NULL;
++	folio_put(folio);
++	return true;
++}
++
+ void vfree(const void *addr)
+ {
+ 	kfree(addr);
+@@ -51,6 +116,8 @@ void *__vmalloc_node_range_noprof(unsigned long size, unsigned long align,
+ 		pgprot_t prot, unsigned long vm_flags, int node,
+ 		const void *caller)
+ {
++	if (vm_flags & VM_USERMAP)
++		return vmalloc_flat_user(size, gfp_mask, node);
+ 	return __vmalloc_noprof(size, gfp_mask);
+ }
+ 
+@@ -62,7 +129,7 @@ void *__vmalloc_node_noprof(unsigned long size, unsigned long align, gfp_t gfp_m
+ 
+ void *vmalloc_user_noprof(unsigned long size)
+ {
+-	return __vmalloc_noprof(size, GFP_KERNEL | __GFP_ZERO);
++	return vmalloc_flat_user(size, GFP_KERNEL | __GFP_ZERO, NUMA_NO_NODE);
+ }
+ EXPORT_SYMBOL(vmalloc_user_noprof);
+ 
+@@ -179,8 +246,9 @@ EXPORT_SYMBOL(vzalloc_node_noprof);
+  * vmalloc_32  -  allocate virtually contiguous memory (32bit addressable)
+  *	@size:		allocation size
+  *
+- *	Allocate enough 32bit PA addressable pages to cover @size from the
+- *	page level allocator and map them into contiguous kernel virtual space.
++ *	The same as vmalloc() here: the memory may lie above 4 GiB, as the
++ *	kernel has no ZONE_DMA32 to keep it below, and no device that needs
++ *	that.
+  */
+ void *vmalloc_32_noprof(unsigned long size)
+ {
+@@ -192,11 +260,9 @@ EXPORT_SYMBOL(vmalloc_32_noprof);
+  * vmalloc_32_user - allocate zeroed virtually contiguous 32bit memory
+  *	@size:		allocation size
+  *
+- * The resulting memory area is 32bit addressable and zeroed so it can be
+- * mapped to userspace without leaking data.
+- *
+- * VM_USERMAP is set on the corresponding VMA so that subsequent calls to
+- * remap_vmalloc_range() are permissible.
++ * The same as vmalloc_user() here: zeroed, so that it can be mapped into
++ * user space without leaking data, and a block that remap_vmalloc_range()
++ * maps. Like vmalloc_32()'s, it may lie above 4 GiB.
+  */
+ void *vmalloc_32_user_noprof(unsigned long size)
+ {
+@@ -251,14 +317,31 @@ void free_vm_area(struct vm_struct *area)
+ }
+ EXPORT_SYMBOL_GPL(free_vm_area);
+ 
++/*
++ * As vmalloc.c maps only a VM_USERMAP area, this maps only a block of
++ * vmalloc_flat_user(), and only what lies within it.
++ */
+ int remap_vmalloc_range_partial(struct vm_area_struct *vma, unsigned long uaddr,
+ 				void *kaddr, unsigned long pgoff,
+ 				unsigned long size)
+ {
++	struct folio *folio;
++	unsigned long off, end;
+ 	int ret;
+ 
+-	kaddr += pgoff << PAGE_SHIFT;
++	if (check_shl_overflow(pgoff, PAGE_SHIFT, &off))
++		return -EINVAL;
+ 	size = PAGE_ALIGN(size);
++	if (!PAGE_ALIGNED(uaddr) || !PAGE_ALIGNED(kaddr) ||
++	    !virt_addr_valid(kaddr))
++		return -EINVAL;
++	folio = virt_to_folio(kaddr);
++	if (!vmalloc_flat_is_user(folio) ||
++	    check_add_overflow(size, off, &end) ||
++	    end > folio_size(folio) - offset_in_folio(folio, kaddr))
++		return -EINVAL;
++
++	kaddr += off;
+ 	while (size) {
+ 		ret = vm_insert_page(vma, uaddr, virt_to_page(kaddr));
+ 		if (ret)
+diff --git a/net/packet/af_packet.c b/net/packet/af_packet.c
+--- a/net/packet/af_packet.c
++++ b/net/packet/af_packet.c
+@@ -4513,8 +4513,15 @@ static char *alloc_one_pg_vec_page(unsigned long order)
+ 	if (buffer)
+ 		return buffer;
+ 
+-	/* __get_free_pages failed, fall back to vmalloc */
+-	buffer = vzalloc(array_size((1 << order), PAGE_SIZE));
++	/*
++	 * __get_free_pages failed, fall back to vmalloc: vmalloc_user(), as
++	 * the ring is mapped into user space. Where vmalloc returns directly
++	 * mapped memory (CONFIG_VMALLOC_FLAT), vzalloc() is a kmalloc(), whose
++	 * pages vm_insert_page() refuses and free_pages() cannot free;
++	 * vmalloc_user() is a block of the page allocator there, which
++	 * free_pg_vec() frees with free_pages(), as it is no vmalloc address.
++	 */
++	buffer = vmalloc_user(array_size((1 << order), PAGE_SIZE));
+ 	if (buffer)
+ 		return buffer;
+ 

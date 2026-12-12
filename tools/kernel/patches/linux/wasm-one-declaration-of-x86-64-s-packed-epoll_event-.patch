@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 14:31:25 +0100
+Subject: [PATCH] wasm: one declaration of x86-64's packed epoll_event and of
+ the auxv values
+
+asm/elf.h declared the AT_HWCAP, AT_HWCAP2 and AT_MINSIGSTKSZ values of
+x86-64 tasks again, which asm/x86.h declares; it includes asm/x86.h now.
+linux/eventpoll.h had a packed epoll_event of its own beside
+asm/x86.h's, which epoll_ctl takes; it writes asm/x86.h's now. And
+comments that had gone stale: asm/elf.h's said that there was no vDSO,
+asm/x86.h's that the x86-64 table is in x86_sys.c, and asm/ptrace.h's
+that its x86-64 macros read rax.
+
+diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
+--- a/arch/wasm/include/asm/elf.h
++++ b/arch/wasm/include/asm/elf.h
+@@ -5,7 +5,9 @@
+ 
+ /*
+  * User mode is arm64 (AArch64, little-endian, LP64): this mirrors
+- * arch/arm64/include/asm/elf.h without compat (AArch32) and without a vDSO.
++ * arch/arm64/include/asm/elf.h without compat (AArch32). With
++ * CONFIG_WASM_X86 it is x86-64 too (asm/x86.h), whose programs have what
++ * x86-64 gives them here.
+  */
+ 
+ #include <uapi/linux/elf.h>
+@@ -13,6 +15,7 @@
+ #include <asm/byteorder.h>
+ #include <asm/hwcap.h>
+ #include <asm/ptrace.h>
++#include <asm/x86.h>
+ 
+ typedef unsigned long elf_greg_t;
+ 
+@@ -67,9 +70,6 @@ do {								\
+ 	NEW_AUX_ENT(AT_MINSIGSTKSZ, test_thread_flag(TIF_X86) ?	\
+ 		    x86_signal_minsigstksz : signal_minsigstksz); \
+ } while (0)
+-extern unsigned long kw_x86_elf_hwcap;
+-extern unsigned long kw_x86_elf_hwcap2;
+-extern unsigned long x86_signal_minsigstksz;
+ #else
+ #define ARCH_DLINFO						\
+ do {								\
+diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
+--- a/arch/wasm/include/asm/ptrace.h
++++ b/arch/wasm/include/asm/ptrace.h
+@@ -60,7 +60,7 @@ struct pt_regs {
+ 
+ #define user_mode(regs)			(!(regs)->kernel)
+ #ifdef CONFIG_WASM_X86
+-/* x86-64 rsp and rax (struct kw_x64_regs gpr[4] and gpr[0]). */
++/* x86-64's rip and rsp (struct kw_x64_regs rip and gpr[4]). */
+ #define instruction_pointer(regs)	\
+ 	(pt_regs_is_x86(regs) ? (regs)->x86.rip : (regs)->user.pc)
+ #define user_stack_pointer(regs)	\
+diff --git a/arch/wasm/include/asm/x86.h b/arch/wasm/include/asm/x86.h
+--- a/arch/wasm/include/asm/x86.h
++++ b/arch/wasm/include/asm/x86.h
+@@ -191,7 +191,10 @@ struct x86_stat {
+ 	__kernel_long_t __unused[3];
+ };
+ 
+-/* x86-64 packs struct epoll_event (12 bytes; arm64's has 16). */
++/*
++ * x86-64 packs struct epoll_event (12 bytes; arm64's has 16): epoll_ctl's
++ * (x86_sys.c) and those that epoll_put_uevent() writes (linux/eventpoll.h).
++ */
+ struct x86_epoll_event {
+ 	__poll_t events;
+ 	__u64 data;
+@@ -202,7 +205,7 @@ struct task_struct;
+ struct kernel_clone_args;
+ struct kw_cpu;
+ 
+-/* The x86 syscall table (x86_sys.c, from syscalls/syscall_x86_64.tbl). */
++/* The x86 syscall table (x86_syscall_table.c, from syscalls/syscall_x86_64.tbl). */
+ extern void * const x86_sys_call_table[];
+ 
+ /* AT_HWCAP of an x86 task (CPUID.1:EDX), AT_HWCAP2, AT_MINSIGSTKSZ. */
+diff --git a/include/linux/eventpoll.h b/include/linux/eventpoll.h
+--- a/include/linux/eventpoll.h
++++ b/include/linux/eventpoll.h
+@@ -12,6 +12,7 @@
+ #include <uapi/linux/kcmp.h>
+ #ifdef CONFIG_WASM_X86
+ #include <linux/thread_info.h>
++#include <asm/x86.h>
+ #endif
+ 
+ 
+@@ -100,10 +101,7 @@ epoll_put_uevent(__poll_t revents, __u64 data,
+ #ifdef CONFIG_WASM_X86
+ 	/* arch/wasm's x86-64 tasks have x86-64's packed (12-byte) events. */
+ 	if (test_thread_flag(TIF_X86)) {
+-		struct x86_epoll_uevent {
+-			__poll_t events;
+-			__u64 data;
+-		} __packed __user *x = (void __user *)uevent;
++		struct x86_epoll_event __user *x = (void __user *)uevent;
+ 
+ 		scoped_user_write_access_size(x, sizeof(*x), efault) {
+ 			unsafe_put_user(revents, &x->events, efault);

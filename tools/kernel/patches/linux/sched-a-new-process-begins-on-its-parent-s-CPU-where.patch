@@ -59,6 +59,22 @@ from 1.4 s or more, and 0.8 s on one. A parent that computes beside
 the child it forked, or beside the program it started, takes as long as
 before.
 
+diff --git a/arch/wasm/include/asm/entry-common.h b/arch/wasm/include/asm/entry-common.h
+--- a/arch/wasm/include/asm/entry-common.h
++++ b/arch/wasm/include/asm/entry-common.h
+@@ -21,8 +21,10 @@ static __always_inline void arch_exit_to_user_mode_schedule(void)
+ #define arch_exit_to_user_mode_schedule arch_exit_to_user_mode_schedule
+ 
+ /*
+- * An affinity change that excludes the CPU (arch_stay_move()) or a better
+- * CPU named by the scheduler (arch_stay_move_to()) sets TIF_KW_MOVE.
++ * An affinity change that excludes the CPU (arch_stay_move()), a better
++ * CPU named by the scheduler (arch_stay_move_to()), or a program that
++ * begins (start_thread()), which gives way once to what else runs on its
++ * CPU or moves to an idle one, sets TIF_KW_MOVE.
+  */
+ #define ARCH_EXIT_TO_USER_MODE_WORK	_TIF_KW_MOVE
+ 
 diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
 --- a/arch/wasm/include/asm/processor.h
 +++ b/arch/wasm/include/asm/processor.h
@@ -75,6 +91,24 @@ diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor
  	int (*restart_fn)(void *);
  	void *restart_arg;
  #endif
+diff --git a/arch/wasm/include/asm/thread_info.h b/arch/wasm/include/asm/thread_info.h
+--- a/arch/wasm/include/asm/thread_info.h
++++ b/arch/wasm/include/asm/thread_info.h
+@@ -43,7 +43,13 @@ struct thread_info {
+ /* Architecture specific bits (16-31): */
+ #define TIF_NEVER_RUN		16	/* was never run by the scheduler */
+ #define _TIF_NEVER_RUN		(1 << TIF_NEVER_RUN)
+-/* SMP: the affinity excludes its CPU; move on the way to user mode */
++/*
++ * SMP: kw_exit_to_user_move() on the way to user mode, for an affinity
++ * that excludes its CPU (arch_stay_move()), a better CPU that the
++ * scheduler named (arch_stay_move_to()), or a program that begins
++ * (start_thread()), beside other work: it gives way once, or moves to an
++ * idle CPU
++ */
+ #define TIF_KW_MOVE		17
+ #define _TIF_KW_MOVE		(1 << TIF_KW_MOVE)
+ /* ptrace single-step: kw_run() one instruction at a time (traps.c) */
 diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 --- a/arch/wasm/kernel/process.c
 +++ b/arch/wasm/kernel/process.c

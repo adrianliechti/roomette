@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 14:27:48 +0100
+Subject: [PATCH] mm: a range emptied under PF_MEMALLOC takes no pages from the
+ reserves
+
+A large kmalloc with a flat vmalloc, and a per-CPU chunk that is made
+while its caller may hold a locked folio, empty a range with
+alloc_contig_pages() under PF_MEMALLOC, as direct compaction runs, so
+that migration waits for no folio lock (migrate_folio_unmap() skips a
+locked folio for such a task). Direct compaction migrates to free pages
+that its own scanner took. alloc_contig_range() takes them from the page
+allocator (alloc_migration_target()), and for a task with PF_MEMALLOC
+the page allocator's slow path ignores the watermarks: every page that a
+range's folios moved to could come from the reserves, those of the
+atomic allocations and of reclaim itself, up to 4 MiB for a range of
+order 10, and several CPUs may empty ranges at once.
+
+alloc_contig_range() takes __GFP_NOMEMALLOC now and passes it on to the
+allocation of the migration targets, which then stop at the min
+watermark: there PF_MEMALLOC also keeps them from reclaiming, so the
+migration and the range fail, and the caller's allocation fails as it
+would have without a range. Both callers under PF_MEMALLOC pass it. A
+range emptied without PF_MEMALLOC (the per-CPU chunk made ahead by its
+work item) is as before; so is every other caller of alloc_contig_range().
+
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -7320,8 +7320,16 @@ static int __alloc_contig_verify_gfp_mask(gfp_t gfp_mask, gfp_t *gfp_cc_mask)
+ 	const gfp_t reclaim_mask = __GFP_IO | __GFP_FS | __GFP_RECLAIM;
+ 	const gfp_t action_mask = __GFP_COMP | __GFP_RETRY_MAYFAIL | __GFP_NOWARN |
+ 				  __GFP_ZERO | __GFP_ZEROTAGS | __GFP_SKIP_ZERO |
+-				  __GFP_SKIP_KASAN;
+-	const gfp_t cc_action_mask = __GFP_RETRY_MAYFAIL | __GFP_NOWARN;
++				  __GFP_SKIP_KASAN | __GFP_NOMEMALLOC;
++	/*
++	 * __GFP_NOMEMALLOC is for a caller that empties the range under
++	 * PF_MEMALLOC, as direct compaction runs, so that migration waits for
++	 * no folio that the caller holds locked: the pages that migration
++	 * moves the range's folios to must not come from the reserves, which
++	 * PF_MEMALLOC would open to them.
++	 */
++	const gfp_t cc_action_mask = __GFP_RETRY_MAYFAIL | __GFP_NOWARN |
++				     __GFP_NOMEMALLOC;
+ 
+ 	/*
+ 	 * We are given the range to allocate; node, mobility and placement
+diff --git a/mm/percpu-km.c b/mm/percpu-km.c
+--- a/mm/percpu-km.c
++++ b/mm/percpu-km.c
+@@ -64,7 +64,9 @@ enum pcpu_km_from {
+ /*
+  * Empty an aligned range: its clean page cache is dropped, the rest migrated.
+  * @nowait: the caller may hold a locked folio in the range, so migration must
+- * not wait for one (PF_MEMALLOC, as in direct compaction)
++ * not wait for one (PF_MEMALLOC, as in direct compaction); the pages that
++ * the range's folios move to come from above the min watermark all the same
++ * (__GFP_NOMEMALLOC), not from the reserves that PF_MEMALLOC opens.
+  */
+ static struct page *pcpu_km_alloc_contig(int order, bool nowait)
+ {
+@@ -73,7 +75,8 @@ static struct page *pcpu_km_alloc_contig(int order, bool nowait)
+ 
+ 	if (nowait)
+ 		noreclaim = memalloc_noreclaim_save();
+-	pages = alloc_contig_pages(1UL << order, GFP_KERNEL | __GFP_NOWARN,
++	pages = alloc_contig_pages(1UL << order,
++				   GFP_KERNEL | __GFP_NOWARN | __GFP_NOMEMALLOC,
+ 				   numa_mem_id(), NULL);
+ 	if (nowait)
+ 		memalloc_noreclaim_restore(noreclaim);
+diff --git a/mm/slub.c b/mm/slub.c
+--- a/mm/slub.c
++++ b/mm/slub.c
+@@ -5442,9 +5442,12 @@ static bool kmalloc_large_may_empty_range(gfp_t flags, unsigned int order)
+  * Empty an aligned range: its clean page cache is dropped, the rest
+  * migrated. This is what direct compaction does for the ranges its scanners
+  * find, and it runs under PF_MEMALLOC as there, so that migration does not
+- * wait for a folio that the caller may hold locked. The block is a frozen
+- * compound page like the page allocator's, so kfree() needs to know nothing
+- * of where it came from.
++ * wait for a folio that the caller may hold locked. Direct compaction
++ * migrates to free pages that its own scanner took; here the page allocator
++ * gives them, and with __GFP_NOMEMALLOC it gives none from the reserves,
++ * which PF_MEMALLOC would open: down to the min watermark and no further.
++ * The block is a frozen compound page like the page allocator's, so kfree()
++ * needs to know nothing of where it came from.
+  */
+ static struct page *kmalloc_large_empty_range(gfp_t flags, unsigned int order,
+ 					      int node)
+@@ -5454,7 +5457,7 @@ static struct page *kmalloc_large_empty_range(gfp_t flags, unsigned int order,
+ 
+ 	page = alloc_contig_frozen_pages_noprof(1UL << order,
+ 			GFP_KERNEL | __GFP_COMP | __GFP_NOWARN |
+-			(flags & __GFP_ZERO),
++			__GFP_NOMEMALLOC | (flags & __GFP_ZERO),
+ 			node == NUMA_NO_NODE ? numa_mem_id() : node, NULL);
+ 	memalloc_noreclaim_restore(noreclaim);
+ 

@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 14:34:36 +0100
+Subject: [PATCH] wasm: /dev/mem and the nofault accessors stay within the
+ kernel's memory
+
+The kernel's memory is the linear memory from CONFIG_KERNEL_START
+(memory_start, 64 KiB) to memory.size (memory_end). Below it lies the
+guard of NULL, where a load finds zeros and a store goes unnoticed; past
+it a load or store traps the whole machine.
+
+/dev/mem (CONFIG_DEVMEM, without STRICT_DEVMEM) took the generic bounds:
+reads and writes up to high_memory, and mmap() at any address. A mapping
+past memory.size, such as one of the virtio-mmio registers at 1 TiB, gave
+user space a page table entry for an address that is no memory, and the
+first system call that read it (kw_user_addr()) trapped the machine. A
+mapping or a write below 64 KiB changed what the kernel's NULL pointers
+find. The architecture defines the bounds now
+(ARCH_HAS_VALID_PHYS_ADDR_RANGE): /dev/mem reads, writes and maps the
+kernel's memory and nothing else, and refuses the rest with EINVAL
+(mmap()) or EFAULT (read() and write()).
+
+The nofault accessors (copy_from_kernel_nofault() and the rest, which BPF
+probe reads hand any pointer) are bounded below as well: a read at NULL
+or near it gave zeros and succeeded, and a write changed the guard. Both
+fail now, as at NULL on other architectures. Nothing of the kernel lies
+below memory_start: the linker places its data from CONFIG_KERNEL_START
+on, and memblock starts there.
+
+
+fault.c's comments named Sv39, three levels; the user page tables are
+Sv48's four (asm/pgtable.h).
+
+diff --git a/arch/wasm/include/asm/io.h b/arch/wasm/include/asm/io.h
+--- a/arch/wasm/include/asm/io.h
++++ b/arch/wasm/include/asm/io.h
+@@ -93,6 +93,11 @@ static inline void iounmap(volatile void __iomem *addr)
+ }
+ #define iounmap iounmap
+ 
++/* /dev/mem reaches the kernel's memory and nothing else (mm/init.c). */
++#define ARCH_HAS_VALID_PHYS_ADDR_RANGE
++int valid_phys_addr_range(phys_addr_t addr, size_t size);
++int valid_mmap_phys_addr_range(unsigned long pfn, size_t size);
++
+ #include <asm-generic/io.h>
+ 
+ #endif /* _ASM_WASM_IO_H */
+diff --git a/arch/wasm/include/asm/uaccess.h b/arch/wasm/include/asm/uaccess.h
+--- a/arch/wasm/include/asm/uaccess.h
++++ b/arch/wasm/include/asm/uaccess.h
+@@ -93,11 +93,15 @@ static inline int __put_user_fn(size_t size, void __user *to, void *from)
+  * Kernel memory is the linear memory: an access past its end traps the
+  * whole instance instead of faulting. BPF probe reads (bpf_probe_read_kernel,
+  * PROBE_MEM loads on the interpreter) hand any pointer here, so bound it.
+- * Low addresses do not trap on wasm and kernel data may start in the first
+- * page, so there is no lower bound.
++ * Low addresses do not trap on wasm: below the kernel's memory, which
++ * begins at CONFIG_KERNEL_START (memory_start), lies the guard of NULL,
++ * where a load finds zeros and a store goes unnoticed. Nothing of the
++ * kernel is there, so an access there fails, as one at NULL faults
++ * elsewhere.
+  */
+ #define __wasm_kernel_nofault_ok(p, size)				\
+-	((unsigned long)(p) <=						\
++	((unsigned long)(p) >= CONFIG_KERNEL_START &&			\
++	 (unsigned long)(p) <=						\
+ 	 __builtin_wasm_memory_size(0) * 65536UL - (size))
+ 
+ #define __get_kernel_nofault(dst, src, type, err_label)			\
+diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
+--- a/arch/wasm/mm/fault.c
++++ b/arch/wasm/mm/fault.c
+@@ -2,10 +2,10 @@
+ /*
+  * Page faults and user memory access.
+  *
+- * User memory is reachable only through the Sv39 page tables. Faults come
+- * from two places: the kwemu CPU (KW_EV_FAULT while running user code) and
+- * the uaccess helpers below, which walk the tables in software and fault
+- * pages in as a hardware page-table walker + fault handler would.
++ * User memory is reachable only through the Sv48 page tables (asm/pgtable.h).
++ * Faults come from two places: the kwemu CPU (KW_EV_FAULT while running user
++ * code) and the uaccess helpers below, which walk the tables in software and
++ * fault pages in as a hardware page-table walker + fault handler would.
+  */
+ 
+ #include <linux/mm.h>
+diff --git a/arch/wasm/mm/init.c b/arch/wasm/mm/init.c
+--- a/arch/wasm/mm/init.c
++++ b/arch/wasm/mm/init.c
+@@ -20,6 +20,28 @@ void __init paging_init(void)
+ {
+ }
+ 
++/*
++ * What /dev/mem reads, writes and maps: the kernel's memory, from
++ * memory_start to memory_end. Below it lies the guard of NULL
++ * (CONFIG_KERNEL_START), which a NULL pointer of the kernel should find
++ * as it was. Past memory.size there is nothing, and a load from there
++ * traps the whole machine: a user mapping of such an address did once the
++ * kernel read it (kw_user_addr()). The registers of the host's devices
++ * (WASM_MMIO_BASE) are no memory either, as an access to them is a call
++ * of the host.
++ */
++int valid_phys_addr_range(phys_addr_t addr, size_t size)
++{
++	return addr >= memory_start && addr <= memory_end &&
++	       size <= memory_end - addr;
++}
++
++int valid_mmap_phys_addr_range(unsigned long pfn, size_t size)
++{
++	return pfn <= PHYS_PFN(memory_end) &&
++	       valid_phys_addr_range(PFN_PHYS(pfn), size);
++}
++
+ pgd_t *pgd_alloc(struct mm_struct *mm)
+ {
+ 	return __pgd_alloc(mm, 0);

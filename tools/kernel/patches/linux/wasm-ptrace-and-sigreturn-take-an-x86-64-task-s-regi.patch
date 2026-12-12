@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 14:28:06 +0100
+Subject: [PATCH] wasm: ptrace and sigreturn take an x86-64 task's registers as
+ x86-64
+
+arch/wasm runs x86-64 programs beside arm64 ones (CONFIG_WASM_X86), with
+x86-64's ptrace requests and regsets for them, and x86-64's signal
+frame. Some of what they take was not taken as on x86-64:
+
+- A write of the general registers (SETREGS, NT_PRSTATUS, POKEUSER) that
+  had a selector which the task could not load failed with EINVAL after
+  it had written the other registers and the selectors, the bad one
+  among them, and some of the segment caches. x86-64 refuses a null CS
+  or SS and a selector of the wrong privilege with EIO; now these and
+  one that the task cannot load fail with EIO before anything is
+  written.
+- struct user of x86-64 has error_code and fault_address after the debug
+  registers, 928 bytes, not 912: PEEKUSER of those two failed, where
+  x86-64 reads 0. POKEUSER of DR4 or DR5, which x86-64 refuses,
+  succeeded.
+- A write of NT_X86_XSTATE took the x87 and SSE state from the image
+  whatever its XSTATE_BV said, and MXCSR with it. Now, as x86-64's
+  copy_uabi_to_xstate(), a component that XSTATE_BV leaves out is
+  initial, x87's and SSE's as the others, and MXCSR is the image's only
+  if XSTATE_BV has x87, SSE or AVX, the task's otherwise. MXCSR with a
+  reserved bit set is refused with EINVAL there and in NT_PRFPREG.
+- rt_sigreturn with a frame whose fpstate is NULL kept the handler's FP
+  state, where x86-64 has the initial state.
+
+diff --git a/arch/wasm/kernel/x86_ptrace.c b/arch/wasm/kernel/x86_ptrace.c
+--- a/arch/wasm/kernel/x86_ptrace.c
++++ b/arch/wasm/kernel/x86_ptrace.c
+@@ -51,41 +51,67 @@ static void kw_regs_to_user64(const struct pt_regs *regs, struct x86_user_regs_s
+ 	ur->gs = regs->x86.gs;
+ }
+ 
++/* As x86-64's invalid_selector(): one of another privilege than user's. */
++static bool x86_invalid_selector(u16 selector)
++{
++	return selector && (selector & 3) != 3;
++}
++
++/*
++ * As x86-64's putreg() of every register: a base past user space, a null
++ * CS or SS, or a selector of the wrong privilege is refused with -EIO, and
++ * so is one that the task cannot load, which x86-64 would have it fault on
++ * when it returns to user mode. Nothing is written then: the selectors are
++ * loaded first, and what the loads wrote is put back if one fails.
++ */
+ static int kw_user64_to_regs(struct pt_regs *regs, const struct x86_user_regs_struct *ur)
+ {
+-	/* As x86-64's putreg(): a base past user space is refused. */
++	struct kw_x64_regs *r = &regs->x86;
++	/* What kw_x64_load_segment() writes: fs_base up to the segment caches. */
++	u8 segments[offsetof(struct kw_x64_regs, mxcsr) -
++		    offsetof(struct kw_x64_regs, fs_base)];
++
+ 	if (ur->fs_base >= TASK_SIZE_X86 || ur->gs_base >= TASK_SIZE_X86)
+ 		return -EIO;
+-	regs->x86.gpr[X64_R15] = ur->r15;
+-	regs->x86.gpr[X64_R14] = ur->r14;
+-	regs->x86.gpr[X64_R13] = ur->r13;
+-	regs->x86.gpr[X64_R12] = ur->r12;
+-	regs->x86.gpr[X64_RBP] = ur->bp;
+-	regs->x86.gpr[X64_RBX] = ur->bx;
+-	regs->x86.gpr[X64_R11] = ur->r11;
+-	regs->x86.gpr[X64_R10] = ur->r10;
+-	regs->x86.gpr[X64_R9] = ur->r9;
+-	regs->x86.gpr[X64_R8] = ur->r8;
+-	regs->x86.gpr[X64_RAX] = ur->ax;
+-	regs->x86.gpr[X64_RCX] = ur->cx;
+-	regs->x86.gpr[X64_RDX] = ur->dx;
+-	regs->x86.gpr[X64_RSI] = ur->si;
+-	regs->x86.gpr[X64_RDI] = ur->di;
++	if (!(u16)ur->cs || !(u16)ur->ss ||
++	    x86_invalid_selector(ur->cs) || x86_invalid_selector(ur->ss) ||
++	    x86_invalid_selector(ur->ds) || x86_invalid_selector(ur->es) ||
++	    x86_invalid_selector(ur->fs) || x86_invalid_selector(ur->gs))
++		return -EIO;
++	memcpy(segments, &r->fs_base, sizeof(segments));
++	r->cs = ur->cs;
++	r->ss = ur->ss;
++	r->ds = ur->ds;
++	r->es = ur->es;
++	r->fs = ur->fs;
++	r->gs = ur->gs;
++	if (kw_reload_segment_caches(r, 0x3f)) {
++		memcpy(&r->fs_base, segments, sizeof(segments));
++		return -EIO;
++	}
++
++	r->gpr[X64_R15] = ur->r15;
++	r->gpr[X64_R14] = ur->r14;
++	r->gpr[X64_R13] = ur->r13;
++	r->gpr[X64_R12] = ur->r12;
++	r->gpr[X64_RBP] = ur->bp;
++	r->gpr[X64_RBX] = ur->bx;
++	r->gpr[X64_R11] = ur->r11;
++	r->gpr[X64_R10] = ur->r10;
++	r->gpr[X64_R9] = ur->r9;
++	r->gpr[X64_R8] = ur->r8;
++	r->gpr[X64_RAX] = ur->ax;
++	r->gpr[X64_RCX] = ur->cx;
++	r->gpr[X64_RDX] = ur->dx;
++	r->gpr[X64_RSI] = ur->si;
++	r->gpr[X64_RDI] = ur->di;
+ 	regs->orig_ax = ur->orig_ax;
+ 	regs->syscallno = (int)ur->orig_ax;
+-	regs->x86.rip = ur->ip;
+-	regs->x86.rflags = (regs->x86.rflags & ~X86_FIX_EFLAGS) | (ur->flags & X86_FIX_EFLAGS);
+-	regs->x86.gpr[X64_RSP] = ur->sp;
+-	regs->x86.cs = ur->cs;
+-	regs->x86.ss = ur->ss;
+-	regs->x86.ds = ur->ds;
+-	regs->x86.es = ur->es;
+-	regs->x86.fs = ur->fs;
+-	regs->x86.gs = ur->gs;
+-	if (kw_reload_segment_caches(&regs->x86, 0x3f))
+-		return -EINVAL;
+-	regs->x86.fs_base = ur->fs_base;
+-	regs->x86.gs_base = ur->gs_base;
++	r->rip = ur->ip;
++	r->rflags = (r->rflags & ~X86_FIX_EFLAGS) | (ur->flags & X86_FIX_EFLAGS);
++	r->gpr[X64_RSP] = ur->sp;
++	r->fs_base = ur->fs_base;
++	r->gs_base = ur->gs_base;
+ 	return 0;
+ }
+ 
+@@ -136,6 +162,9 @@ static int fpr64_set(struct task_struct *target,
+ 	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &fx, 0, sizeof(fx));
+ 	if (ret)
+ 		return ret;
++	/* As x86-64's xfpregs_set(): MXCSR has no reserved bit set. */
++	if (fx.mxcsr & ~0xffffU)
++		return -EINVAL;
+ 	kw_restore_fxsave(&regs->x86, &fx);
+ 	return 0;
+ }
+@@ -178,7 +207,7 @@ static int xstateregs_set(struct task_struct *target,
+ {
+ 	struct kw_x64_regs *r = &task_pt_regs(target)->x86;
+ 	unsigned int size = kw_xstate_size(r->xcr0);
+-	u64 hdr[8];
++	u64 hdr[8], bv;
+ 	u8 *x;
+ 	int ret;
+ 
+@@ -190,12 +219,34 @@ static int xstateregs_set(struct task_struct *target,
+ 	kw_save_xstate(r, x);
+ 	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, x, 0, size);
+ 	memcpy(hdr, x + 512, sizeof(hdr));
++	bv = hdr[0];
+ 	/* As x86's validate_user_xstate_header(): XCR0's features, standard format. */
+-	if (!ret && ((hdr[0] & ~r->xcr0) ||
++	if (!ret && ((bv & ~r->xcr0) ||
+ 		     memchr_inv(&hdr[1], 0, sizeof(hdr) - sizeof(hdr[0]))))
+ 		ret = -EINVAL;
+-	if (!ret)
++	/*
++	 * As x86-64's copy_uabi_to_xstate(): MXCSR is the image's, with no
++	 * reserved bit set, if XSTATE_BV has x87, SSE or AVX, and the task's
++	 * otherwise; a component that XSTATE_BV leaves out is in its initial
++	 * state, x87's and SSE's as the others (kw_restore_xstate()).
++	 */
++	if (!ret) {
++		if (!(bv & 7))
++			memcpy(x + 24, &r->mxcsr, sizeof(r->mxcsr));
++		else if (*(u32 *)(x + 24) & ~0xffffU)
++			ret = -EINVAL;
++	}
++	if (!ret) {
++		if (!(bv & 1)) {
++			/* x87's initial state: FCW 0x37f, the registers empty. */
++			memset(x, 0, 24);
++			*(u16 *)x = 0x037f;
++			memset(x + 32, 0, 128);
++		}
++		if (!(bv & 2))
++			memset(x + 160, 0, 256);
+ 		kw_restore_xstate(r, x);
++	}
+ 	kfree(x);
+ 	return ret;
+ }
+@@ -242,11 +293,13 @@ const struct user_regset_view x86_user_regset_view = {
+ 
+ /*
+  * struct user of x86-64 (sys/user.h): the general registers first, the
+- * debug registers at 848, and 912 bytes in all. What lies between, a core
+- * dump's bookkeeping, reads as 0, as on x86-64.
++ * debug registers at 848, then error_code and fault_address, 928 bytes in
++ * all. What is not a register, a core dump's bookkeeping, reads as 0 and
++ * cannot be written, as on x86-64.
+  */
+ #define X86_USER_DEBUGREG	848
+-#define X86_USER_SIZE		912
++#define X86_USER_DEBUGREG_END	(X86_USER_DEBUGREG + 8 * sizeof(unsigned long))
++#define X86_USER_SIZE		928
+ 
+ /* A register of user_regs_struct, by its offset: x86-64's getreg(). */
+ static unsigned long x86_getreg(struct task_struct *child, unsigned long offset)
+@@ -272,7 +325,8 @@ static int x86_putreg(struct task_struct *child, unsigned long offset,
+ /*
+  * The requests of an x86 tracer for an x86 tracee, as x86-64's
+  * arch_ptrace() has them; any other goes to ptrace_request(). The task has
+- * no debug registers: they read as 0, and only 0 can be written to them.
++ * no debug registers: they read as 0, and only 0 can be written to them,
++ * but to DR4 and DR5, which x86-64 does not have either.
+  */
+ long x86_arch_ptrace(struct task_struct *child, long request,
+ 		     unsigned long addr, unsigned long data)
+@@ -290,7 +344,9 @@ long x86_arch_ptrace(struct task_struct *child, long request,
+ 			return -EIO;
+ 		if (addr < sizeof(struct x86_user_regs_struct))
+ 			return x86_putreg(child, addr, data);
+-		if (addr >= X86_USER_DEBUGREG && !data)
++		if (addr >= X86_USER_DEBUGREG && addr < X86_USER_DEBUGREG_END &&
++		    (addr - X86_USER_DEBUGREG) / sizeof(data) != 4 &&
++		    (addr - X86_USER_DEBUGREG) / sizeof(data) != 5 && !data)
+ 			return 0;
+ 		return -EIO;
+ 	case X86_PTRACE_GETREGS:
+diff --git a/arch/wasm/kernel/x86_signal.c b/arch/wasm/kernel/x86_signal.c
+--- a/arch/wasm/kernel/x86_signal.c
++++ b/arch/wasm/kernel/x86_signal.c
+@@ -77,8 +77,6 @@ static int restore_xstate_from_user(struct kw_x64_regs *r, const void __user *fp
+ 	u8 *x;
+ 	int err;
+ 
+-	if (!fp)
+-		return 0;
+ 	if (copy_from_user(&sw, &fp64->sw_reserved, sizeof(sw)))
+ 		return -EFAULT;
+ 	if (sw.magic1 == FP_XSTATE_MAGIC1 && sw.xstate_size >= 576 &&
+@@ -126,8 +124,12 @@ static int restore_xstate_from_user(struct kw_x64_regs *r, const void __user *fp
+ 	return err;
+ }
+ 
+-/* A signal handler starts with the architectural initial FP state. The
+- * interrupted state is already in its frame, and sigreturn restores it. */
++/*
++ * The architectural initial FP state, of every component. A signal handler
++ * starts with it (the interrupted state is in its frame, which sigreturn
++ * restores), and so does what follows a sigreturn whose frame has no FP
++ * state (fpstate NULL), as x86-64's fpu__restore_sig() has it.
++ */
+ static void clear_signal_xstate(struct kw_x64_regs *r)
+ {
+ 	r->mxcsr = 0x1f80;
+@@ -276,7 +278,9 @@ SYSCALL_DEFINE0(x86_rt_sigreturn)
+ 	regs->x86.ss = __USER_DS;
+ 	if (kw_reload_segment_caches(&regs->x86, 0x0f))
+ 		goto badframe;
+-	if (sc.fpstate && restore_xstate_from_user(&regs->x86, (const void __user *)sc.fpstate))
++	if (!sc.fpstate)
++		clear_signal_xstate(&regs->x86);
++	else if (restore_xstate_from_user(&regs->x86, (const void __user *)sc.fpstate))
+ 		goto badframe;
+ 	/* As x86-64's: the frame's rax is no syscall's result to restart. */
+ 	regs->orig_ax = -1;

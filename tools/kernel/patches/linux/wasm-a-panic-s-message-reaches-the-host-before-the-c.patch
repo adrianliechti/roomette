@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 14:24:09 +0100
+Subject: [PATCH] wasm: a panic's message reaches the host before the console's
+ flush
+
+The panic notifier, the last that panic() calls, flushed the console and
+then wrote the panic's message to standard error on its way out of the
+machine. The flush takes the locks of the console's drivers: hvc0's is
+the virtqueue of the host's virtio-console, which the driver holds while
+it waits for the host to return a buffer. A CPU that panic() could not
+stop may hold it, and so may the panicking CPU itself when it panicked in
+the console; the flush then never ended, and the host learnt neither the
+message nor that there was a panic.
+
+The notifier now writes the message to standard error first, which takes
+no lock, then flushes the console and ends the machine as panicked
+(proc_exit(253), ExitPanic). wasm_panic() was that write and the exit in
+one; the two are apart, wasm_panic_message() and wasm_halt() with
+WASM_EXIT_PANIC.
+
+The notifier does not return, as before, so that kernel.panic
+(panic_timeout) does not apply: panic() neither waits nor restarts the
+machine, whatever the sysctl says (kubelet sets 10), and the host learns
+of the panic at once and decides what follows. The comment says so.
+
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -35,10 +35,11 @@ struct task_struct;
+ /* WASI wrappers (wasi.c). */
+ u64 wasm_cpu_clock_get_monotonic(void);
+ u64 wasm_clock_get_realtime(void);
+-/* Power off (0), halt (1) or restart (2): proc_exit(code). */
++/* Power off (0), halt (1), restart (2) or panic: proc_exit(code). */
++#define WASM_EXIT_PANIC		253
+ void __noreturn wasm_halt(int code);
+-/* Panic text to stderr, then proc_exit(253). */
+-void __noreturn wasm_panic(const char *msg);
++/* A panic's message to standard error (any CPU, no lock). */
++void wasm_panic_message(const char *msg);
+ /* (JSPI) Sleep until @timeout_ns passes (-1: forever) or a host event. */
+ void wasm_idle(long long timeout_ns);
+ /* (JSPI) Let the host event loop run (its devices, timers) and come back. */
+diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
+--- a/arch/wasm/kernel/setup.c
++++ b/arch/wasm/kernel/setup.c
+@@ -54,13 +54,23 @@ static struct console wasm_boot_console = {
+ 
+ /*
+  * A panic ends the machine and tells the host why: the last of the panic
+- * notifiers, once the console has what the kernel had to say.
++ * notifiers. The host has the message first, on standard error, which
++ * takes no lock. The console's flush comes after it: it takes the locks of
++ * the console's drivers (hvc0's virtqueue), which a CPU that panic() could
++ * not stop may hold, or this one when it panicked in the console, and then
++ * never ends. The machine ends as panicked once the console has what the
++ * kernel had to say.
++ *
++ * The notifier does not return, so that kernel.panic (panic_timeout) does
++ * not apply: panic() neither waits nor restarts the machine, and what
++ * follows a panic is the host's to decide.
+  */
+ static int wasm_panic_event(struct notifier_block *nb, unsigned long event,
+ 			    void *msg)
+ {
++	wasm_panic_message(msg);
+ 	console_flush_on_panic(CONSOLE_FLUSH_PENDING);
+-	wasm_panic(msg);
++	wasm_halt(WASM_EXIT_PANIC);
+ }
+ 
+ static struct notifier_block wasm_panic_block = {
+diff --git a/arch/wasm/kernel/wasi.c b/arch/wasm/kernel/wasi.c
+--- a/arch/wasm/kernel/wasi.c
++++ b/arch/wasm/kernel/wasi.c
+@@ -31,8 +31,6 @@
+ #include <asm/wasi.h>
+ #include <asm/wasm.h>
+ 
+-#define WASI_EXIT_PANIC		253
+-
+ /* Subscription userdata. */
+ #define WASI_POLL_CLOCK		BIT(0)
+ 
+@@ -108,11 +106,10 @@ static ssize_t wasi_write(u32 fd, const u8 *buf, size_t count)
+ 	return done;
+ }
+ 
+-void __noreturn wasm_panic(const char *msg)
++void wasm_panic_message(const char *msg)
+ {
+ 	wasi_write(2, msg, strlen(msg));
+ 	wasi_write(2, "\n", 1);
+-	wasi_proc_exit(WASI_EXIT_PANIC);
+ }
+ 
+ ssize_t wasm_console_write(const u8 *buf, size_t count)

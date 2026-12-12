@@ -1,9 +1,9 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Adrian Liechti <adrian@monobox.ch>
+From: Roomette contributors <build@roomette.invalid>
 Date: Mon, 30 Nov 2026 20:42:07 GMT
 Subject: [PATCH] wasm: emit built-in module information as a custom section
 
-Linux 7.3.7 extracts .modinfo from vmlinux.unstripped with objcopy.
+Linux extracts .modinfo from vmlinux.unstripped with objcopy.
 A C section attribute puts Wasm globals in linear memory, where objcopy
 cannot find an object section of that name. Emit each record into a Wasm
 custom section so lld concatenates it across objects. Linux can then

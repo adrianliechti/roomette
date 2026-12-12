@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 14:26:54 +0100
+Subject: [PATCH] wasm: syscall user dispatch, which lets the vDSO's sigreturn
+ through
+
+arch_syscall_is_vdso_sigreturn() said no for every call. Its one user is
+syscall user dispatch (PR_SET_SYSCALL_USER_DISPATCH), which sends a task
+SIGSYS for its system calls from outside the range that it named, and
+must let through the rt_sigreturn of the vDSO's trampoline, to which a
+handler without SA_RESTORER returns: a handler returning there would get
+its own SIGSYS instead. The port did not offer dispatch, so the answer
+was never asked for.
+
+The port uses the generic entry code, which has dispatch, and the vDSOs
+of both ISAs have a trampoline (arm64's mov x8, #139; svc #0, x86-64's
+mov $15, %rax; syscall). The function now says whether the pc is right
+past that system call instruction, which ends the trampoline: the
+trampoline's offset and size, which the vDSO's build takes from its
+symbol, after the task's sigpage. The architecture selects
+ARCH_SUPPORTS_SYSCALL_USER_DISPATCH, so that arm64 and x86-64 programs
+have dispatch, as on x86 (Wine uses it for the system calls of Windows
+programs). SIGSYS has si_call_addr, the call's number and its
+AUDIT_ARCH, and the call's registers are as they were before it
+(syscall_rollback()).
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -34,6 +34,7 @@ config WASM
+ 	select GENERIC_GETTIMEOFDAY
+ 	select GENERIC_SCHED_CLOCK
+ 	select HAVE_SYSCALL_TRACEPOINTS
++	select ARCH_SUPPORTS_SYSCALL_USER_DISPATCH
+ 	select ARCH_USE_BUILTIN_BSWAP
+ 	select ARCH_HAS_UBSAN
+ 	select ARCH_HAS_SYSCALL_WRAPPER
+diff --git a/arch/wasm/include/asm/syscall.h b/arch/wasm/include/asm/syscall.h
+--- a/arch/wasm/include/asm/syscall.h
++++ b/arch/wasm/include/asm/syscall.h
+@@ -121,10 +121,12 @@ static inline int syscall_get_arch(struct task_struct *task)
+ 	return AUDIT_ARCH_AARCH64;
+ }
+ 
+-static inline bool arch_syscall_is_vdso_sigreturn(struct pt_regs *regs)
+-{
+-	return false;
+-}
++/*
++ * Syscall user dispatch lets this call through wherever it comes from: the
++ * vDSO's rt_sigreturn, to which a handler without SA_RESTORER returns
++ * (vdso/vdso.c).
++ */
++bool arch_syscall_is_vdso_sigreturn(struct pt_regs *regs);
+ 
+ asmlinkage long __wasm_sys_ni_syscall(const struct pt_regs *);
+ 
+diff --git a/arch/wasm/vdso/Makefile b/arch/wasm/vdso/Makefile
+--- a/arch/wasm/vdso/Makefile
++++ b/arch/wasm/vdso/Makefile
+@@ -28,7 +28,8 @@ VDSO_LDFLAGS := -shared -soname=linux-vdso.so.1 --hash-style=both \
+ VDSO_EMULATION_arm64 := aarch64linux
+ VDSO_EMULATION_x86 := elf_x86_64
+ 
+-# The trampoline of each, for handlers without SA_RESTORER.
++# The trampoline of each, for handlers without SA_RESTORER: its offset, and
++# its size, where its system call returns.
+ VDSO_SIGRETURN_arm64 := __kernel_rt_sigreturn
+ VDSO_SIGRETURN_x86 := __vdso_rt_sigreturn
+ 
+@@ -55,8 +56,8 @@ quiet_cmd_vdso_image = VDSOIMG $@
+ 		echo 'static const unsigned char vdso_$*_image[] = {'; \
+ 		od -An -v -tx1 $< | sed -e 's/\([0-9a-f][0-9a-f]\)/0x\1,/g'; \
+ 		echo '};'; \
+-		$(NM) $< | sed -n 's/^0*\([0-9a-f][0-9a-f]*\) [tT] $(VDSO_SIGRETURN_$*)$$/static const unsigned long vdso_$*_sigreturn = 0x\1;/p'; \
+-	} > $@ && grep -q sigreturn $@ || { rm -f $@; false; }
++		$(NM) -S $< | sed -n 's/^0*\([0-9a-f][0-9a-f]*\) 0*\([0-9a-f][0-9a-f]*\) [tT] $(VDSO_SIGRETURN_$*)$$/static const unsigned long vdso_$*_sigreturn = 0x\1, vdso_$*_sigreturn_size = 0x\2;/p'; \
++	} > $@ && grep -q sigreturn_size $@ || { rm -f $@; false; }
+ 
+ $(obj)/vdso-%-image.h: $(obj)/vdso-%.so FORCE
+ 	$(call if_changed,vdso_image)
+diff --git a/arch/wasm/vdso/vdso.c b/arch/wasm/vdso/vdso.c
+--- a/arch/wasm/vdso/vdso.c
++++ b/arch/wasm/vdso/vdso.c
+@@ -17,6 +17,7 @@
+ #include <vdso/clocksource.h>
+ #include <vdso/datapage.h>
+ #include <asm/elf.h>
++#include <asm/syscall.h>
+ 
+ #include "vdso.h"
+ #include "vdso-arm64-image.h"
+@@ -47,6 +48,7 @@ struct vdso_image {
+ 	const unsigned char *data;
+ 	unsigned long size;
+ 	unsigned long sigreturn;	/* the trampoline's offset */
++	unsigned long sigreturn_size;	/* its system call returns there */
+ 	struct page **pages;
+ 	struct vm_special_mapping mapping;
+ };
+@@ -65,6 +67,7 @@ static struct vdso_image vdso_arm64 = {
+ 	.data = vdso_arm64_image,
+ 	.size = sizeof(vdso_arm64_image),
+ 	.sigreturn = vdso_arm64_sigreturn,
++	.sigreturn_size = vdso_arm64_sigreturn_size,
+ 	.mapping = { .name = "[vdso]", .mremap = vdso_mremap },
+ };
+ 
+@@ -73,6 +76,7 @@ static struct vdso_image vdso_x86 = {
+ 	.data = vdso_x86_image,
+ 	.size = sizeof(vdso_x86_image),
+ 	.sigreturn = vdso_x86_sigreturn,
++	.sigreturn_size = vdso_x86_sigreturn_size,
+ 	.mapping = { .name = "[vdso]", .mremap = vdso_mremap },
+ };
+ #endif
+@@ -111,6 +115,26 @@ static int __init vdso_init(void)
+ }
+ arch_initcall(vdso_init);
+ 
++/*
++ * Whether the system call in progress is the vDSO's rt_sigreturn, whose
++ * one system call instruction ends the trampoline, so that the pc is right
++ * past it: syscall user dispatch lets that through, or a handler that
++ * returns there would be sent its own SIGSYS. A task has the vDSO of its
++ * ISA, which only an exec changes.
++ */
++bool arch_syscall_is_vdso_sigreturn(struct pt_regs *regs)
++{
++	const struct vdso_image *image = &vdso_arm64;
++	unsigned long sigpage = current->mm->context.sigpage;
++
++#ifdef CONFIG_WASM_X86
++	if (pt_regs_is_x86(regs))
++		image = &vdso_x86;
++#endif
++	return sigpage &&
++	       instruction_pointer(regs) == sigpage + image->sigreturn_size;
++}
++
+ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
+ {
+ 	const unsigned long data = VDSO_NR_PAGES * PAGE_SIZE;

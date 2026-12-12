@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 14:33:31 +0100
+Subject: [PATCH] kthread: a thread started again from its park still runs
+ threadfn
+
+A kthread that parks before its thread function (a per-CPU thread of
+a CPU not yet online parks on the CPU that created it) is let go there
+(arch_kthread_restart_point()) and starts again on a fresh stack when
+it is woken on another CPU. It started in kthread_start(), which tests
+KTHREAD_SHOULD_STOP before the park. kthread_stop() of a parked thread
+sets that flag and unparks it: on its CPU the thread returned from the
+park and ran threadfn, which saw kthread_should_stop() and returned
+what kthread_stop() returns, but one that was woken elsewhere skipped
+threadfn, and kthread_stop() returned -EINTR. An smpboot thread frees
+its data and runs the cleanup of its hotplug thread in threadfn, so
+smpboot_destroy_threads() after a failed registration leaked them.
+
+The park restarts in kthread_start_parked() now, which parks again and
+runs threadfn, past the stop test, as the thread does on its CPU.
+
+diff --git a/kernel/kthread.c b/kernel/kthread.c
+--- a/kernel/kthread.c
++++ b/kernel/kthread.c
+@@ -257,12 +257,13 @@ void *kthread_probe_data(struct task_struct *task)
+ }
+ 
+ static int kthread_start(void *unused);
++static int kthread_start_parked(void *unused);
+ 
+ /*
+  * @restartable: before the thread function (kthread_start()), where the
+- * thread may be started again instead (arch_kthread_restart_point()): a
+- * per-CPU thread parks there, on the CPU that created it, until its CPU
+- * comes online.
++ * thread may be started again instead (arch_kthread_restart_point(), in
++ * kthread_start_parked()): a per-CPU thread parks there, on the CPU that
++ * created it, until its CPU comes online.
+  */
+ static void ___kthread_parkme(struct kthread *self, bool restartable)
+ {
+@@ -288,7 +289,7 @@ static void ___kthread_parkme(struct kthread *self, bool restartable)
+ 		preempt_disable();
+ 		complete(&self->parked);
+ 		if (restartable)
+-			arch_kthread_restart_point(kthread_start, NULL);
++			arch_kthread_restart_point(kthread_start_parked, NULL);
+ 		schedule_preempt_disabled();
+ 		preempt_enable();
+ 		if (restartable)
+@@ -450,8 +451,8 @@ static int kthread(void *_create)
+ /*
+  * The rest of kthread() after the first wakeup; it needs only current. An
+  * arch whose tasks stay on their CPU (ARCH_TASKS_STAY_ON_CPU) may enter it
+- * on a fresh stack instead, after kthread_bind() moved the new thread, and
+- * again after the park before threadfn.
++ * on a fresh stack instead, after kthread_bind() moved the new thread
++ * (and kthread_start_parked() after the park before threadfn).
+  */
+ static int kthread_start(void *unused)
+ {
+@@ -478,6 +479,20 @@ static int kthread_start(void *unused)
+ 	kthread_exit(ret);
+ }
+ 
++/*
++ * The park before threadfn, started again on a fresh stack. Past the stop
++ * test: a thread that kthread_stop() unparks runs threadfn, which sees
++ * kthread_should_stop() and returns what kthread_stop() returns, as one
++ * that unparks on its CPU does.
++ */
++static int kthread_start_parked(void *unused)
++{
++	struct kthread *self = to_kthread(current);
++
++	__kthread_parkme_restartable(self);
++	return self->threadfn(self->data);
++}
++
+ /* called from kernel_clone() to get node information for about to be created task */
+ int tsk_fork_get_node(struct task_struct *tsk)
+ {

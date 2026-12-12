@@ -124,6 +124,87 @@ exec /bin/busybox poweroff -f
 	}
 }
 
+// A seccomp filter sees an x86-64 program's system calls with x86-64's
+// AUDIT_ARCH and numbers, also those that it allows without running, from
+// the table of system calls that it always allows (testdata/seccomp.c). That
+// table was arm64's for both, so a filter of an arm64 program that killed
+// the system calls of every other architecture let an x86-64 program that it
+// ran make any: x86-64's mount, 165, was arm64's getrusage.
+func TestGuestSeccompArch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	files := map[string][]byte{"probe": amd64Probe, "init": []byte(`#!/bin/busybox sh
+B=/bin/busybox
+/seccomp-arm64 aarch64 $B true; echo "arm64 under arm64: $?"
+/seccomp-arm64 aarch64 /probe; echo "amd64 under arm64: $?"
+/seccomp-amd64 x86_64 /probe; echo " amd64 under amd64: $?"
+/seccomp-amd64 x86_64 $B true; echo "arm64 under amd64: $?"
+echo SECCOMP-DONE
+exec $B poweroff -f
+`)}
+	for _, name := range []string{"arm64", "amd64"} {
+		elf, err := os.ReadFile("testdata/seccomp-" + name + ".elf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		files["seccomp-"+name] = elf
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	var console bytes.Buffer
+	err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: files})
+	out := strings.ReplaceAll(console.String(), "\r", "")
+	if err != nil || !strings.Contains(out, "SECCOMP-DONE") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	// 159 is a death by SIGSYS, SECCOMP_RET_KILL_PROCESS's.
+	for _, want := range []string{"arm64 under arm64: 0\n", "amd64 under arm64: 159\n", "x86_64 amd64 under amd64: 42\n", "arm64 under amd64: 159\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q\n%s", want, out)
+		}
+	}
+}
+
+// What a debugger and a program that handles its own faults and system
+// calls see (testdata/debug.c): a breakpoint in the vDSO, which a tracer
+// writes into the tracee's copy of the page and the tracee then hits; an
+// arm64 tracer's syscall stops, which x7 tells apart; the address of an
+// arm64 alignment fault in SIGBUS and in the signal frame; and syscall user
+// dispatch, whose handler returns through the vDSO's sigreturn.
+func TestGuestDebug(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	files := map[string][]byte{"init": []byte(`#!/bin/busybox sh
+for m in vdso x7 align sud; do out=$(/debug-arm64 $m 2>&1); echo "arm64 $m: $out ($?)"; done
+for m in vdso sud; do out=$(/debug-amd64 $m 2>&1); echo "amd64 $m: $out ($?)"; done
+echo DEBUG-DONE
+exec /bin/busybox poweroff -f
+`)}
+	for _, name := range []string{"arm64", "amd64"} {
+		elf, err := os.ReadFile("testdata/debug-" + name + ".elf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		files["debug-"+name] = elf
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	var console bytes.Buffer
+	err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: files})
+	out := strings.ReplaceAll(console.String(), "\r", "")
+	if err != nil || !strings.Contains(out, "DEBUG-DONE") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for _, want := range []string{"arm64 vdso: vdso ok (0)", "arm64 x7: x7 ok (0)", "arm64 align: align ok (0)",
+		"arm64 sud: sud ok (0)", "amd64 vdso: vdso ok (0)", "amd64 sud: sud ok (0)"} {
+		if !strings.Contains(out, want+"\n") {
+			t.Errorf("no %q\n%s", want, out)
+		}
+	}
+}
+
 func TestKernelPoweroff(t *testing.T) {
 	if testing.Short() {
 		t.Skip("guest boot")

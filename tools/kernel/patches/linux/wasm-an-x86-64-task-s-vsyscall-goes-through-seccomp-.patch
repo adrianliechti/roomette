@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 14:24:58 +0100
+Subject: [PATCH] wasm: an x86-64 task's vsyscall goes through seccomp, with
+ interrupts on
+
+arch/wasm emulates x86-64's legacy vsyscall page for x86-64 tasks
+(CONFIG_WASM_X86): a call to gettimeofday, time or getcpu there faults,
+and the kernel runs the syscall and returns to the caller. It did that
+ahead of the entry from user mode, with interrupts off: reading the
+return address and writing the results may fault in a page, which may
+sleep, and the work that the return to user mode does was skipped,
+signals with it. Nor did seccomp see the call, so a filter that denied
+gettimeofday let a program have it from the vsyscall page.
+
+Now the call runs as on x86-64 (__emulate_vsyscall()), after the entry
+from user mode with interrupts on: seccomp sees it as the syscall, with
+rip at the vsyscall address, and may skip it, in which case the call
+returns what the filter set; a filter or tracer that changes its number
+or rip has the task die of SIGSYS. A call into the page at another
+offset, a stack with no return address, or a pointer that the call
+cannot write is the task's SIGSEGV at the call, with x86-64's log lines.
+getcpu ignores rdx, as x86-64's does.
+
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -245,6 +245,8 @@ static void a64_user_mode_loop(struct pt_regs *regs)
+ 
+ #ifdef CONFIG_WASM_X86
+ #include <linux/random.h>
++#include <linux/sched/signal.h>
++#include <linux/seccomp.h>
+ #include <asm/unistd_x86_64.h>
+ 
+ /*
+@@ -327,58 +329,187 @@ asmlinkage long __wasm_sys_gettimeofday(const struct pt_regs *regs);
+ asmlinkage long __wasm_sys_time(const struct pt_regs *regs);
+ asmlinkage long __wasm_sys_getcpu(const struct pt_regs *regs);
+ 
++#define X86_VSYSCALL_ADDR	0xffffffffff600000UL
++
++static void x86_warn_bad_vsyscall(const char *level, struct pt_regs *regs,
++				  const char *message)
++{
++	const struct kw_x64_regs *r = &regs->x86;
++
++	if (!show_unhandled_signals)
++		return;
++	printk_ratelimited("%s%s[%d] %s ip:%llx cs:%x sp:%llx ax:%llx si:%llx di:%llx\n",
++			   level, current->comm, task_pid_nr(current), message,
++			   r->rip, r->cs, r->gpr[X64_RSP], r->gpr[X64_RAX],
++			   r->gpr[X64_RSI], r->gpr[X64_RDI]);
++}
++
++/*
++ * As x86-64's write_ok_or_segv(): a pointer past user space is a SIGSEGV.
++ * That is x86-64's user space, which ends below 2^47, where access_ok()
++ * takes arm64's addresses, up to 2^48, for either.
++ */
++static bool x86_vsyscall_write_ok(struct pt_regs *regs, unsigned long ptr,
++				  size_t size)
++{
++	if (size <= TASK_SIZE_X86 && ptr <= TASK_SIZE_X86 - size)
++		return true;
++	current->thread.trap_nr = 14;
++	current->thread.error_code = 4 | 2;	/* a user's write */
++	regs->badaddr = ptr;
++	force_sig_fault(SIGSEGV, SEGV_MAPERR, (void __user *)ptr);
++	return false;
++}
++
+ /*
+  * The legacy vsyscall page (0xffffffffff600000: gettimeofday, time and
+- * getcpu at 0, 0x400 and 0x800), as x86-64's emulate mode: a call there
+- * faults, runs the syscall and returns to the caller. false leaves the
+- * fault to be the task's SIGSEGV.
++ * getcpu at 0, 0x400 and 0x800), as x86-64's emulate mode
++ * (__emulate_vsyscall()): a call there faults, runs the syscall and returns
++ * to the caller. It runs where the page fault handler would, after the entry
++ * from user mode and with interrupts on, since reading the caller's address
++ * and writing the results may fault in pages. seccomp sees the call as the
++ * syscall at the vsyscall address, and may skip it but not change its number
++ * or the address: the task dies of SIGSYS then. As on x86-64 a tracer has no
++ * syscall stops for it, only seccomp's (SECCOMP_RET_TRACE). A call into the
++ * page elsewhere, a stack that has no return address, or a pointer that the
++ * call cannot write is the task's SIGSEGV, at the call. false: not a call
++ * that x86-64 emulates, which is the page fault it was.
+  */
+ static bool x86_emulate_vsyscall(struct pt_regs *regs, unsigned long addr)
+ {
+ 	struct kw_x64_regs *r = &regs->x86;
+-	u64 ret_addr = 0;
+-	long ret;
++	unsigned long caller;
++	long ret = -EFAULT;
++	bool skip;
++	int nr;
+ 
+-	if (r->is_compat || get_user(ret_addr, (u64 __user *)r->gpr[X64_RSP]))
++	if (r->is_compat)
+ 		return false;
+-	x86_syscall_args(regs);
+-	switch (addr & 0xfffUL) {
++
++	switch (addr - X86_VSYSCALL_ADDR) {
+ 	case 0x000:
+-		ret = __wasm_sys_gettimeofday(regs);
++		nr = __NR_x86_gettimeofday;
+ 		break;
+ 	case 0x400:
+-		ret = __wasm_sys_time(regs);
++		nr = __NR_x86_time;
+ 		break;
+ 	case 0x800:
+-		ret = __wasm_sys_getcpu(regs);
++		nr = __NR_x86_getcpu;
+ 		break;
+ 	default:
+-		return false;
++		x86_warn_bad_vsyscall(KERN_WARNING, regs,
++				      "misaligned vsyscall (exploit attempt or buggy program) -- look up the vsyscall kernel parameter if you need a workaround");
++		goto sigsegv;
++	}
++
++	if (get_user(caller, (unsigned long __user *)r->gpr[X64_RSP])) {
++		x86_warn_bad_vsyscall(KERN_WARNING, regs,
++				      "vsyscall with bad stack (exploit attempt?)");
++		goto sigsegv;
++	}
++
++	/* NULL is valid, and means that the call writes nothing there. */
++	switch (nr) {
++	case __NR_x86_gettimeofday:
++		if (!x86_vsyscall_write_ok(regs, r->gpr[X64_RDI],
++					   sizeof(struct __kernel_old_timeval)) ||
++		    !x86_vsyscall_write_ok(regs, r->gpr[X64_RSI],
++					   sizeof(struct timezone)))
++			goto check_fault;
++		break;
++	case __NR_x86_time:
++		if (!x86_vsyscall_write_ok(regs, r->gpr[X64_RDI],
++					   sizeof(__kernel_old_time_t)))
++			goto check_fault;
++		break;
++	case __NR_x86_getcpu:
++		if (!x86_vsyscall_write_ok(regs, r->gpr[X64_RDI], sizeof(unsigned int)) ||
++		    !x86_vsyscall_write_ok(regs, r->gpr[X64_RSI], sizeof(unsigned int)))
++			goto check_fault;
++		break;
+ 	}
++
+ 	/*
+-	 * As x86-64's emulate_vsyscall(): a bad pointer is the caller's
+-	 * SIGSEGV, at the call, not an error that it returns.
++	 * seccomp, with rip at the vsyscall address. A filter that skips the
++	 * call sets rax (it is -ENOSYS otherwise), as for any syscall.
+ 	 */
+-	if (ret == -EFAULT)
+-		return false;
++	regs->orig_ax = nr;
++	regs->syscallno = nr;
++	regs->cause = PT_CAUSE_SYSCALL;
++	r->gpr[X64_RAX] = (u64)-ENOSYS;
++	skip = !seccomp_permit_syscall();
++	if ((!skip && regs->orig_ax != nr) || r->rip != addr) {
++		x86_warn_bad_vsyscall(KERN_DEBUG, regs,
++				      "seccomp tried to change syscall nr or ip");
++		force_exit_sig(SIGSYS);
++		return true;
++	}
++	/* Not a syscall to restart (x86_signal.c). */
++	regs->orig_ax = -1;
++	regs->syscallno = NO_SYSCALL;
++	regs->cause = PT_CAUSE_NONE;
++	if (skip)
++		goto do_ret;
++
++	x86_syscall_args(regs);
++	switch (nr) {
++	case __NR_x86_gettimeofday:
++		ret = __wasm_sys_gettimeofday(regs);
++		break;
++	case __NR_x86_time:
++		ret = __wasm_sys_time(regs);
++		break;
++	case __NR_x86_getcpu:
++		/* As x86-64's: no third argument, whatever rdx holds. */
++		regs->user.x[2] = 0;
++		ret = __wasm_sys_getcpu(regs);
++		break;
++	}
++
++check_fault:
++	if (ret == -EFAULT) {
++		x86_warn_bad_vsyscall(KERN_INFO, regs,
++				      "vsyscall fault (exploit attempt?)");
++		goto sigsegv;
++	}
+ 	r->gpr[X64_RAX] = (u64)ret;
++
++do_ret:
++	/* The call's ret. */
++	r->rip = caller;
+ 	r->gpr[X64_RSP] += 8;
+-	r->rip = ret_addr;
++	return true;
++
++sigsegv:
++	force_sig(SIGSEGV);
+ 	return true;
+ }
+ 
+ static void x86_do_user_fault(struct pt_regs *regs, unsigned long addr,
+ 			      unsigned int access)
+ {
+-	if (unlikely(access == KW_ACCESS_EXEC &&
+-		     (addr & ~0xfffUL) == 0xffffffffff600000UL) &&
+-	    x86_emulate_vsyscall(regs, addr))
++	if (likely(access != KW_ACCESS_EXEC ||
++		   (addr & PAGE_MASK) != X86_VSYSCALL_ADDR)) {
++		current->thread.trap_nr = 14;
++		current->thread.error_code = 4 | (access == KW_ACCESS_WRITE ? 2 : 0) |
++					     (access == KW_ACCESS_EXEC ? 16 : 0);
++		regs->x86.rflags |= X86_EFLAGS_RF;
++		do_user_fault(regs, addr, access);
+ 		return;
+-	current->thread.trap_nr = 14;
+-	current->thread.error_code = 4 | (access == KW_ACCESS_WRITE ? 2 : 0) |
+-				     (access == KW_ACCESS_EXEC ? 16 : 0);
+-	regs->x86.rflags |= X86_EFLAGS_RF;
+-	do_user_fault(regs, addr, access);
++	}
++
++	/* A call into the vsyscall page, which is the page fault if not one. */
++	regs->badaddr = addr;
++	irqentry_enter_from_user_mode(regs);
++	local_irq_enable();
++	if (!x86_emulate_vsyscall(regs, addr)) {
++		current->thread.trap_nr = 14;
++		current->thread.error_code = 4 | 16;	/* a user's instruction fetch */
++		regs->x86.rflags |= X86_EFLAGS_RF;
++		do_user_page_fault(regs, addr, access);
++	}
++	local_irq_disable();
++	irqentry_exit_to_user_mode(regs);
+ }
+ 
+ static int kw_fpe_code(u64 ev_insn)

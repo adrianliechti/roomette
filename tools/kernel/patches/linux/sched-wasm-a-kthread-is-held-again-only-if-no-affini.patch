@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 12 Dec 2026 14:33:14 +0100
+Subject: [PATCH] sched, wasm: a kthread is held again only if no affinity
+ change waits for it
+
+A kthread at a restart point (arch_kthread_restart_point()) is let go
+while it sleeps, so that it can be bound to another CPU and start there
+on a fresh stack. When it comes back from schedule() on its CPU, on its
+stack, arch_kthread_restart_cancel() holds it again with
+migrate_disable(). In between it runs on that CPU, let go: from the
+release to the switch, and from a return of schedule() without a switch
+(it was woken before it slept) to the hold.
+
+An affinity change that excludes the CPU and comes in that window takes
+the usual way: affine_move_task() sees the task running, installs a
+request, queues the CPU's stopper and waits for it. The kthread then
+holds itself and goes on into its function. When the stopper runs, it
+finds the task held, so it can only drop the request
+(migration_cpu_stop()), and arch_stay_move() asks nothing of a kthread.
+The request was finished by the task's next release: a workqueue
+worker's next idle, if it had been switched out meanwhile, and never
+for a thread past its last restart point (kswapd, an smpboot thread, a
+rescuer). The caller waited in D state for good: rebind_workers() when a
+CPU comes online, for a worker of its pool that was in that window, or
+sched_setaffinity() of a kthread that had just been created.
+The same held for a kthread that was being woken (TASK_WAKING) on
+another CPU, which the switch holds as it starts it there.
+
+A kthread is held again under its pi_lock now, which every affinity
+change holds (sched_stay_hold()): a change that comes after finds it
+held, and one that came before and waits for the stopper keeps it let
+go, so that the stopper moves it once it is off the CPU, in the
+schedule() that follows, and it starts again at its restart point
+there. Its release at a restart point is a user task's
+(sched_stay_release()), which has the stopper move it as it sleeps for
+a change that it recorded while held or that waits for it, where
+migrate_enable() did not. sched_stay_release() takes the slow way for a
+task that a request waits for, which finishes one that wants this CPU.
+As the cancel may schedule, kthread() and the park call it with
+preemption enabled.
+
+The comment of ARCH_TASKS_STAY_ON_CPU tells of a kthread that moves
+itself and of the hold, and that of arch_stay_move_to() of its call by
+sched_exec() for current, without pi_lock.
+
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -196,19 +196,41 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
+  * function, an idle workqueue worker), and may be bound to another CPU
+  * meanwhile: let it move until it runs again. Woken here, it returns from
+  * schedule() as usual; woken on another CPU, __switch_to() starts it on a
+- * fresh stack and __ret_from_fork() calls @fn.
++ * fresh stack and __ret_from_fork() calls @fn. Let go as a user task is
++ * (sched_stay_release()): an affinity change that it had recorded while
++ * held, or that waits for it, has the stopper move it once it sleeps.
+  */
+ void arch_kthread_restart_point(int (*fn)(void *), void *arg)
+ {
+ 	current->thread.restart_arg = arg;
+ 	WRITE_ONCE(current->thread.restart_fn, fn);
+-	migrate_enable();
++	/* Not held once (it warned): as before, for the cancel's hold. */
++	if (!sched_stay_release(-1))
++		migrate_enable();
+ }
+ 
+-/* It woke without switching out: still on its stack, so it stays here. */
++/*
++ * Hold current, a kthread that was let go at a restart point or by
++ * arch_kthread_move(), again on this CPU (@held: held already). While an
++ * affinity change waits for it to move, the stopper that change queued
++ * moves it instead, in the schedule() here, and it starts again at its
++ * restart point elsewhere (sched_stay_hold()).
++ */
++static void kw_kthread_hold(bool held)
++{
++	while (!sched_stay_hold(held)) {
++		schedule();
++		held = false;
++	}
++}
++
++/*
++ * It returned from schedule() on this CPU: still on its stack, so it stays
++ * here, unless an affinity change came meanwhile and waits for it.
++ */
+ void arch_kthread_restart_cancel(void)
+ {
+-	migrate_disable();
++	kw_kthread_hold(false);
+ 	current->thread.restart_fn = NULL;
+ }
+ 
+@@ -320,8 +342,8 @@ void kw_exit_to_user_move(void)
+ /*
+  * The scheduler would have moved @p, held, to @cpu (sched_exec(), a wakeup
+  * on a busy CPU while @cpu was idle): let a user task try on its way to
+- * user mode (kw_exit_to_user_move()). Called with p->pi_lock held, for
+- * current or a task being woken, so no kick.
++ * user mode (kw_exit_to_user_move()). Called for current, or with
++ * p->pi_lock held for a task being woken, so no kick.
+  */
+ void arch_stay_move_to(struct task_struct *p, int cpu)
+ {
+@@ -364,6 +386,10 @@ bool arch_stay_may_move(struct task_struct *p)
+ 
+ void arch_stay_move(struct task_struct *p)
+ {
++	/*
++	 * A kthread is held only while no request waits for it
++	 * (kw_kthread_hold()), and one that moves itself has released itself.
++	 */
+ 	if (p->flags & PF_KTHREAD)
+ 		return;
+ 	set_tsk_thread_flag(p, TIF_KW_MOVE);
+@@ -387,7 +413,7 @@ void arch_kthread_move(int cpu, int (*fn)(void *), void *arg)
+ 	if (!set_cpus_allowed_ptr(p, cpumask_of(cpu)) && sched_stay_release(-1)) {
+ 		schedule();
+ 		/* Picked again here: it did not move (cpu not active?). */
+-		migrate_disable();
++		kw_kthread_hold(false);
+ 	}
+ 	p->thread.restart_fn = NULL;
+ }
+@@ -411,9 +437,14 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
+ 	if (current->thread.restart_fn) {
+ 		int (*fn)(void *) = current->thread.restart_fn;
+ 
+-		/* A kthread woken here from arch_kthread_restart_point(). */
+-		current->thread.restart_fn = NULL;
++		/*
++		 * A kthread woken here from arch_kthread_restart_point(). An
++		 * affinity change that came while it was being woken may want
++		 * it elsewhere still: it moves on before it runs @fn.
++		 */
+ 		schedule_tail(prev);
++		kw_kthread_hold(true);
++		current->thread.restart_fn = NULL;
+ 		kthread_exit(fn(current->thread.restart_arg));
+ 	}
+ 	if (current->thread.movable) {
+diff --git a/include/linux/kthread.h b/include/linux/kthread.h
+--- a/include/linux/kthread.h
++++ b/include/linux/kthread.h
+@@ -13,7 +13,9 @@ struct mm_struct;
+  * nothing on its stack that it needs after the wakeup: if it is woken on
+  * another CPU, the arch may start it there again on a fresh stack, in
+  * kthread_exit(@fn(@arg)), instead of returning from schedule(). Ends at
+- * arch_kthread_restart_cancel(), after schedule() returned.
++ * arch_kthread_restart_cancel(), after schedule() returned, which may
++ * schedule again and start it elsewhere still (an affinity change that
++ * came meanwhile), so it is called with preemption enabled.
+  */
+ void arch_kthread_restart_point(int (*fn)(void *), void *arg);
+ void arch_kthread_restart_cancel(void);
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1947,6 +1947,7 @@ extern void relax_compatible_cpus_allowed_ptr(struct task_struct *p);
+ #ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+ /* Tasks held on their CPU by their stack (init/Kconfig, ARCH_TASKS_STAY_ON_CPU). */
+ extern bool sched_stay_release(int dest);
++extern bool sched_stay_hold(bool held);
+ extern void sched_stay_switch_tail(struct task_struct *prev);
+ extern bool sched_stay_alone(void);
+ extern bool sched_stay_share(struct task_struct *p);
+@@ -1959,9 +1960,9 @@ extern bool sched_stay_share(struct task_struct *p);
+ extern bool arch_stay_may_move(struct task_struct *p);
+ extern void arch_stay_move(struct task_struct *p);
+ /*
+- * Arch, called with p->pi_lock held: @p, held, would do better on @cpu
+- * (sched_exec(), or a wakeup on its busy CPU). The arch may pass @cpu to
+- * sched_stay_release() on @p's way back to user mode.
++ * Arch, called for current (sched_exec()) or with p->pi_lock held (a
++ * wakeup on its busy CPU): @p, held, would do better on @cpu. The arch
++ * may pass @cpu to sched_stay_release() on @p's way back to user mode.
+  */
+ extern void arch_stay_move_to(struct task_struct *p, int cpu);
+ #else
+diff --git a/init/Kconfig b/init/Kconfig
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -979,7 +979,11 @@ config ARCH_SUPPORTS_NUMA_BALANCING
+ # linux/kthread.h). An affinity change that excludes the CPU of a held
+ # user task is recorded without waiting, and the task moves on its next
+ # way to user mode (arch_stay_move()); for a held kthread it fails with
+-# EBUSY instead of waiting for a migrate_enable() that may never come.
++# EBUSY instead of waiting for a migrate_enable() that may never come,
++# unless the kthread moves itself (arch_kthread_move()). One that comes
++# while a kthread is let go waits for the stopper as usual, and the
++# kthread is held again only when no such change waits for it
++# (sched_stay_hold()).
+ # Where the scheduler would have moved a held task to another CPU itself
+ # (sched_exec(), a wakeup on a busy CPU while another is idle), it names
+ # that CPU to the arch instead (arch_stay_move_to()), which may move the
+diff --git a/kernel/kthread.c b/kernel/kthread.c
+--- a/kernel/kthread.c
++++ b/kernel/kthread.c
+@@ -290,9 +290,9 @@ static void ___kthread_parkme(struct kthread *self, bool restartable)
+ 		if (restartable)
+ 			arch_kthread_restart_point(kthread_start, NULL);
+ 		schedule_preempt_disabled();
++		preempt_enable();
+ 		if (restartable)
+ 			arch_kthread_restart_cancel();
+-		preempt_enable();
+ 	}
+ 	__set_current_state(TASK_RUNNING);
+ }
+@@ -441,8 +441,8 @@ static int kthread(void *_create)
+ 	/* Nothing on this stack is needed after the wakeup (kthread_start()). */
+ 	arch_kthread_restart_point(kthread_start, NULL);
+ 	schedule_preempt_disabled();
+-	arch_kthread_restart_cancel();
+ 	preempt_enable();
++	arch_kthread_restart_cancel();
+ 
+ 	return kthread_start(NULL);
+ }
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -2935,9 +2935,12 @@ bool sched_stay_release(int dest)
+ 	 * Unlocked: an affinity change that races with this check still sees
+ 	 * the task held, so it records the mask and has the arch bring the
+ 	 * task back here (arch_stay_move()) before it returns to user mode.
++	 * A waiter's request is seen to below (sched_stay_hold() lets go a
++	 * task that one waits for, and the request may want this CPU).
+ 	 */
+ 	if (likely(dest < 0 && p->cpus_ptr == &p->cpus_mask &&
+-		   cpumask_test_cpu(cpu, &p->cpus_mask)))
++		   cpumask_test_cpu(cpu, &p->cpus_mask) &&
++		   !READ_ONCE(p->migration_pending)))
+ 		goto release;
+ 
+ 	/* As migrate_enable() and affine_move_task() would, under one lock. */
+@@ -2993,6 +2996,38 @@ bool sched_stay_release(int dest)
+ 	this_rq()->nr_pinned--;
+ 	return true;
+ }
++
++/*
++ * ARCH_TASKS_STAY_ON_CPU: current, let go by sched_stay_release(), came
++ * back from schedule() on its CPU, on its stack, and is to be held again,
++ * as migrate_disable() would (unless @held: the switch that started it on
++ * a fresh stack holds it already). An affinity change that came while it
++ * was let go and ran (on the CPU, or being woken) installed a request and
++ * waits for the stopper to move it (affine_move_task()). Held, the stopper
++ * cannot, and the waiter would wait for the task's next release, which a
++ * kthread past its restart points never reaches. So if such a request is
++ * pending, current is let go again and false is returned: the caller
++ * schedules, the stopper moves it once it is off the CPU (to start on a
++ * fresh stack there), and if schedule() returns, the caller calls this
++ * again. Under p->pi_lock, which every affinity change holds: one that
++ * comes after finds the task held, and gets EBUSY, or records the mask
++ * (arch_stay_may_move()), or wants this CPU anyway.
++ */
++bool sched_stay_hold(bool held)
++{
++	struct task_struct *p = current;
++	bool waited;
++
++	scoped_guard (raw_spinlock_irqsave, &p->pi_lock) {
++		if (!held)
++			migrate_disable();
++		waited = p->migration_pending;
++	}
++	if (likely(!waited))
++		return true;
++	sched_stay_release(-1);
++	return false;
++}
+ #endif
+ 
+ static inline void mm_update_cpus_allowed(struct mm_struct *mm, const cpumask_t *affmask);

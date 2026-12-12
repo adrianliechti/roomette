@@ -123,6 +123,56 @@ exec $B poweroff -f
 	}
 }
 
+// A process that a shell starts in a cgroup with the cpuset controller, as
+// systemd and container runtimes put their services, may run on every CPU
+// of the cpuset, as the shell may. A held task's cpus_ptr is its one CPU,
+// and fork gave a child of the same cpuset its parent's cpus_ptr, so the
+// child, and all it started, ran on that CPU alone: nproc said 1.
+func TestGuestCpusetChildren(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	const cpus = 4
+	script := `#!/bin/busybox sh
+B=/bin/busybox
+$B mount -t proc proc /proc
+$B mkdir -p /sys
+$B mount -t sysfs sys /sys
+$B mount -t cgroup2 none /sys/fs/cgroup
+echo +cpuset > /sys/fs/cgroup/cgroup.subtree_control
+$B mkdir /sys/fs/cgroup/svc
+echo $$ > /sys/fs/cgroup/svc/cgroup.procs
+i=0
+while [ $i -lt 10 ]; do
+	$B sleep 0.01
+	echo "CHILD=$($B nproc)"
+	i=$((i+1))
+done
+echo "GRANDCHILD=$($B sh -c "$B nproc")"
+echo "SHELL=$($B grep Cpus_allowed_list /proc/$$/status | $B cut -f2)"
+echo CPUSET-DONE
+exec $B poweroff -f
+`
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	var console bytes.Buffer
+	err := Run(ctx, Config{Kernel: Bundle, CPUs: cpus, Console: &console, InitFiles: map[string][]byte{"init": []byte(script)}})
+	out := strings.ReplaceAll(console.String(), "\r", "")
+	if err != nil || !strings.Contains(out, "CPUSET-DONE") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	lines := map[string]int{}
+	for line := range strings.SplitSeq(out, "\n") {
+		lines[line]++
+	}
+	if n := lines[fmt.Sprintf("CHILD=%d", cpus)]; n != 10 || lines[fmt.Sprintf("GRANDCHILD=%d", cpus)] != 1 {
+		t.Errorf("%d of 10 children in a cpuset had %d CPUs\n%s", n, cpus, out)
+	}
+	if lines[fmt.Sprintf("SHELL=0-%d", cpus-1)] != 1 {
+		t.Errorf("the shell lost CPUs\n%s", out)
+	}
+}
+
 // A program that begins again and again while another process changes the
 // CPUs it may run on (testdata/sched.c), beside programs that keep two of
 // the four CPUs busy: with the policy SCHED_FIFO, which gives way to nothing

@@ -222,7 +222,7 @@ def rewrite_objcopy(original_args):
             section_flags = False
             if arg != ".modinfo=noload":
                 raise RuntimeError(
-                    "--set-section-flags not supported - normally suppressed, but unknown arg {arg}"
+                    f"--set-section-flags not supported - normally suppressed, but unknown arg {arg}"
                 )
             continue
 

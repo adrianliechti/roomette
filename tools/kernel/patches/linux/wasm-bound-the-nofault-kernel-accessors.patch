@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tro <thomas@exein.io>
+Date: Wed, 9 Dec 2026 14:43:25 +0000
+Subject: [PATCH] wasm: bound the nofault kernel accessors
+
+__get_kernel_nofault() and __put_kernel_nofault() were plain loads and
+stores, so a probe read of a pointer past the end of the linear memory
+trapped the whole instance instead of failing:
+
+  wasm trap: RuntimeError: memory access out of bounds
+    at ___bpf_prog_run < bpf_lsm_wasm_run < bpf_lsm_bprm_creds_for_exec
+
+They now fail through err_label when the access ends past memory.size,
+as a page fault would on other architectures. Callers such as
+copy_from_kernel_nofault() (and through it bpf_probe_read_kernel and
+PROBE_MEM loads) get -EFAULT. Low addresses have no lower bound: they
+don't trap on wasm, and kernel data may start in the first page.
+
+Unkernel's, from https://github.com/pithings/unkernel/pull/301, which
+changes its port's patch.
+
+diff --git a/arch/wasm/include/asm/uaccess.h b/arch/wasm/include/asm/uaccess.h
+--- a/arch/wasm/include/asm/uaccess.h
++++ b/arch/wasm/include/asm/uaccess.h
+@@ -89,18 +89,29 @@ static inline int __put_user_fn(size_t size, void __user *to, void *from)
+ }
+ #define __put_user_fn(sz, u, k)	__put_user_fn(sz, u, k)
+ 
++/*
++ * Kernel memory is the linear memory: an access past its end traps the
++ * whole instance instead of faulting. BPF probe reads (bpf_probe_read_kernel,
++ * PROBE_MEM loads on the interpreter) hand any pointer here, so bound it.
++ * Low addresses do not trap on wasm and kernel data may start in the first
++ * page, so there is no lower bound.
++ */
++#define __wasm_kernel_nofault_ok(p, size)				\
++	((unsigned long)(p) <=						\
++	 __builtin_wasm_memory_size(0) * 65536UL - (size))
++
+ #define __get_kernel_nofault(dst, src, type, err_label)			\
+ do {									\
+-	*((type *)dst) = get_unaligned((type *)(src));			\
+-	if (0) /* make sure the label looks used to the compiler */	\
++	if (!__wasm_kernel_nofault_ok(src, sizeof(type)))		\
+ 		goto err_label;						\
++	*((type *)dst) = get_unaligned((type *)(src));			\
+ } while (0)
+ 
+ #define __put_kernel_nofault(dst, src, type, err_label)			\
+ do {									\
+-	put_unaligned(*((type *)src), (type *)(dst));			\
+-	if (0) /* make sure the label looks used to the compiler */	\
++	if (!__wasm_kernel_nofault_ok(dst, sizeof(type)))		\
+ 		goto err_label;						\
++	put_unaligned(*((type *)src), (type *)(dst));			\
+ } while (0)
+ 
+ #include <asm-generic/uaccess.h>
