@@ -28,6 +28,10 @@ const codeSize = 120 << 20
 // reaches 128 MiB.
 const maxCode = 127 << 20
 
+// segmented says that the paths of blocks and their stubs lie apart
+// (Code.hotEnd): not here, where every stub stays next to its block.
+const segmented = false
+
 // Slots of state.slot, which translated code reaches through hSt.
 const (
 	slotBudget = iota // instructions left, signed
@@ -65,7 +69,10 @@ const (
 	slotNone = 33 // always zero
 	// From slotEvexConst (translate_evex_arm64.go) on: constants of the
 	// opmasks.
-	nSlots = 40
+	// slotRing has the address of the last call in the ring of calls
+	// (translator.guestCall).
+	slotRing = 40
+	nSlots   = 44 // the table after the slots at a multiple of its entries
 
 	tlbOff = nSlots * 8
 )
@@ -123,8 +130,10 @@ func emptyTag(i uint64) uint64 {
 func (e *Code) patch(site, target uintptr) {
 	i := int(site - e.codeBase)
 	host.BeginWrite()
-	// One instruction, which the other CPUs see change at once.
-	atomic.StoreUint32((*uint32)(unsafe.Pointer(&e.code[i])), 0x14000000|uint32((int64(target)-int64(site))>>2)&0x03ffffff)
+	// One instruction, which the other CPUs see change at once: a B, or a
+	// BL that stays one (translator.guestCall).
+	w := (*uint32)(unsafe.Pointer(&e.code[i]))
+	atomic.StoreUint32(w, atomic.LoadUint32(w)&(1<<31)|0x14000000|uint32((int64(target)-int64(site))>>2)&0x03ffffff)
 	host.EndWrite(unsafe.Pointer(&e.code[i]), 4)
 }
 
@@ -234,11 +243,17 @@ func (e *Code) emitStubs() {
 		a.emit(0xd65f03c0)
 	}
 	div := a.divide128()
+	// A return that the ring of calls has no call for: to the guest's
+	// address in hA, which the engine looks up (exit 0, Code.landing).
+	landing := a.pos()
+	a.movImm(hB, 0)
+	a.to(a.b(), exit)
 	e.entry = e.install(a.bytes(nil))
 	e.div128 = e.entry + uintptr(4*div)
 	e.exitCommon = e.entry + uintptr(4*exit)
 	e.fpOn = e.entry + uintptr(4*fp)
 	e.stackRead, e.stackWrite = e.entry+uintptr(4*helpers[0]), e.entry+uintptr(4*helpers[1])
+	e.landing = e.entry + uintptr(4*landing)
 	e.stubs = e.pos
 }
 
@@ -252,8 +267,33 @@ func (e *engine) begin() {
 }
 
 // own gives the state's slots what they have of the state itself: where
-// its jump cache is.
-func (st *state) own() { st.slot[slotJC] = uint64(uintptr(unsafe.Pointer(&st.jc[0]))) }
+// its jump cache is, and the last call of its ring. disown keeps that call
+// before the slots go to other state (engine.switchTo).
+func (st *state) own() {
+	st.slot[slotJC] = uint64(uintptr(unsafe.Pointer(&st.jc[0])))
+	st.slot[slotRing] = st.ringTop
+}
+
+func (st *state) disown() { st.ringTop = st.slot[slotRing] }
+
+// ringAt returns the places of the ring of calls: 32 of 16 bytes, from a
+// multiple of 512, so that translated code goes round with BFXIL. Each has
+// a return address of the guest and where the host returns to for it.
+func (st *state) ringAt() [][2]uint64 {
+	skip := (512 - uintptr(unsafe.Pointer(&st.ring[0]))&511) & 511 / 16
+	return st.ring[skip:][:32]
+}
+
+// unring forgets every call of the ring: a return of the guest to any
+// address goes to landing, which leaves for the engine.
+func (st *state) unring(landing uintptr) {
+	ring := st.ringAt()
+	for i := range ring {
+		ring[i] = [2]uint64{1, uint64(landing)}
+	}
+	st.ringTop = uint64(uintptr(unsafe.Pointer(&ring[0])))
+	st.slot[slotRing] = st.ringTop
+}
 
 // divide128 emits the stub that divides the 128 bits of RDX:RAX by hT1, of
 // which RDX is less: the quotient goes to RAX and the remainder to RDX,

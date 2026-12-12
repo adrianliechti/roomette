@@ -161,7 +161,8 @@ func (c *Code) layout() {
 	c.pos, c.hotEnd = c.stubs, len(c.code)
 	c.cold, c.coldEnd, c.next = len(c.code), len(c.code), len(c.code)
 	if segmented {
-		c.segment = max(min(segmentSize, len(c.code)/8), 2*blockRoom)
+		// Every segment must start on an instruction boundary.
+		c.segment = max(min(segmentSize, len(c.code)/8), 2*blockRoom) &^ 3
 		c.hotEnd = c.stubs + c.segment
 		c.cold, c.coldEnd = c.hotEnd, c.hotEnd+c.segment
 		c.next = c.coldEnd

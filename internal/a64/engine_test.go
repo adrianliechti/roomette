@@ -5,6 +5,7 @@ package a64
 import (
 	"bytes"
 	"encoding/binary"
+	"runtime"
 	"runtime/debug"
 	"sync/atomic"
 	"testing"
@@ -843,9 +844,13 @@ func TestChangedBesideCode(t *testing.T) {
 	}
 }
 
-// A loop of blocks that enter each other past their looks for an interrupt
-// still sees one: the branch back to the first block takes its look.
+// A loop of directly linked blocks still sees a pending interrupt.
 func TestInterruptInLoop(t *testing.T) {
+	// The goroutine raising the interrupt needs to run while the other
+	// goroutine is in translated code, where Go cannot preempt it.
+	if runtime.GOMAXPROCS(0) < 2 {
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(2))
+	}
 	m := newMachine(t)
 	m.code(codeVA,
 		0x91000400, // add x0, x0, #1
@@ -990,11 +995,12 @@ func TestReturnAfterReset(t *testing.T) {
 		ret,
 	)
 	m.want("pc in f", m.pc(), codeVA+20)
-	if !m.ringHas(codeVA + 8) {
+	ring := runtime.GOARCH == "arm64" // where translated code keeps a ring of calls
+	if ring && !m.ringHas(codeVA+8) {
 		t.Fatal("the call is not in the ring")
 	}
 	m.e.reset()
-	if m.ringHas(codeVA + 8) {
+	if ring && m.ringHas(codeVA+8) {
 		t.Error("the ring has a call of the code before it started again")
 	}
 	m.resume()

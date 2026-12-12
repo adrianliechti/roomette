@@ -470,10 +470,18 @@ func (e *Engine) check() {
 
 // ran is a set of guest pages, by a hash of their number: a page that code
 // ran from since the tables were last emptied is in it, so one that is not
-// has nothing in xtab or in the jump cache.
+// has nothing in xtab, in the jump cache or in the ring of calls.
 func ranBit(vpn uint64) (word, bit uint64) {
 	h := (vpn ^ vpn>>16) & (1<<16 - 1)
 	return h >> 6, 1 << (h & 63)
+}
+
+func (e *Engine) markRan(vpn uint64) {
+	word, bit := ranBit(vpn)
+	if e.ran[word] == 0 {
+		e.ranUsed = append(e.ranUsed, uint16(word))
+	}
+	e.ran[word] |= bit
 }
 
 // A usedList has the places of a table that may have an entry, so that
@@ -651,11 +659,7 @@ func (e *Engine) xput(vpn, ppn uint64) {
 	if !listed {
 		e.xUsed.add(uint32(i), e.xEmpty)
 	}
-	word, bit := ranBit(vpn)
-	if e.ran[word] == 0 {
-		e.ranUsed = append(e.ranUsed, uint16(word))
-	}
-	e.ran[word] |= bit
+	e.markRan(vpn)
 }
 
 // notePage starts to track a physical page as code. Guest stores must not
@@ -863,6 +867,7 @@ func (e *Engine) unseen(v *view) {
 	if v.many {
 		e.forgetCode()
 	} else {
+		e.st.unring(e.Code.landing)
 		for _, vpn := range v.seen {
 			e.unmap(vpn)
 		}
@@ -962,9 +967,9 @@ func (e *Engine) extent(b *block, n, ahead int) {
 }
 
 // unmap takes guest page vpn out of what says where code is, so that code
-// which goes there next is looked at first.
+// which goes there next is looked at first. The caller empties the ring
+// once for all the pages it unmaps.
 func (e *Engine) unmap(vpn uint64) {
-	e.st.unring(e.Code.landing)
 	if x := &e.xtab[vpn&(xSize-1)]; x.vpn == vpn {
 		x.vpn = noPage
 	}
@@ -1092,10 +1097,13 @@ func (e *Engine) roomy() bool {
 	if !e.several {
 		return true
 	}
-	if e.room() < e.spare() {
+	// Keeping branches in range can require two new segments even when
+	// the space left is above the usual reset threshold.
+	fits := e.fits()
+	if !fits || e.room() < e.spare() {
 		e.full.Store(true)
 	}
-	return e.fits()
+	return fits
 }
 
 // lead puts the blocks of the view's page in the jump cache, for the guest
@@ -1383,6 +1391,10 @@ run:
 			}
 			if !once {
 				e.jump(pc, b.entry)
+			} else {
+				// A loose page skips xput, but a call from it can still
+				// leave a return in the ring that Flush must discard.
+				e.markRan(pc >> 12)
 			}
 			entry = b.entry
 		}
