@@ -59,18 +59,26 @@ func hostRegisterOp(i uint32) bool {
 
 // hostState is the generator's part of an Engine.
 type hostState struct {
-	words []uint32 // of the block being translated
+	words, coldWords []uint32 // of the block being translated
 }
 
+// segmented says that blocks have their stubs apart from their paths.
+const segmented = true
+
 // install copies host code to the arena and returns its address.
-func (e *Code) install(w []uint32) uintptr {
-	p := e.code[e.pos : e.pos+4*len(w)]
+func (e *Code) install(w []uint32) uintptr { return e.put(&e.pos, w) }
+
+// installCold copies the stubs of a block to their segment.
+func (e *Code) installCold(w []uint32) uintptr { return e.put(&e.cold, w) }
+
+func (e *Code) put(at *int, w []uint32) uintptr {
+	p := e.code[*at : *at+4*len(w)]
 	host.BeginWrite()
 	for i, v := range w {
 		binary.LittleEndian.PutUint32(p[4*i:], v)
 	}
 	host.EndWrite(unsafe.Pointer(&p[0]), len(p))
-	e.pos += len(p)
+	*at += len(p)
 	return uintptr(unsafe.Pointer(&p[0]))
 }
 
@@ -142,8 +150,82 @@ func (e *Code) emitStubs() {
 	a.loadSlot(30, slotHostLR)
 	a.emit(0xd65f03c0) // ret
 
+	// The way of an access through the stack pointer to the table of
+	// pages, from its stub (translator.stackStub), which has rT1 point at
+	// two words: the access's displacement times 16 plus its size less 1,
+	// and its exit to the dispatcher. It remembers the page that the
+	// access is in as the stack's (state.stack), and goes back to the word
+	// after those two with what the host adds to the address in rT1 and
+	// the address in rT0. It reaches for the page through the exit if the
+	// table does not have it.
+	address := func() { // rT2 = the first byte, rT0 = the last
+		a.storeSlot(rT1, slotStub)
+		a.emit(0xb9800000 | rT1<<5 | rT0)                   // ldrsw x16, [x17]
+		a.emit(0x9344fc00 | rT0<<5 | rT2)                   // asr x26, x16, #4
+		a.emit(0x8b000000 | rT2<<16 | rSP<<5 | rT2)         // add x26, x25, x26
+		a.emit(0x92400c00 | rT0<<5 | rT0)                   // and x16, x16, #15
+		a.emit(0x8b000000 | rT0<<16 | rT2<<5 | rT0)         // add x16, x26, x16
+		a.emit(0x92740000 | (tlbBits-1)<<10 | rT2<<5 | rT1) // and x17, x26, #(tlbSize-1)<<12
+		a.emit(0x8b401c00 | rT1<<16 | rSt<<5 | rT1)         // add x17, x27, x17, lsr #7
+	}
+	tag := func() int { // compares the tag in rT2 with the last byte's page
+		a.emit(0xca400000 | rT0<<16 | 12<<10 | rT2<<5 | rT2) // eor x26, x26, x16, lsr #12
+		return a.cbnz(rT2)
+	}
+	remember := func(store bool) {
+		a.emit(0xd340fc00 | 12<<16 | rT0<<5 | rT2) // lsr x26, x16, #12
+		a.stpX(rT2, rT1, rSt, stackLoads)
+		if !store {
+			a.emit(0x92800000 | rT2) // movn x26, #0: noPage
+		}
+		a.stpX(rT1, rT2, rSt, stackStores)
+	}
+	var misses []int
+	stackStore := a.pos()
+	address()
+	a.ldpX(rT2, rT1, rT1, 16)
+	misses = append(misses, tag())
+	remember(true)
+	back := a.pos()
+	a.loadSlot(rT2, slotStub)
+	a.emit(0xb9800000 | rT2<<5 | rT0)           // ldrsw x16, [x26]
+	a.emit(0x9344fc00 | rT0<<5 | rT0)           // asr x16, x16, #4
+	a.emit(0x8b000000 | rT0<<16 | rSP<<5 | rT0) // add x16, x25, x16
+	a.addImm(rT2, rT2, 8)
+	a.br(rT2)
+	// A load takes the entry to store through if there is one: the page
+	// takes stores through the stack pointer then too.
+	stackLoad := a.pos()
+	address()
+	a.ldrX(rT2, rT1, 16)
+	ro := tag()
+	a.ldrX(rT1, rT1, 24)
+	remember(true)
+	a.b(back)
+	a.bind(ro)
+	a.ldpX(rT2, rT1, rT1, 0)
+	misses = append(misses, tag())
+	remember(false)
+	a.b(back)
+	for _, at := range misses {
+		a.bind(at)
+	}
+	a.loadSlot(rT2, slotStub)
+	a.ldrW(rT0, rT2, 4)
+	a.b(exit)
+
+	// A return that the ring has no call for: to the guest's address in
+	// rT0, which the dispatcher looks up (exit 0, Code.landing).
+	landing := a.pos()
+	a.storeSlot(rT0, slotAux)
+	a.movConst(rT0, 0)
+	a.b(exit)
+
 	e.entry = e.install(a.w)
 	e.exitCommon = e.entry + 4*uintptr(exit)
+	e.stackLoad = e.entry + 4*uintptr(stackLoad)
+	e.stackStore = e.entry + 4*uintptr(stackStore)
+	e.landing = e.entry + 4*uintptr(landing)
 	e.stubs = e.pos
 }
 
@@ -173,8 +255,8 @@ func (e *Engine) setReg(regs []byte, g uint8, v uint64) {
 // syncIn takes over the guest registers that translated code keeps in the
 // state, and syncOut gives them back.
 func (e *Engine) syncIn(regs []byte) {
-	for i, g := range memRegs {
-		e.st.pre[slotMem0-i] = binary.LittleEndian.Uint64(regs[8*int(g):])
+	for _, g := range memRegs {
+		e.st.pre[memSlot(gmap[g])] = binary.LittleEndian.Uint64(regs[8*int(g):])
 	}
 	e.st.pre[slotTPIDR] = binary.LittleEndian.Uint64(regs[RegTPIDR:])
 	// SVE's predicates and FFR, which follows them, past the part of
@@ -187,8 +269,8 @@ func (e *Engine) syncIn(regs []byte) {
 }
 
 func (e *Engine) syncOut(regs []byte) {
-	for i, g := range memRegs {
-		binary.LittleEndian.PutUint64(regs[8*int(g):], e.st.pre[slotMem0-i])
+	for _, g := range memRegs {
+		binary.LittleEndian.PutUint64(regs[8*int(g):], e.st.pre[memSlot(gmap[g])])
 	}
 	binary.LittleEndian.PutUint64(regs[RegTPIDR:], e.st.pre[slotTPIDR])
 	regs = regs[:regsFrame]
@@ -202,7 +284,9 @@ func (e *Engine) syncOut(regs []byte) {
 func (e *Code) patch(site, target uintptr) {
 	i := int(site - e.codeBase)
 	host.BeginWrite()
-	// One instruction, which the other CPUs see change at once.
-	atomic.StoreUint32((*uint32)(unsafe.Pointer(&e.code[i])), bAbs(site, 0, target))
+	// One instruction, which the other CPUs see change at once. A BL
+	// stays one: the branch of a call (translator.call).
+	w := (*uint32)(unsafe.Pointer(&e.code[i]))
+	atomic.StoreUint32(w, bAbs(site, 0, target)|*w&(1<<31))
 	host.EndWrite(unsafe.Pointer(&e.code[i]), 4)
 }

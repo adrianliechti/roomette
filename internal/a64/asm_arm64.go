@@ -1,7 +1,9 @@
 package a64
 
 // Host registers with a fixed role in translated code. The stack pointer,
-// R18 (the platform's) and R28 (Go's g) are never touched.
+// R18 (the platform's) and R28 (Go's g) are never touched. R30 is the
+// host's link register, which BL writes and RET's prediction pairs with it
+// (translator.call).
 const (
 	rT0     = 16 // scratch
 	rT1     = 17 // scratch
@@ -16,19 +18,21 @@ const (
 // register.
 const isMem = 0x80
 
-// The host has eight registers fewer for the guest's than the guest has:
-// the ones above, R18 and R28. So eight of the guest's live in the state,
-// and they are the ones that code names least. Of every 1000 register names
-// in what a Debian guest translates to start Postgres, 17 are one of these,
-// and 99 would be one of the registers whose numbers the host has taken; in
-// a Java virtual machine, which has its own conventions, 60 and 75. Those
-// registers get the host registers that these leave free.
-var memRegs = [...]uint8{11, 12, 13, 14, 15, 16, 17, 18}
+// The host has nine registers fewer for the guest's than the guest has:
+// the ones above, R18, R28 and R30. So nine of the guest's live in the
+// state, and they are the ones that code names least. Of every 1000
+// register names in what a Debian guest translates to start Postgres, 17
+// are one of the first eight, and 99 would be one of the registers whose
+// numbers the host has taken; in a Java virtual machine, which has its own
+// conventions, 60 and 75. Programs that GCC compiled name X7 7 to 13 times
+// in 1000, and those that Clang compiled 2 times. Those registers get the
+// host registers that these leave free.
+var memRegs = [...]uint8{11, 12, 13, 14, 15, 16, 17, 18, 7}
 
 // gmap gives the host register of a guest register, or isMem and the index
 // of its slot.
 var gmap = func() (m [31]uint8) {
-	taken := map[uint8]bool{rT0: true, rT1: true, rT2: true, rSP: true, rSt: true, rBudget: true, 18: true, 28: true}
+	taken := map[uint8]bool{rT0: true, rT1: true, rT2: true, rSP: true, rSt: true, rBudget: true, 18: true, 28: true, 30: true}
 	inMem := map[uint8]bool{}
 	for i, g := range memRegs {
 		m[g], inMem[g] = isMem|uint8(i), true
@@ -54,10 +58,18 @@ var gmap = func() (m [31]uint8) {
 	return
 }()
 
-// memRegs[i] is in slot slotMem0-i.
-const slotMem0 = 29
+// memRegs[i] is in slot slotMem0-i, and the ninth in slotMem8.
+const (
+	slotMem0 = 29
+	slotMem8 = 15
+)
 
-func memSlot(m uint8) int { return slotMem0 - int(m&^isMem) }
+func memSlot(m uint8) int {
+	if i := int(m &^ isMem); i < 8 {
+		return slotMem0 - i
+	}
+	return slotMem8
+}
 
 // asm collects the words of one piece of host code.
 type asm struct {

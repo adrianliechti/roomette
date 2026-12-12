@@ -385,7 +385,7 @@ func (a *asm) to(site, target int) {
 		}
 	}
 	switch w := a.w[site]; {
-	case w&0xfc000000 == 0x14000000:
+	case w&0x7c000000 == 0x14000000: // B, BL
 		a.w[site] = w&0xfc000000 | d&0x03ffffff
 	case w&0x7e000000 == 0x36000000:
 		// A test of one bit reaches 32 KiB.

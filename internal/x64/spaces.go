@@ -33,20 +33,24 @@ type tables struct {
 	tailed     [1 << 10]uint64
 	tailedUsed []uint16
 	jcGen      uint64 // the jump cache's generation: new each time it is emptied
+	// ringLanding is Code.landing, for the ring of calls of a state
+	// that trim empties.
+	ringLanding uintptr
 }
 
 // newTables returns empty tables. The state is large, and most of it is
 // never touched: every entry is empty as it is but two, where the tag of
 // one is zero (begin). Memory of the host's own (host.MapTable) takes none
 // for what is never touched, and none at all once trim has given it back.
-func newTables() *tables {
-	t := &tables{}
+func newTables(landing uintptr) *tables {
+	t := &tables{ringLanding: landing}
 	if mem, err := host.MapTable(int(unsafe.Sizeof(state{}))); err == nil {
 		t.st, t.mem = (*state)(unsafe.Pointer(&mem[0])), mem
 	} else {
 		t.st = new(state)
 	}
 	t.st.begin()
+	t.st.unring(landing)
 	for i := range t.xtab {
 		t.xtab[i].vpn = noPage
 	}
@@ -87,6 +91,7 @@ func (t *tables) trim() {
 	host.EmptyTable(t.mem)
 	t.st.slot = slot
 	t.st.begin()
+	t.st.unring(t.ringLanding)
 }
 
 // free gives the memory of the tables' state back for good.
@@ -164,7 +169,7 @@ func (e *engine) use(pgd uint64) {
 	if e.pgd != noPage && len(e.tlbUsed.at)+len(e.xUsed.at) > 0 {
 		at := e.vacant(next)
 		if e.kept[at].t == nil {
-			e.kept[at].t = newTables()
+			e.kept[at].t = newTables(e.landing)
 		}
 		e.leave()
 		free = e.kept[at].t
@@ -203,6 +208,7 @@ func (e *engine) leave() {
 // stay what they were.
 func (e *engine) switchTo(t *tables) {
 	if t != e.tables {
+		e.st.disown()
 		t.st.slot = e.st.slot
 		t.st.own()
 		e.tables = t

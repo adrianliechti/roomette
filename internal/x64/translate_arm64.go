@@ -42,6 +42,7 @@ type late struct {
 	// acquire or release (order_arm64.go); join is where the path goes
 	// on.
 	slow func()
+	code func() // lateCode: emits the stub
 }
 
 const (
@@ -54,6 +55,7 @@ const (
 	lateStack         // an address of the stack is not in the page that the state remembers
 	lateGroup         // the bytes of a group are not in one page of the table
 	lateSlow          // an ordered access is misaligned
+	lateCode          // a way of the translator's own (late.code)
 )
 
 type translator struct {
@@ -2249,6 +2251,16 @@ func (t *translator) mxcsr(i *x.Inst) bool {
 
 // probe continues at the guest pc in hA if the jump cache has its block.
 func (t *translator) probe() {
+	miss := t.jcLook()
+	t.br(hB)
+	t.bind(miss)
+	t.exit(exitDesc{kind: xJump, k: t.n})
+}
+
+// jcLook looks for the block of the guest pc in hA in the jump cache: hB
+// has its host address after it, unless the branch that it returns is
+// taken.
+func (t *translator) jcLook() int {
 	t.inverted()
 	t.ror(true, hB, hA, jcBits)
 	t.rrr(opADD, true, hB, hB, hA)
@@ -2257,10 +2269,74 @@ func (t *translator) probe() {
 	t.rrs(opADD, true, hB, hC, hB, 4)
 	t.pair(true, hC, hB, hB, 0) // minus the pc, and the block
 	t.rrr(opADD, true, hC, hC, hA)
-	miss := t.cbnz(true, hC)
-	t.br(hB)
-	t.bind(miss)
-	t.exit(exitDesc{kind: xJump, k: t.n})
+	return t.cbnz(true, hC)
+}
+
+// probeCall is probe for a call (guestCall): it goes to the block with
+// BLR, and the word after that is where the host returns to.
+func (t *translator) probeCall() {
+	miss := t.jcLook()
+	k := t.n
+	t.late = append(t.late, late{kind: lateCode, at: miss, carry: t.carry, code: func() {
+		t.exit(exitDesc{kind: xJump, k: k})
+	}})
+	t.emit(0xd63f0000 | hB<<5) // blr hB
+}
+
+// callTo is jump for a call (guestCall): it goes to the block with BL.
+func (t *translator) callTo(target int64) {
+	if target < 0 || target >= 1<<12 {
+		t.pcConst(hA, target)
+		t.probeCall()
+		return
+	}
+	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 && b.tail == nil && t.e.linking {
+		at := t.pos()
+		t.call(b.direct)
+		t.late = append(t.late, late{kind: lateChain, at: at, target: target, linked: true})
+		return
+	}
+	t.late = append(t.late, late{kind: lateChain, at: t.pos(), target: target})
+	t.emit(0x94000000) // bl, which link and the stub of the chain change
+}
+
+// guestCall emits the rest of a call of the guest, whose return address,
+// next from the start of the block's page, is on the guest's stack and in
+// hT0: a BL or BLR, which the host's prediction of returns pairs with the
+// RET of the guest's return (guestRet). The next place of the ring of
+// calls (state.ring) gets the return address, and where the host returns
+// to: the word after what to emits, the way to the callee that ends in
+// that BL or BLR. The return comes back with the guest's address in hA, in
+// the block's page or at its end, and goes on from there.
+func (t *translator) guestCall(next int64, to func()) {
+	t.inverted()
+	t.load(8, hB, hSt, 8*slotRing)
+	t.addImm(true, hC, hB, 16, hC)
+	t.emit(0xb3400000 | 8<<10 | hC<<5 | hB) // bfxil hB, hC, #0, #9: round the ring
+	t.store(8, hB, hSt, 8*slotRing)
+	adr := t.pos()
+	t.emit(0x10000000 | hC) // adr hC, the word after the BL or BLR, below
+	t.pair(false, hT0, hC, hB, 0)
+	to()
+	t.w[adr] |= uint32(t.pos()-adr) & 0x7ffff << 5
+	t.carry = false // as guestRet leaves it
+	t.addImm(true, hPg, hA, -next, hB)
+	t.jump(next)
+}
+
+// guestRet emits a return of the guest to the address in hA: a RET to
+// where the host comes back from the ring's last call if that call's
+// return address is hA's, else by way of the jump cache.
+func (t *translator) guestRet() {
+	t.inverted()
+	t.load(8, hB, hSt, 8*slotRing)
+	t.pair(true, hC, hT0, hB, 0)
+	t.rrr(opEOR, true, hC, hC, hA)
+	t.late = append(t.late, late{kind: lateCode, at: t.cbnz(true, hC), carry: t.carry, code: t.probe})
+	t.addImm(true, hC, hB, -16, hC)
+	t.emit(0xb3400000 | 8<<10 | hC<<5 | hB) // bfxil hB, hC, #0, #9
+	t.store(8, hB, hSt, 8*slotRing)
+	t.emit(0xd65f0000 | hT0<<5) // ret hT0
 }
 
 // probeStub makes the code that exit d of a jump to a block of its own page
@@ -2507,12 +2583,14 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 		t.storex(8, hT0, t.page, hOff)
 		t.addImm(true, sp, sp, -8, hA)
 		t.n++
-		if direct {
-			t.jump(target)
-		} else {
-			t.mov(true, hA, hT1)
-			t.probe()
-		}
+		t.guestCall(next, func() {
+			if direct {
+				t.callTo(target)
+			} else {
+				t.mov(true, hA, hT1)
+				t.probeCall()
+			}
+		})
 		return true, true
 	case x.RET:
 		if i.DataSize == 16 {
@@ -2527,7 +2605,7 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 		t.loadx(8, hA, t.page, hOff)
 		t.addImm(true, sp, sp, pop, hB)
 		t.n++
-		t.probe()
+		t.guestRet()
 		return true, true
 	case x.JMP:
 		switch a := dst.(type) {
@@ -2915,6 +2993,8 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups bo
 		case lateSlow:
 			l.slow()
 			t.to(t.b(), l.join)
+		case lateCode:
+			l.code()
 		case lateFP:
 			// A call of the stub, and back to after the test.
 			t.call(e.fpOn)

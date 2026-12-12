@@ -3,6 +3,7 @@
 package x64
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 	"sync/atomic"
@@ -38,6 +39,15 @@ type Code struct {
 	code       []byte
 	codeBase   uintptr
 	pos, stubs int
+
+	// On an x86-64 host the code is in segments: the straight paths of
+	// the blocks fill one, from pos up to hotEnd, and the stubs that they
+	// jump to on their way out another, from cold up to coldEnd, so that
+	// the paths of blocks that run follow each other in the code. next is
+	// the first segment that neither had yet.
+	hotEnd, cold, coldEnd, next int
+	segment                     int // the size of a segment
+
 	entry      uintptr
 	exitCommon uintptr
 	fpOn       uintptr // an AArch64 host: the stub that puts the guest's FPCR in place
@@ -48,6 +58,10 @@ type Code struct {
 	// bits (divide128).
 	div128 uintptr
 	consts uintptr // an x86-64 host with AVX-512: the constants of zmmConsts
+	// An AArch64 host: where a return of the guest goes if the ring of
+	// calls has none for it, through exit 0 (xJump), with the guest's
+	// address in hA (translator.guestRet).
+	landing uintptr
 
 	pages map[uintptr]*page
 	exits exitTable
@@ -99,9 +113,12 @@ func (c *Code) ready() bool {
 		return false
 	}
 	c.code, c.codeBase, c.mapped = code, uintptr(unsafe.Pointer(&code[0])), true
+	c.hotEnd = len(code) // the engine's own stubs, before the blocks' segments
 	c.emitStubs()
+	c.layout()
 	c.pages = map[uintptr]*page{}
 	c.probes = map[uint64]uintptr{}
+	c.exits.add(exitDesc{kind: xJump}) // landing's
 	c.exits.publish()
 	return true
 }
@@ -117,10 +134,11 @@ func (c *Code) reset() {
 		pg.blocks, pg.links, pg.heads, pg.tails = nil, nil, nil, 0
 		pg.gen++
 	}
-	c.pos = c.stubs
+	c.layout()
 	c.pages = map[uintptr]*page{}
 	c.probes = map[uint64]uintptr{}
 	c.exits.n = 0
+	c.exits.add(exitDesc{kind: xJump}) // landing's
 	c.exits.publish()
 	c.resets++
 	c.full.Store(false)
@@ -165,7 +183,75 @@ func (c *Code) unlinkPage(pg *page) int {
 }
 
 // room is how much host code fits before the code has to start again.
-func (c *Code) room() int { return len(c.code) - c.pos }
+func (c *Code) room() int {
+	if segmented {
+		return len(c.code) - c.next
+	}
+	return len(c.code) - c.pos
+}
+
+// fits reports whether a block is sure to fit (reserve).
+func (c *Code) fits() bool {
+	_, ok := c.plan(blockRoom, blockRoom)
+	return ok
+}
+
+// segmentSize is how much of the code one part of it takes at a time on an
+// x86-64 host, the blocks' straight paths or their stubs (Code.hotEnd), at
+// most: an eighth of a small code.
+const segmentSize = 4 << 20
+
+// layout makes the code empty, with the first segments for paths and
+// stubs, which are all of it on an ARM64 host.
+func (c *Code) layout() {
+	c.pos, c.hotEnd = c.stubs, len(c.code)
+	c.cold, c.coldEnd, c.next = len(c.code), len(c.code), len(c.code)
+	if segmented {
+		c.segment = max(min(segmentSize, len(c.code)/8), 2*blockRoom)
+		c.hotEnd = c.stubs + c.segment
+		c.cold, c.coldEnd = c.hotEnd, c.hotEnd+c.segment
+		c.next = c.coldEnd
+	}
+}
+
+// A spot is where the next block's path and stubs go (Code.pos and
+// Code.cold, in their segments).
+type spot struct{ pos, hotEnd, cold, coldEnd, next int }
+
+// reserve makes room for a block with a path of hot bytes and stubs of
+// cold bytes at most. It reports false if the code is full.
+func (c *Code) reserve(hot, cold int) bool {
+	p, ok := c.plan(hot, cold)
+	if ok {
+		c.pos, c.hotEnd, c.cold, c.coldEnd, c.next = p.pos, p.hotEnd, p.cold, p.coldEnd, p.next
+	}
+	return ok
+}
+
+// plan returns where reserve puts a block. Where the stubs do not lie
+// apart, a block's are among its hot bytes.
+func (c *Code) plan(hot, cold int) (spot, bool) {
+	p := spot{c.pos, c.hotEnd, c.cold, c.coldEnd, c.next}
+	if !segmented {
+		return p, len(c.code)-c.pos >= hot
+	}
+	for {
+		roomy, coldRoomy := p.hotEnd-p.pos >= hot, p.coldEnd-p.cold >= cold
+		if roomy && coldRoomy {
+			return p, true
+		}
+		if p.next+c.segment > len(c.code) {
+			return p, false
+		}
+		// The part that needs room takes the next segment.
+		if !roomy {
+			p.pos, p.hotEnd = p.next, p.next+c.segment
+		} else {
+			p.cold, p.coldEnd = p.next, p.next+c.segment
+		}
+		p.next += c.segment
+	}
+}
 
 // spare is how much room code that several translators use asks to start
 // again at: they go on making blocks until the CPUs are out of the code,
@@ -173,8 +259,12 @@ func (c *Code) room() int { return len(c.code) - c.pos }
 // block may not fit (blockRoom).
 func (c *Code) spare() int { return max(len(c.code)/8, 2*blockRoom) }
 
-// blockRoom is the room that a block is sure to fit in.
-const blockRoom = 64 << 10
+// blockRoom is the room that a block is sure to fit in, and probeRoom
+// that a probe of the jump cache does (engine.probeStub).
+const (
+	blockRoom = 64 << 10
+	probeRoom = 1 << 10
+)
 
 // close is for a translator that no longer uses the code.
 func (c *Code) close() {
@@ -189,11 +279,27 @@ func (c *Code) close() {
 
 // install copies host code to the arena and returns its address.
 func (c *Code) install(b []byte) uintptr {
+	if c.pos+len(b) > c.hotEnd {
+		panic(fmt.Sprintf("x64: %d bytes of code, more than the %d that its segment has left", len(b), c.hotEnd-c.pos))
+	}
 	p := c.code[c.pos : c.pos+len(b)]
 	host.BeginWrite()
 	copy(p, b)
 	host.EndWrite(unsafe.Pointer(&p[0]), len(p))
 	c.pos += len(p)
+	return uintptr(unsafe.Pointer(&p[0]))
+}
+
+// installCold is install for stubs, in their segment (Code.cold).
+func (c *Code) installCold(b []byte) uintptr {
+	if c.cold+len(b) > c.coldEnd {
+		panic(fmt.Sprintf("x64: %d bytes of stubs, more than the %d that their segment has left", len(b), c.coldEnd-c.cold))
+	}
+	p := c.code[c.cold : c.cold+len(b)]
+	host.BeginWrite()
+	copy(p, b)
+	host.EndWrite(unsafe.Pointer(&p[0]), len(p))
+	c.cold += len(p)
 	return uintptr(unsafe.Pointer(&p[0]))
 }
 

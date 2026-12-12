@@ -71,6 +71,11 @@ type state struct {
 	slot [nSlots]uint64
 	tlb  [tlbSize]tlbEntry
 	jc   [jcSize]jcEntry
+	// On an AArch64 host: where the returns of the calls that translated
+	// code made go, 32 of them at a multiple of 512 (ringAt), and the last
+	// call while the slots are another state's (disown).
+	ring    [48][2]uint64
+	ringTop uint64
 }
 
 // A block is the code of one place in a physical page, whatever address the
@@ -241,6 +246,9 @@ type engine struct {
 	// of the code's lock (led).
 	leading []*block
 	leadAt  uint64
+	// stubsAt is the stubs of the block that place installed last, in
+	// their segment, if they lie apart.
+	stubsAt []byte
 	// following is a page that blocks end in, which the engine is to
 	// follow once find lets go of the code's lock (follow).
 	following []byte
@@ -296,7 +304,7 @@ func (e *engine) ready() bool {
 	if !e.Code.ready() {
 		return false
 	}
-	e.tables = newTables()
+	e.tables = newTables(e.landing)
 	for i := range e.kept {
 		e.kept[i].pgd = noPage
 	}
@@ -369,6 +377,7 @@ func (e *engine) forgetCode() {
 	e.gens++
 	e.jcGen = e.gens
 	e.leading = e.leading[:0]
+	e.st.unring(e.landing)
 	for _, i := range e.jcUsed.at {
 		e.st.jc[i] = jcEntry{neg: emptyNeg(uint64(i))}
 	}
@@ -463,6 +472,7 @@ func (e *engine) flush(start, end uint64) {
 			e.unmap(vpn)
 		}
 	default:
+		e.st.unring(e.landing)
 		for _, i := range e.xUsed.at {
 			if x := &e.xtab[i]; in(x.vpn) {
 				*x = xEntry{vpn: noPage}
@@ -839,6 +849,7 @@ func (e *engine) snapshot(pg *page) []byte {
 // unmap takes guest page vpn out of what says where code is, so that code
 // which goes there next is looked at first.
 func (e *engine) unmap(vpn uint64) {
+	e.st.unring(e.landing)
 	if x := &e.xtab[vpn&(xSize-1)]; x.vpn == vpn {
 		*x = xEntry{vpn: noPage}
 	}
@@ -899,7 +910,7 @@ func (e *engine) decodeAt(code []byte) (*x.Inst, bool) {
 // hear of.
 func (e *engine) find(pc uint64) (b *block, once bool) {
 	e.stats.Finds++
-	if !e.several && e.room() < blockRoom {
+	if !e.several && !e.fits() {
 		e.reset()
 	}
 	// fresh says that the mapping is read now, so that the page's blocks
@@ -1014,10 +1025,13 @@ func (e *engine) roomy() bool {
 	if !e.several {
 		return true
 	}
-	if e.room() < e.spare() {
+	// A block may take two new segments, even where more is left than
+	// the code spares.
+	fits := e.fits()
+	if !fits || e.room() < e.spare() {
 		e.full.Store(true)
 	}
-	return e.room() >= blockRoom
+	return fits
 }
 
 // tailKept reports whether the engine hears of every store into the page
@@ -1136,14 +1150,18 @@ func (e *engine) make(pc uint64, pg *page) *block {
 	if e.timed {
 		began = time.Now()
 	}
-	before := e.pos
 	b := e.translate(pc, pg)
 	e.exits.publish()
 	if e.timed {
 		e.stats.Translating += time.Since(began)
 	}
-	if host.PerfMap && b.entry != 0 && e.pos > before {
-		host.NameCode(uintptr(unsafe.Pointer(&e.code[before])), e.pos-before, fmt.Sprintf("x86-64:%#x", pc))
+	if host.PerfMap && b.entry != 0 {
+		// The block's path is the last code in its segment.
+		name := fmt.Sprintf("x86-64:%#x", pc)
+		host.NameCode(b.entry, int(e.codeBase+uintptr(e.pos)-b.entry), name)
+		if len(e.stubsAt) != 0 {
+			host.NameCode(uintptr(unsafe.Pointer(&e.stubsAt[0])), len(e.stubsAt), name+" stubs")
+		}
 	}
 	if e.c.covers != nil {
 		e.c.covers(pg.mem, int(b.off), min(int(b.off)+int(b.span), 1<<12))

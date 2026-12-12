@@ -18,6 +18,10 @@ const codeSize = 256 << 20
 // maxCode is the most that ROOMETTE_NATIVE_CODE may ask for.
 const maxCode = 1024 << 20
 
+// segmented says that the paths of blocks and their stubs lie apart
+// (Code.hotEnd).
+const segmented = true
+
 // Slots of state.slot, which translated code reaches through hSt.
 const (
 	slotBudget = iota // instructions left, signed
@@ -298,6 +302,11 @@ func (e *engine) unstack() {}
 // own gives the state's slots what they have of the state itself: nothing,
 // on this host.
 func (st *state) own() {}
+
+// disown and unring are for a host whose translated code keeps a ring of
+// calls: this one does not.
+func (st *state) disown()        {}
+func (st *state) unring(uintptr) {}
 
 // hostUsable reports whether translated code can run with the task's
 // control of floating point: it runs with the guest's own MXCSR. A guest

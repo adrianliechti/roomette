@@ -102,6 +102,26 @@ type translator struct {
 	start    int
 	loop     int
 	split    int
+
+	// The block's stubs, from coldAt in b on, go to the stubs' segment
+	// (Code.cold) at coldBase, and the path before them to hotBase; base
+	// is coldBase less coldAt while the stubs are made.
+	hotBase, coldBase uintptr
+	coldAt            int
+}
+
+// addr returns the host address of offset off of b.
+func (t *translator) addr(off int) uintptr {
+	if t.coldAt != 0 && off >= t.coldAt {
+		return t.coldBase + uintptr(off-t.coldAt)
+	}
+	return t.hotBase + uintptr(off)
+}
+
+// relTo points the displacement at offset at, of the jump that ends with
+// it, to offset to: in the same part of the block or the other.
+func (t *translator) relTo(at, to int) {
+	le.PutUint32(t.b[at:], uint32(int64(t.addr(to))-int64(t.addr(at)+4)))
 }
 
 // The guest's flags are the host's while translated code runs, except
@@ -453,6 +473,9 @@ func (t *translator) probe() {
 // goes by way of the jump cache with (engine.probe), and returns where it
 // is.
 func (e *engine) probeStub(d *exitDesc) uintptr {
+	if !e.reserve(probeRoom, 0) {
+		return 0
+	}
 	t := &translator{e: e, valid: d.valid, base: e.codeBase + uintptr(e.pos), n: d.k}
 	t.pcConst(hA, d.pc)
 	t.probe()
@@ -479,7 +502,7 @@ func (t *translator) jump(target int64) {
 		if target == int64(t.start) && t.loop != 0 {
 			// The block again, with its registers as they are.
 			at := t.chain()
-			le.PutUint32(t.b[at:], uint32(t.loop-at-4))
+			t.relTo(at, t.loop)
 			t.addLate(late{kind: lateSelf, at: at, target: target, linked: true})
 			return
 		}
@@ -1423,10 +1446,134 @@ func (t *translator) body(insts []tinst, from int, mem []byte, joined bool) (end
 // place puts the code of block that t made where it runs, and keeps the
 // buffer for the next block.
 func (e *engine) place(t *translator) uintptr {
-	entry := e.install(t.b)
+	hot, cold := t.b, t.b[len(t.b):]
+	if t.coldAt != 0 {
+		hot, cold = t.b[:t.coldAt], t.b[t.coldAt:]
+	}
+	entry := e.install(hot)
+	e.stubsAt = nil
+	if len(cold) != 0 {
+		at := e.installCold(cold)
+		e.stubsAt = e.code[at-e.codeBase:][:len(cold)]
+		if at != t.coldBase {
+			panic("x64: the stubs of a block are not where it was made for")
+		}
+	}
+	if entry != t.hotBase {
+		panic("x64: a block is not where it was made for")
+	}
 	e.stats.Bytes += uint64(len(t.b))
 	e.bytes = t.b[:0]
 	return entry
+}
+
+// stub emits the code that the jump of l goes to: in the block's own part
+// of the code or the stubs' (translator.coldAt). It reports false if an
+// instruction of the block has no translation after all.
+func (t *translator) stub(l late, insts []tinst, mem []byte, joined bool) bool {
+	t.valid, t.whole, t.mapped = l.valid, l.whole, l.mapped
+	if !l.linked {
+		t.relTo(l.at, len(t.b))
+	}
+	switch l.kind {
+	case lateChain:
+		// The jump itself is what gets patched later, to a block
+		// and back to here.
+		stub := t.base + uintptr(len(t.b))
+		id := t.exit(exitDesc{kind: xChain, pc: l.target, site: t.addr(l.at) - 1, stub: stub, k: t.n})
+		if l.linked {
+			t.pg.links = append(t.pg.links, uint64(id))
+		}
+	case lateMiss:
+		// The engine takes the address from hA.
+		if l.lookup {
+			t.fromLookup(&l, true)
+		} else {
+			tag := int32(tlbOff)
+			if l.write {
+				tag += 8
+			}
+			t.alu(aluXor, true, hA, xmi(hSt, hB, 0, tag))
+		}
+		if l.wrapped {
+			t.unwrap()
+		}
+		id := t.exit(exitDesc{kind: xMiss, pc: int64(l.off), resume: t.addr(l.resume), k: l.k,
+			size: l.size, write: l.write, align: l.align})
+		if l.mapped {
+			// Back by way of the registers' halves again.
+			t.e.exits.at(uint64(id)).resume = t.base + uintptr(len(t.b))
+			t.mapIn(hB)
+			t.relTo(t.jmp(), l.resume)
+		}
+	case lateRun:
+		// Each instruction of the run by itself, and then on with
+		// the block's path, unless the run ends the block.
+		t.fromLookup(&l, false)
+		if l.wrapped {
+			t.unwrap()
+		}
+		n, end := t.n, false
+		for j := 0; j < l.count && !end; j++ {
+			t.n = l.k + j
+			_, end = t.one(&insts[l.first+j])
+		}
+		t.n = n
+		if !end {
+			t.relTo(t.jmp(), l.cont)
+		}
+	case lateGroup:
+		t.fromLookup(&l, false)
+		if l.wrapped {
+			t.unwrap()
+		}
+		if len(t.at) == 0 {
+			// The rest of the block from the first leader on,
+			// with each access looking for itself.
+			n := t.n
+			t.at = slices.Grow(t.at, len(insts))[:len(insts)]
+			t.plain = true
+			if _, ok := t.body(insts, l.first, mem, joined); !ok {
+				return false
+			}
+			t.plain, t.n = false, n
+			break
+		}
+		t.relTo(t.jmp(), t.at[l.first])
+	case lateStep:
+		if l.wrapped {
+			t.unwrap()
+		}
+		t.exit(exitDesc{kind: xStep, pc: int64(l.off), k: l.k, steps: 1})
+	case lateUpper:
+		// The interpreter, until the block has made zeros of the
+		// upper halves that it needs to be.
+		if l.wrapped {
+			t.unwrap()
+		}
+		t.exit(exitDesc{kind: xStep, pc: int64(l.off), k: 0, steps: t.z.steps})
+	case lateSelf:
+		// The jump goes here when the block may be another.
+		stub := t.base + uintptr(len(t.b))
+		t.pcConst(hA, l.target)
+		id := t.exit(exitDesc{kind: xJump, site: t.addr(l.at) - 1, stub: stub, k: t.n})
+		t.pg.links = append(t.pg.links, uint64(id))
+	case lateBudget:
+		t.aluImm(aluAdd, true, slot(slotBudget), int32(t.n))
+		if l.wrapped {
+			t.unwrap()
+		}
+		t.exit(exitDesc{kind: xBudget, pc: int64(l.off), k: t.n})
+	case lateTaken:
+		// The flags are the guest's here.
+		if refund := t.n - l.k; refund != 0 {
+			t.mov(true, hB, slot(slotBudget))
+			t.lea(true, hB, xm(hB, int32(refund)))
+			t.movTo(true, slot(slotBudget), hB)
+		}
+		t.jump(l.target)
+	}
+	return true
 }
 
 // emit translates the instructions of a block. If one of them fails, the
@@ -1443,10 +1590,17 @@ func (e *engine) emitBlock(b *block, insts []tinst, mem []byte, joined bool) (*t
 	liveness(insts)
 	pg := b.page
 	t := &e.t
+	if !e.reserve(blockRoom, blockRoom) {
+		// The interpreter's, as if the first instruction had no
+		// translation.
+		t.n = 0
+		return t, false
+	}
 	*t = translator{e: e, valid: fAll, base: e.codeBase + uintptr(e.pos), pg: pg, late: t.late[:0], exits: t.exits[:0],
 		groups: t.groups, in: slices.Grow(t.in[:0], len(insts))[:len(insts)], at: t.at[:0],
 		z: zplan{state: t.z.state[:0]}, consts: t.consts, start: int(b.off), split: t.split}
 	t.b = e.bytes[:0]
+	t.hotBase, t.coldBase = t.base, e.codeBase+uintptr(e.cold)
 	t.groups = planGroups(len(insts), func(i int) *x.Inst { return &insts[i].inst },
 		func(i int) access { return groupAccess(&insts[i]) }, t.in, t.groups)
 	mark := e.exits.n
@@ -1512,112 +1666,21 @@ func (e *engine) emitBlock(b *block, insts []tinst, mem []byte, joined bool) (*t
 	t.b[charge] = byte(t.n)
 	t.split = 0
 
-	for i := 0; i < len(t.late); i++ {
-		l := t.late[i]
-		t.valid, t.whole, t.mapped = l.valid, l.whole, l.mapped
-		if !l.linked {
-			t.bind(l.at)
+	// The stubs of the branches that are taken stay next to the path,
+	// which they continue. The others, which leave it for the engine or
+	// for a slower way, go to their own segment, so that the paths of the
+	// blocks that run lie close together (Code.cold); and so do those
+	// that the taken branches' jumps add.
+	taken := len(t.late)
+	for pass := range 2 {
+		if pass == 1 {
+			t.coldAt = len(t.b)
+			t.base = t.coldBase - uintptr(t.coldAt)
 		}
-		switch l.kind {
-		case lateChain:
-			// The jump itself is what gets patched later, to a block
-			// and back to here.
-			stub := t.base + uintptr(len(t.b))
-			id := t.exit(exitDesc{kind: xChain, pc: l.target, site: t.base + uintptr(l.at-1), stub: stub, k: t.n})
-			if l.linked {
-				pg.links = append(pg.links, uint64(id))
+		for i := 0; i < len(t.late); i++ {
+			if l := t.late[i]; (i < taken && l.kind == lateTaken) == (pass == 0) && !t.stub(l, insts, mem, joined) {
+				return fail()
 			}
-		case lateMiss:
-			// The engine takes the address from hA.
-			if l.lookup {
-				t.fromLookup(&l, true)
-			} else {
-				tag := int32(tlbOff)
-				if l.write {
-					tag += 8
-				}
-				t.alu(aluXor, true, hA, xmi(hSt, hB, 0, tag))
-			}
-			if l.wrapped {
-				t.unwrap()
-			}
-			id := t.exit(exitDesc{kind: xMiss, pc: int64(l.off), resume: t.base + uintptr(l.resume), k: l.k,
-				size: l.size, write: l.write, align: l.align})
-			if l.mapped {
-				// Back by way of the registers' halves again.
-				e.exits.at(uint64(id)).resume = t.base + uintptr(len(t.b))
-				t.mapIn(hB)
-				at := t.jmp()
-				le.PutUint32(t.b[at:], uint32(l.resume-at-4))
-			}
-		case lateRun:
-			// Each instruction of the run by itself, and then on with
-			// the block's path, unless the run ends the block.
-			t.fromLookup(&l, false)
-			if l.wrapped {
-				t.unwrap()
-			}
-			n, end := t.n, false
-			for j := 0; j < l.count && !end; j++ {
-				t.n = l.k + j
-				_, end = t.one(&insts[l.first+j])
-			}
-			t.n = n
-			if !end {
-				at := t.jmp()
-				le.PutUint32(t.b[at:], uint32(l.cont-at-4))
-			}
-		case lateGroup:
-			t.fromLookup(&l, false)
-			if l.wrapped {
-				t.unwrap()
-			}
-			if len(t.at) == 0 {
-				// The rest of the block from the first leader on,
-				// with each access looking for itself.
-				n := t.n
-				t.at = slices.Grow(t.at, len(insts))[:len(insts)]
-				t.plain = true
-				if _, ok := t.body(insts, l.first, mem, joined); !ok {
-					return fail()
-				}
-				t.plain, t.n = false, n
-				break
-			}
-			at := t.jmp()
-			le.PutUint32(t.b[at:], uint32(t.at[l.first]-at-4))
-		case lateStep:
-			if l.wrapped {
-				t.unwrap()
-			}
-			t.exit(exitDesc{kind: xStep, pc: int64(l.off), k: l.k, steps: 1})
-		case lateUpper:
-			// The interpreter, until the block has made zeros of the
-			// upper halves that it needs to be.
-			if l.wrapped {
-				t.unwrap()
-			}
-			t.exit(exitDesc{kind: xStep, pc: int64(l.off), k: 0, steps: t.z.steps})
-		case lateSelf:
-			// The jump goes here when the block may be another.
-			stub := t.base + uintptr(len(t.b))
-			t.pcConst(hA, l.target)
-			id := t.exit(exitDesc{kind: xJump, site: t.base + uintptr(l.at-1), stub: stub, k: t.n})
-			pg.links = append(pg.links, uint64(id))
-		case lateBudget:
-			t.aluImm(aluAdd, true, slot(slotBudget), int32(t.n))
-			if l.wrapped {
-				t.unwrap()
-			}
-			t.exit(exitDesc{kind: xBudget, pc: int64(l.off), k: t.n})
-		case lateTaken:
-			// The flags are the guest's here.
-			if refund := t.n - l.k; refund != 0 {
-				t.mov(true, hB, slot(slotBudget))
-				t.lea(true, hB, xm(hB, int32(refund)))
-				t.movTo(true, slot(slotBudget), hB)
-			}
-			t.jump(l.target)
 		}
 	}
 	if accept != 0 {
@@ -1626,8 +1689,7 @@ func (e *engine) emitBlock(b *block, insts []tinst, mem []byte, joined bool) (*t
 		le.PutUint64(t.b[headAccept:], uint64(t.base)+uint64(len(t.b)))
 		t.lea(true, hB, xm(hA, -int32(b.off)))
 		t.movTo(true, slot(slotPage), hB)
-		at := t.jmp()
-		le.PutUint32(t.b[at:], uint32(accept-at-4))
+		t.relTo(t.jmp(), accept)
 	}
 	for _, id := range t.exits {
 		d := e.exits.at(uint64(id))
