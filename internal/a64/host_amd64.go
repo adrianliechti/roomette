@@ -20,15 +20,29 @@ type hostState struct {
 }
 
 // segmented says that blocks have their stubs apart from their paths.
-const segmented = false
+const segmented = true
+
+// segmentSize is how much of the code one part of it takes at a time, the
+// blocks' straight paths or their stubs (Code.hotEnd), at most: an eighth
+// of a small code. A jump reaches all of it, so the two parts of a block
+// may be anywhere (segmentsNear).
+const (
+	segmentSize  = 4 << 20
+	segmentsNear = 1 << 62
+)
 
 // install copies host code to the arena and returns its address.
-func (e *Code) install(b []byte) uintptr {
-	p := e.code[e.pos : e.pos+len(b)]
+func (e *Code) install(b []byte) uintptr { return e.put(&e.pos, b) }
+
+// installCold copies the stubs of a block to their segment.
+func (e *Code) installCold(b []byte) uintptr { return e.put(&e.cold, b) }
+
+func (e *Code) put(at *int, b []byte) uintptr {
+	p := e.code[*at : *at+len(b)]
 	host.BeginWrite()
 	copy(p, b)
 	host.EndWrite(unsafe.Pointer(&p[0]), len(p))
-	e.pos += len(p)
+	*at += len(p)
 	return uintptr(unsafe.Pointer(&p[0]))
 }
 

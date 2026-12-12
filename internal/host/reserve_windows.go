@@ -3,6 +3,7 @@
 package host
 
 import (
+	"errors"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -24,6 +25,10 @@ func Commit(b []byte) error {
 	_, err := windows.VirtualAlloc(uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)), windows.MEM_COMMIT, windows.PAGE_READWRITE)
 	return err
 }
+
+// CommitRead is for the hosts that let a program handle its faults, which
+// Windows does not for this one (fault_other.go).
+func CommitRead([]byte) error { return errors.New("host: no read-only commits on Windows") }
 
 func Release(b []byte) {
 	windows.VirtualFree(uintptr(unsafe.Pointer(&b[0])), 0, windows.MEM_RELEASE)

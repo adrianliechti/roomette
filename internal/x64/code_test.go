@@ -359,3 +359,30 @@ func TestSharedCodeConcurrent(t *testing.T) {
 	}
 	t.Logf("%d blocks made by %d CPUs", blocks, n)
 }
+
+// The paths of blocks and their stubs take new segments as they fill, each
+// part its own: a part that fills takes neither the other's room nor all
+// that is left, whether the stubs are a small part of the code or most of
+// it.
+func TestCodeSegments(t *testing.T) {
+	if !segmented {
+		t.Skip("the stubs stay next to their blocks")
+	}
+	for _, size := range [][2]int{{1000, 200}, {400, 600}} {
+		c := &Code{code: make([]byte, 64<<20)}
+		c.layout()
+		placed := 0
+		for c.reserve(size[0], size[1]) {
+			c.pos += size[0]
+			c.cold += size[1]
+			placed += size[0] + size[1]
+		}
+		if used := c.next - c.stubs; placed < used*9/10 {
+			t.Errorf("blocks of %d and %d bytes: %d of the %d bytes of segments used", size[0], size[1], placed, used)
+		}
+		// Both parts may need a new segment for the last block.
+		if left := len(c.code) - c.next; left >= 2*c.segment {
+			t.Errorf("blocks of %d and %d bytes: %d bytes left, two segments", size[0], size[1], left)
+		}
+	}
+}

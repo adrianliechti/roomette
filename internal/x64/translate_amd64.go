@@ -63,6 +63,11 @@ const (
 
 type translator struct {
 	asm
+	// Where the code has the budget in the stack pointer: where the block
+	// looks at the budget's region, and the exit of a fault there.
+	budgetAt int
+	budgetID uint32
+
 	e      *engine
 	base   uintptr // host address of b[0]
 	pg     *page
@@ -134,37 +139,43 @@ func (t *translator) relTo(at, to int) {
 // instruction that sets them all (liveness), so a block starts and ends
 // with the guest's flags in the host's.
 
-// rflags is where the flags of mask (fC, fP, ...) are in RFLAGS.
-func rflags(mask uint8) int32 {
-	var r int32
-	for _, f := range [...]struct {
-		flag uint8
-		bit  int32
-	}{{fC, 1 << 0}, {fP, 1 << 2}, {fA, 1 << 4}, {fZ, 1 << 6}, {fS, 1 << 7}, {fO, 1 << 11}} {
-		if mask&f.flag != 0 {
-			r |= f.bit
-		}
-	}
-	return r
-}
-
 // keep makes slotKeep hold all the guest's flags: those that the host's
 // are, and keeps the others. It uses hB and changes the host's flags.
 func (t *translator) keep() {
+	// As LAHF and SETO leave them, in the 16 bits of slotKeep: the host's
+	// stack pointer may not point at a stack (Code.watch).
 	switch {
 	case t.valid == fAll:
-		t.raw(0x9c) // pushfq
-		t.ins(0, false, 0, slot(slotKeep), 0x8f)
+		t.mov(true, hB, xr(hRAX))
+		t.saveFlags()
+		t.ins(0x66, false, hRAX, slot(slotKeep), 0x89) // mov [slotKeep], ax
+		t.mov(true, hRAX, xr(hB))
 	case !t.whole:
-		m := rflags(t.valid)
-		t.raw(0x9c)
-		t.ins(0, false, 0, xr(hB), 0x8f) // pop hB
-		t.aluImm(aluAnd, true, xr(hB), m)
-		t.aluImm(aluAnd, true, slot(slotKeep), ^m)
-		t.alu(aluOr, true, hB, slot(slotKeep))
-		t.movTo(true, slot(slotKeep), hB)
+		m := lahfBits(t.valid)
+		t.mov(true, hB, xr(hRAX))
+		t.saveFlags()
+		t.raw(0x66, 0x25, byte(m), byte(m>>8)) // and ax, m
+		t.ins(0x66, false, 4, slot(slotKeep), 0x81)
+		t.raw(byte(^m), byte(^m>>8))                   // and [slotKeep], ^m
+		t.ins(0x66, false, hRAX, slot(slotKeep), 0x09) // or [slotKeep], ax
+		t.mov(true, hRAX, xr(hB))
 	}
 	t.whole = true
+}
+
+// lahfBits is where LAHF and SETO leave the flags of mask (fC, fP, ...):
+// in AH as RFLAGS has them, and OF in AL.
+func lahfBits(mask uint8) uint16 {
+	var m uint16
+	for _, f := range [...]struct {
+		flag uint8
+		bit  uint16
+	}{{fC, 1 << 8}, {fP, 1 << 10}, {fA, 1 << 12}, {fZ, 1 << 14}, {fS, 1 << 15}, {fO, 1}} {
+		if mask&f.flag != 0 {
+			m |= f.bit
+		}
+	}
+	return m
 }
 
 // clobber is keep before code that changes the host's flags while the
@@ -181,8 +192,10 @@ func (t *translator) restore() {
 		return
 	}
 	t.keep()
-	t.ins(0, false, 6, slot(slotKeep), 0xff) // push
-	t.raw(0x9d)                              // popfq
+	t.mov(true, hB, xr(hRAX))
+	t.ins(0x66, false, hRAX, slot(slotKeep), 0x8b) // mov ax, [slotKeep]
+	t.loadFlags()
+	t.mov(true, hRAX, xr(hB))
 	t.valid = fAll
 }
 
@@ -486,11 +499,15 @@ func (e *engine) probeStub(d *exitDesc) uintptr {
 // jcFind puts the place of the jump cache's entry for the pc in hA in hB,
 // and in RCX what is zero if the entry is the pc's.
 func (t *translator) jcFind() {
-	t.rorx(hB, hA, jcBits)
-	t.lea(true, hB, xmi(hB, hA, 0, 0))
-	t.movImm32(hRCX, 64-jcBits)
-	t.shiftx(1, hB, hB, hRCX)
-	t.rorx(hB, hB, 64-jcBits-4)
+	if hostSlowPDEP {
+		// The low bits to the top, and from there round to where PDEP
+		// puts them.
+		t.movImm32(hRCX, 64-jcBits)
+		t.shiftx(1, hB, hA, hRCX) // SHLX
+		t.rorx(hB, hB, 64-jcBits-4)
+	} else {
+		t.vexIns(2, 3, true, hA, hB, slot(slotJcMask), 0xf5) // PDEP hB, hA, [mask]
+	}
 	t.mov(true, hRCX, xmi(hSt, hB, 0, jcOff))
 	t.lea(true, hRCX, xmi(hRCX, hA, 0, 0))
 }
@@ -516,6 +533,19 @@ func (t *translator) jump(target int64) {
 		// Another page may be mapped differently by the time this runs,
 		// so the cache of the current mappings decides.
 		t.pcConst(hA, target)
+		if t.e.linking && t.e.linkCount < linkSlots {
+			// Or the address space's link slot of the jump, filled
+			// in when it first runs (linkOff).
+			i := t.e.linkCount
+			t.e.linkCount++
+			d := exitDesc{kind: xLink, k: t.n, link: i}
+			d.kept, d.valid = t.valid != fAll, t.valid
+			id := t.e.exits.add(d)
+			t.exits = append(t.exits, id)
+			t.movImm32(hB, uint32(id))
+			t.jmpMem(xm(hSt, int32(linkOff)+8*int32(i)))
+			return
+		}
 		t.probe()
 		return
 	}
@@ -1136,8 +1166,14 @@ func (t *translator) rep(ti *tinst) {
 	done := t.jrcxz()
 	// The next page.
 	t.wrap()
-	t.aluImm(aluSub, true, slot(slotBudget), 1)
-	step(t.jcc(ccS))
+	if t.e.faulting {
+		t.lea(true, hRSP, xm(hRSP, -1))
+		t.alu(aluCmp, true, hRSP, slot(slotBase))
+		step(t.jcc(ccB))
+	} else {
+		t.aluImm(aluSub, true, slot(slotBudget), 1)
+		step(t.jcc(ccS))
+	}
 	if t.e.c.shared {
 		t.mov(true, hB, slot(slotIRQ))
 		t.aluImm(aluCmp, false, xm(hB, 0), 0)
@@ -1450,6 +1486,9 @@ func (e *engine) place(t *translator) uintptr {
 	if t.coldAt != 0 {
 		hot, cold = t.b[:t.coldAt], t.b[t.coldAt:]
 	}
+	if e.faulting {
+		e.sites = append(e.sites, budgetSite{at: t.addr(t.budgetAt), id: t.budgetID})
+	}
 	entry := e.install(hot)
 	e.stubsAt = nil
 	if len(cold) != 0 {
@@ -1559,14 +1598,20 @@ func (t *translator) stub(l late, insts []tinst, mem []byte, joined bool) bool {
 		id := t.exit(exitDesc{kind: xJump, site: t.addr(l.at) - 1, stub: stub, k: t.n})
 		t.pg.links = append(t.pg.links, uint64(id))
 	case lateBudget:
-		t.aluImm(aluAdd, true, slot(slotBudget), int32(t.n))
+		if t.e.faulting {
+			t.lea(true, hRSP, xm(hRSP, int32(t.n)))
+		} else {
+			t.aluImm(aluAdd, true, slot(slotBudget), int32(t.n))
+		}
 		if l.wrapped {
 			t.unwrap()
 		}
 		t.exit(exitDesc{kind: xBudget, pc: int64(l.off), k: t.n})
 	case lateTaken:
 		// The flags are the guest's here.
-		if refund := t.n - l.k; refund != 0 {
+		if refund := t.n - l.k; refund != 0 && t.e.faulting {
+			t.lea(true, hRSP, xm(hRSP, int32(refund)))
+		} else if refund != 0 {
 			t.mov(true, hB, slot(slotBudget))
 			t.lea(true, hB, xm(hB, int32(refund)))
 			t.movTo(true, slot(slotBudget), hB)
@@ -1636,26 +1681,40 @@ func (e *engine) emitBlock(b *block, insts []tinst, mem []byte, joined bool) (*t
 			t.loop = len(t.b)
 		}
 	}
-	wrap := insts[0].live != 0
-	if wrap {
-		t.wrap()
-	} else {
-		t.clobber()
-	}
 	// The block is charged in full before it runs.
-	t.aluImm(aluSub, true, slot(slotBudget), 1)
-	charge := len(t.b) - 1
-	t.addLate(late{kind: lateBudget, at: t.jcc(ccS), off: int(b.off), wrapped: wrap})
-	if e.c.shared {
-		// Another CPU's interrupt for this one does not wait for Go to
-		// look (engine.run).
-		t.mov(true, hB, slot(slotIRQ))
-		t.aluImm(aluCmp, false, xm(hB, 0), 0)
-		t.addLate(late{kind: lateBudget, at: t.jcc(ccNE), off: int(b.off), wrapped: wrap})
+	var charge int
+	if e.faulting {
+		// With no flag changed: the budget is in the stack pointer, and
+		// the load faults where it does not cover the block (Code.watch).
+		t.lea(true, hRSP, xm(hRSP, -1))
+		charge = len(t.b) - 1
+		t.budgetAt = len(t.b)
+		t.mov(true, hB, xm(hRSP, 0))
 	}
-	t.upperCheck(int(b.off), wrap)
-	if wrap {
-		t.unwrap()
+	upper := slices.ContainsFunc(t.z.clean[:], func(m uint64) bool { return m != 0 })
+	if !e.faulting || e.c.shared || upper {
+		wrap := insts[0].live != 0
+		if wrap {
+			t.wrap()
+		} else {
+			t.clobber()
+		}
+		if !e.faulting {
+			t.aluImm(aluSub, true, slot(slotBudget), 1)
+			charge = len(t.b) - 1
+			t.addLate(late{kind: lateBudget, at: t.jcc(ccS), off: int(b.off), wrapped: wrap})
+		}
+		if e.c.shared {
+			// Another CPU's interrupt for this one does not wait for Go
+			// to look (engine.run).
+			t.mov(true, hB, slot(slotIRQ))
+			t.aluImm(aluCmp, false, xm(hB, 0), 0)
+			t.addLate(late{kind: lateBudget, at: t.jcc(ccNE), off: int(b.off), wrapped: wrap})
+		}
+		t.upperCheck(int(b.off), wrap)
+		if wrap {
+			t.unwrap()
+		}
 	}
 
 	end, ok := t.body(insts, 0, mem, joined)
@@ -1663,7 +1722,12 @@ func (e *engine) emitBlock(b *block, insts []tinst, mem []byte, joined bool) (*t
 		return fail()
 	}
 	b.span = uint16(min(end, 1<<12) - int(b.off))
-	t.b[charge] = byte(t.n)
+	if e.faulting {
+		t.b[charge] = byte(-t.n) // LEA's displacement
+		t.budgetID = uint32(e.exits.add(exitDesc{kind: xBudget, pc: int64(b.off), k: t.n, valid: fAll}))
+	} else {
+		t.b[charge] = byte(t.n)
+	}
 	t.split = 0
 
 	// The stubs of the branches that are taken stay next to the path,

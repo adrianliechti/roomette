@@ -36,18 +36,23 @@ type tables struct {
 	// ringLanding is Code.landing, for the ring of calls of a state
 	// that trim empties.
 	ringLanding uintptr
+	// The link slots that are filled (linkSlots), and where they go
+	// otherwise; all is what mapState mapped, the state with its slots.
+	linked   []uint32
+	resolver uintptr
+	all      []byte
 }
 
 // newTables returns empty tables. The state is large, and most of it is
 // never touched: every entry is empty as it is but two, where the tag of
 // one is zero (begin). Memory of the host's own (host.MapTable) takes none
 // for what is never touched, and none at all once trim has given it back.
-func newTables(landing uintptr) *tables {
-	t := &tables{ringLanding: landing}
-	if mem, err := host.MapTable(int(unsafe.Sizeof(state{}))); err == nil {
-		t.st, t.mem = (*state)(unsafe.Pointer(&mem[0])), mem
+func newTables(landing uintptr, resolver uintptr) *tables {
+	t := &tables{ringLanding: landing, resolver: resolver}
+	if mem, all, err := mapState(int(unsafe.Sizeof(state{})), resolver); err == nil {
+		t.st, t.mem, t.all = (*state)(unsafe.Pointer(&mem[0])), mem, all
 	} else {
-		t.st = new(state)
+		t.st = (*state)(unsafe.Pointer(&heapState(resolver)[0]))
 	}
 	t.st.begin()
 	t.st.unring(landing)
@@ -87,6 +92,7 @@ func (t *tables) trim() {
 	t.tailedUsed = t.tailedUsed[:0]
 	t.jcUsed.reset()
 	t.tlbUsed.reset()
+	t.unlink()
 	slot := t.st.slot
 	host.EmptyTable(t.mem)
 	t.st.slot = slot
@@ -97,8 +103,8 @@ func (t *tables) trim() {
 // free gives the memory of the tables' state back for good.
 func (t *tables) free() {
 	if t.mem != nil {
-		host.UnmapTable(t.mem)
-		t.st, t.mem = nil, nil
+		host.UnmapTable(t.all)
+		t.st, t.mem, t.all = nil, nil, nil
 	}
 }
 
@@ -169,7 +175,7 @@ func (e *engine) use(pgd uint64) {
 	if e.pgd != noPage && len(e.tlbUsed.at)+len(e.xUsed.at) > 0 {
 		at := e.vacant(next)
 		if e.kept[at].t == nil {
-			e.kept[at].t = newTables(e.landing)
+			e.kept[at].t = newTables(e.landing, e.linkResolver)
 		}
 		e.leave()
 		free = e.kept[at].t
@@ -237,4 +243,75 @@ func (e *engine) forgetAll() {
 		e.kept[i].pgd = noPage
 	}
 	e.forget()
+}
+
+// linkOff is how far the link slots of each address space are from its
+// state, on an x86-64 host: right after it. A jump to a block of another
+// page goes to where its slot says, one of the address space's own, as it
+// maps the page: at first to the resolver (Code.linkResolver), which has
+// the engine fill it in (xLink). What empties the jump cache empties the
+// slots (unlink). They take the place of a look in the jump cache, which
+// saves the flags and RCX on an x86-64 host; on an AArch64 host the look
+// costs as little, and there are none.
+var linkOff = (unsafe.Sizeof(state{}) + 4095) &^ 4095
+
+// linkSlots is how many jumps to other pages the code may have link slots
+// for: those after them go by way of the jump cache.
+const linkSlots = 1 << 16
+
+// fillLinks has the link slots in b go to the resolver: where the host
+// can, they all share one page that has it, until one is written to.
+func fillLinks(b []byte, resolver uintptr) {
+	if host.MapFilled(uintptr(unsafe.Pointer(&b[0])), linkSlots*8, uint64(resolver)) == nil {
+		return
+	}
+	l := (*[linkSlots]uint64)(unsafe.Pointer(&b[0]))
+	for i := range l {
+		l[i] = uint64(resolver)
+	}
+}
+
+// heapState is mapState for where the host has no memory of its own to
+// give: of the Go heap, which never moves. Only code with a resolver has
+// link slots.
+func heapState(resolver uintptr) []byte {
+	if resolver == 0 {
+		return make([]byte, unsafe.Sizeof(state{}))
+	}
+	b := make([]byte, int(linkOff)+linkSlots*8)
+	fillLinks(b[linkOff:], resolver)
+	return b
+}
+
+// linkTable is the link slots of the tables' state.
+func (t *tables) linkTable() *[linkSlots]uint64 {
+	return (*[linkSlots]uint64)(unsafe.Add(unsafe.Pointer(t.st), linkOff))
+}
+
+// unlink has every link slot that is filled go to the resolver again.
+func (t *tables) unlink() {
+	if len(t.linked) == 0 {
+		return
+	}
+	l := t.linkTable()
+	for _, i := range t.linked {
+		l[i] = uint64(t.resolver)
+	}
+	t.linked = t.linked[:0]
+}
+
+func (e *engine) unlinkSlots() {
+	if e.tables != nil {
+		e.tables.unlink()
+	}
+}
+
+// setLink fills link slot i of the address space that runs with entry.
+func (e *engine) setLink(i uint32, entry uintptr) {
+	t := e.tables
+	l := t.linkTable()
+	if l[i] == uint64(t.resolver) {
+		t.linked = append(t.linked, i)
+	}
+	l[i] = uint64(entry)
 }

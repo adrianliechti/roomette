@@ -203,7 +203,7 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	if len(c.starts) > m.ImportedFuncs {
 		// The functions' code, after the stubs, to its end: a fault of a
 		// stub is not one to go on from.
-		inst.unwatch = watchFaults(base+uintptr(c.starts[m.ImportedFuncs]*unit), base+uintptr(len(code)), base+uintptr(st.fault*unit))
+		inst.unwatch = host.WatchFaults(base+uintptr(c.starts[m.ImportedFuncs]*unit), base+uintptr(len(code)), base+uintptr(st.fault*unit))
 	}
 
 	inst.ctx = make([]uint64, ctxGlobals+len(m.Globals))
