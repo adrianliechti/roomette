@@ -19,6 +19,9 @@ type hostState struct {
 	bytes []byte // of the block being translated
 }
 
+// segmented says that blocks have their stubs apart from their paths.
+const segmented = false
+
 // install copies host code to the arena and returns its address.
 func (e *Code) install(b []byte) uintptr {
 	p := e.code[e.pos : e.pos+len(b)]

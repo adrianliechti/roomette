@@ -5,7 +5,11 @@ package a64
 import (
 	"bytes"
 	"encoding/binary"
+	"runtime/debug"
+	"sync/atomic"
 	"testing"
+	"time"
+	"unsafe"
 )
 
 // A machine is a guest without a kernel: memory, page tables, one struct
@@ -837,4 +841,214 @@ func TestChangedBesideCode(t *testing.T) {
 	if pg.pg.block(0) == f {
 		t.Error("the block of the code that changed is still there")
 	}
+}
+
+// A loop of blocks that enter each other past their looks for an interrupt
+// still sees one: the branch back to the first block takes its look.
+func TestInterruptInLoop(t *testing.T) {
+	m := newMachine(t)
+	m.code(codeVA,
+		0x91000400, // add x0, x0, #1
+		0x14000002, // b over the next, into another block
+		0xd503201f, // nop
+		0x91000421, // add x1, x1, #1
+		0x17fffffc, // b back to the start
+	)
+	le.PutUint64(m.ram[testCPU+16:], 0x3000)
+	le.PutUint32(m.ram[0x3000:], 0)
+	// A budget that lasts ten seconds or so, and no collection meanwhile:
+	// it would stop the goroutine that sets the interrupt and wait for
+	// this one, which Go cannot stop in translated code.
+	le.PutUint64(m.ram[testCPU+CPUBudget:], 1<<36)
+	le.PutUint64(m.ram[testRegs+RegPC:], codeVA)
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		atomic.StoreUint32((*uint32)(unsafe.Pointer(&m.ram[0x3000])), 1)
+	}()
+	m.e.PGD = testPGD
+	if _, ev := m.e.Run(testCPU, testRegs, true); ev != evInterrupt || m.reg(0) < 1000 {
+		t.Fatalf("event %d at %#x after %d rounds", ev, m.pc(), m.reg(0))
+	}
+	if m.e.Stats.Links == 0 {
+		t.Errorf("the blocks did not branch to each other")
+	}
+}
+
+// The page that translated code remembers as the stack's goes with the
+// mapping that it found the page through.
+func TestStackPageFlushed(t *testing.T) {
+	m := newMachine(t)
+	prog := []uint32{
+		0xf94003e0, // ldr x0, [sp]
+		0xf90007e1, // str x1, [sp, #8]
+		svc,
+	}
+	m.setReg(31, stackVA+0x100)
+	m.setReg(1, 0x1111)
+	m.e.PGD = testPGD
+	was := m.phys(stackVA)
+	le.PutUint64(m.ram[was+0x100:], 0xaaaa)
+	m.run(prog...)
+	m.want("x0", m.reg(0), 0xaaaa)
+	m.want("the store", le.Uint64(m.ram[was+0x108:]), 0x1111)
+
+	// The kernel maps another page there.
+	now := m.next
+	m.next += 0x1000
+	le.PutUint64(m.ram[now+0x100:], 0xbbbb)
+	at := m.pteAt(stackVA)
+	le.PutUint64(m.ram[at:], le.Uint64(m.ram[at:])&0x3ff|now>>12<<10)
+	m.e.Flush(stackVA, stackVA+0x1000)
+	m.setReg(1, 0x2222)
+	m.run(prog...)
+	m.want("x0 from the new page", m.reg(0), 0xbbbb)
+	m.want("the store into the new page", le.Uint64(m.ram[now+0x108:]), 0x2222)
+	m.want("the old page", le.Uint64(m.ram[was+0x108:]), 0x1111)
+}
+
+// A page that code runs from takes no store of translated code unheard,
+// not even through the stack pointer once the page was the stack's.
+func TestStackPageBecomesCode(t *testing.T) {
+	m := newMachine(t)
+	m.mapPage(jitVA, pteR|pteW|pteX|pteD)
+	m.setReg(31, jitVA+0x800)
+	m.setReg(1, 0x91000800) // add x0, x0, #2
+	m.setReg(0, 0)
+	m.code(codeVA,
+		0xf90003e2, // str x2, [sp]: the stack's page is the one at jitVA
+		movX9Jit,
+		0xd61f0120, // br x9
+	)
+	m.code(jitVA,
+		0x94000204, // bl f
+		0xb90013e1, // str w1, [sp, #16]: the first instruction of f
+		0x94000202, // bl f
+		svc,
+	)
+	m.code(jitVA+0x810, // f
+		0x91000400, // add x0, x0, #1
+		ret,
+	)
+	m.start(codeVA)
+	m.want("x0", m.reg(0), 3)
+	if m.stepped == 0 {
+		t.Error("the store into code went unseen")
+	}
+}
+
+// resume runs on from the guest's pc until the next system call, as after
+// the kernel ran.
+func (m *machine) resume() {
+	m.t.Helper()
+	if _, event := m.e.Run(testCPU, testRegs, true); event != EvSyscall {
+		m.t.Fatalf("event %d at %#x", event, m.pc())
+	}
+}
+
+// ringHas says whether the ring of calls has a call that returns to pc.
+func (m *machine) ringHas(pc uint64) bool {
+	for _, c := range m.e.st.ringAt() {
+		if c[0] == pc {
+			return true
+		}
+	}
+	return false
+}
+
+// Calls a hundred deep go round the ring of calls three times: the returns
+// that it lost go where the jump cache says.
+func TestReturnStackDeep(t *testing.T) {
+	m := newMachine(t)
+	m.run(
+		0xd2800000, // mov x0, #0
+		0xd2800c81, // mov x1, #100
+		0x94000002, // bl f
+		svc,
+		0xa9bf7bfd, // f: stp x29, x30, [sp, #-16]!
+		0x91000400, // add x0, x0, #1
+		0xf1000421, // subs x1, x1, #1
+		0x54000040, // b.eq out
+		0x97fffffc, // bl f
+		0xa8c17bfd, // out: ldp x29, x30, [sp], #16
+		ret,
+	)
+	m.want("x0", m.reg(0), 100)
+	m.want("sp", m.reg(31), stackVA+0x800)
+}
+
+// A return after the code started again goes where the jump cache says,
+// not to the code of its call, which is gone.
+func TestReturnAfterReset(t *testing.T) {
+	m := newMachine(t)
+	m.run(
+		0xd28000a0, // mov x0, #5
+		0x94000003, // bl f
+		0x91000400, // add x0, x0, #1
+		svc,
+		svc, // f
+		ret,
+	)
+	m.want("pc in f", m.pc(), codeVA+20)
+	if !m.ringHas(codeVA + 8) {
+		t.Fatal("the call is not in the ring")
+	}
+	m.e.reset()
+	if m.ringHas(codeVA + 8) {
+		t.Error("the ring has a call of the code before it started again")
+	}
+	m.resume()
+	m.want("x0", m.reg(0), 6)
+	m.want("pc", m.pc(), codeVA+16)
+}
+
+// A return to a page that has other code since goes to that code, though
+// the code of the call went straight on to the code that was there.
+func TestReturnAfterRemap(t *testing.T) {
+	m := newMachine(t)
+	m.mapPage(jitVA, pteR|pteX)
+	m.code(jitVA, svc, ret) // f
+	loop := []uint32{
+		0xd2800000, // mov x0, #0
+		0xd2800061, // mov x1, #3
+		movX9Jit,
+		0xd63f0120, // loop: blr x9
+		0x91000400, // add x0, x0, #1
+		0xf1000421, // subs x1, x1, #1
+		0x54ffffa1, // b.ne loop
+		svc,
+	}
+	m.run(loop...)
+	m.resume()
+	m.resume()
+	m.want("pc in f", m.pc(), jitVA+4)
+	m.want("x1 before the last return", m.reg(1), 1)
+	// The page of the loop has other code, with add x0, x0, #100.
+	now := m.next
+	m.next += 0x1000
+	loop[4] = 0x91019000
+	for i, w := range loop {
+		binary.LittleEndian.PutUint32(m.ram[now+4*uint64(i):], w)
+	}
+	at := m.pteAt(codeVA)
+	binary.LittleEndian.PutUint64(m.ram[at:], binary.LittleEndian.Uint64(m.ram[at:])&0x3ff|now>>12<<10)
+	m.e.Flush(codeVA, codeVA+0x1000)
+	m.resume()
+	m.want("x0", m.reg(0), 102)
+	m.want("pc", m.pc(), codeVA+32)
+}
+
+// A block of TBNZ, each with a stub next to the block that probes the jump
+// cache for the next page, keeps to the room it was given.
+func TestHotStubsFit(t *testing.T) {
+	m := newMachine(t)
+	m.mapPage(codeVA+0x1000, pteR|pteX)
+	code := make([]uint32, 1024)
+	for i := range code {
+		code[i] = 0xb7f88000 // tbnz x0, #63, to the same place of the next page
+	}
+	code[1023] = svc
+	m.setReg(0, 0)
+	m.run(code...)
+	m.want("pc", m.pc(), codeVA+0x1000)
 }

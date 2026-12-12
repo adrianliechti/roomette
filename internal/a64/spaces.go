@@ -31,6 +31,7 @@ type tables struct {
 	ran     [1 << 10]uint64
 	ranUsed []uint16 // words of ran that are not zero
 	jcGen   uint64   // the jump cache's generation: new each time it is emptied
+	landing uintptr  // where a return goes that the ring has no call for (Code.landing)
 }
 
 // newTables returns empty tables. They are large, so that a guest with much
@@ -39,14 +40,15 @@ type tables struct {
 // first entry of each, where zero is the guest's page 0 and the code at
 // address 0 (begin). Memory of the host's own (host.MapTable) takes none
 // for what is never touched, and none at all once trim has given it back.
-func newTables() *tables {
-	t := &tables{}
+func newTables(landing uintptr) *tables {
+	t := &tables{landing: landing}
 	if mem, err := host.MapTable(int(unsafe.Sizeof(state{}))); err == nil {
 		t.st, t.mem = (*state)(unsafe.Pointer(&mem[0])), mem
 	} else {
 		t.st = new(state)
 	}
 	t.st.begin()
+	t.st.unring(t.landing)
 	for i := range t.xtab {
 		t.xtab[i].vpn = noPage
 	}
@@ -59,6 +61,7 @@ func newTables() *tables {
 // has the tag of page 0 for its last byte, and translated code looks it up
 // in that entry.
 func (st *state) begin() {
+	st.unstack()
 	st.tlb[0] = tlbEntry{rtag: noPage, wtag: noPage}
 	st.tlb[tlbSize-1] = tlbEntry{rtag: noPage, wtag: noPage}
 	st.jc[0] = emptySet(0)
@@ -85,6 +88,7 @@ func (t *tables) trim() {
 	host.EmptyTable(t.mem)
 	t.st.pre = pre
 	t.st.begin()
+	t.st.unring(t.landing)
 }
 
 // free gives the memory of the tables' state back for good.
@@ -153,7 +157,7 @@ func (e *Engine) use(pgd uint64) {
 	if e.PGD != noPage && len(e.tlbUsed.at)+len(e.xUsed.at) > 0 {
 		at := e.vacant(next)
 		if e.kept[at].t == nil {
-			e.kept[at].t = newTables()
+			e.kept[at].t = newTables(e.Code.landing)
 		}
 		e.leave()
 		free = e.kept[at].t
@@ -180,6 +184,7 @@ func (e *Engine) use(pgd uint64) {
 // page (find, the translators of the guest's other CPUs and of the other
 // architecture), as every switch did before.
 func (e *Engine) leave() {
+	e.st.unstack()
 	for _, i := range e.tlbUsed.at {
 		e.st.tlb[i].wtag = noPage
 	}

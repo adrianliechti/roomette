@@ -36,6 +36,20 @@ type Code struct {
 	codeBase          uintptr
 	pos, stubs        int
 	entry, exitCommon uintptr
+	// On an ARM64 host the code is in segments: the straight paths of
+	// the blocks fill one, from pos up to hotEnd, and the stubs that they
+	// branch to on their way out another, from cold up to coldEnd, which
+	// the paths' branches reach. next is the first segment that neither
+	// had yet.
+	hotEnd, cold, coldEnd, next int
+	segment                     int // the size of a segment
+	// The way of loads and of stores through the stack pointer to the
+	// table of pages, on an ARM64 host (translator.stackStub).
+	stackLoad, stackStore uintptr
+	// landing is where a return of the guest goes on an ARM64 host if
+	// the ring of calls has none for it: through exit 0 (xJump), with the
+	// guest's address in rT0 (translator.call).
+	landing uintptr
 
 	pages  map[uint64]*page
 	exits  exitTable
@@ -61,6 +75,8 @@ func NewCode(codeSize int, several bool) (*Code, error) {
 	c := &Code{several: several, code: code, codeBase: uintptr(unsafe.Pointer(&code[0]))}
 	c.isa.Store(SupportedISA)
 	c.emitStubs()
+	c.layout()
+	c.exits.add(exitDesc{kind: xJump})
 	c.exits.publish()
 	c.pages = map[uint64]*page{}
 	return c, nil
@@ -89,9 +105,10 @@ func (c *Code) reset() {
 		pg.blocks, pg.links = nil, nil
 		pg.gen++
 	}
-	c.pos = c.stubs
+	c.layout()
 	c.pages = map[uint64]*page{}
 	c.exits.n = 0
+	c.exits.add(exitDesc{kind: xJump}) // landing's
 	c.exits.publish()
 	c.resets++
 	c.full.Store(false)
@@ -113,7 +130,85 @@ func (c *Code) Reset() {
 }
 
 // room is how much host code fits before the code has to start again.
-func (c *Code) room() int { return len(c.code) - c.pos }
+func (c *Code) room() int {
+	if segmented {
+		return len(c.code) - c.next
+	}
+	return len(c.code) - c.pos
+}
+
+// fits reports whether a block is sure to fit (reserve).
+func (c *Code) fits() bool {
+	_, ok := c.plan(blockRoom, stubRoom)
+	return ok
+}
+
+// segmentSize is how much of the code one part of it takes at a time on an
+// ARM64 host, the blocks' straight paths or their stubs (Code.hotEnd), at
+// most: an eighth of a small code.
+const segmentSize = 256 << 10
+
+// The most that the path and the stubs of a block without SVE take: one
+// whose path would take more ends before (translator.pass).
+const (
+	pathRoom = 12 << 10
+	stubRoom = 16 << 10
+)
+
+// layout makes the code empty, with the first segments for paths and
+// stubs, which are all of it on an AMD64 host.
+func (c *Code) layout() {
+	c.pos, c.hotEnd = c.stubs, len(c.code)
+	c.cold, c.coldEnd, c.next = len(c.code), len(c.code), len(c.code)
+	if segmented {
+		c.segment = max(min(segmentSize, len(c.code)/8), 2*blockRoom)
+		c.hotEnd = c.stubs + c.segment
+		c.cold, c.coldEnd = c.hotEnd, c.hotEnd+c.segment
+		c.next = c.coldEnd
+	}
+}
+
+// A place is where the next block's path and stubs go (Code.pos and
+// Code.cold, in their segments).
+type place struct{ pos, hotEnd, cold, coldEnd, next int }
+
+// reserve makes room for a block with a path of hot bytes and stubs of
+// cold bytes at most, in segments near enough to each other that every
+// conditional branch of one reaches every word of the other (1 MiB). It
+// reports false if the code is full.
+func (c *Code) reserve(hot, cold int) bool {
+	p, ok := c.plan(hot, cold)
+	if ok {
+		c.pos, c.hotEnd, c.cold, c.coldEnd, c.next = p.pos, p.hotEnd, p.cold, p.coldEnd, p.next
+	}
+	return ok
+}
+
+// plan returns where reserve puts a block.
+func (c *Code) plan(hot, cold int) (place, bool) {
+	p := place{c.pos, c.hotEnd, c.cold, c.coldEnd, c.next}
+	if !segmented {
+		return p, len(c.code)-c.pos >= hot
+	}
+	for {
+		roomy, coldRoomy := p.hotEnd-p.pos >= hot, p.coldEnd-p.cold >= cold
+		near := max(p.hotEnd, p.coldEnd)-min(p.hotEnd, p.coldEnd)+c.segment <= 1<<20
+		if roomy && coldRoomy && near {
+			return p, true
+		}
+		if p.next+c.segment > len(c.code) {
+			return p, false
+		}
+		// The part that needs room takes the next segment, or the one
+		// that is behind.
+		if !roomy || coldRoomy && p.hotEnd < p.coldEnd {
+			p.pos, p.hotEnd = p.next, p.next+c.segment
+		} else {
+			p.cold, p.coldEnd = p.next, p.next+c.segment
+		}
+		p.next += c.segment
+	}
+}
 
 // spare is how much room a code that several engines use asks to start
 // again at: the engines go on making blocks until the CPUs are out of the

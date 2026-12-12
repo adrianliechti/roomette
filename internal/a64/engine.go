@@ -34,8 +34,10 @@ const maxBlock = 64
 
 // CodeSize is how much host code an engine keeps by default. When it is
 // full the engine forgets every block and starts again. A direct branch
-// reaches 128 MiB, which is the limit.
-const CodeSize = 96 << 20
+// reaches 128 MiB, which is the limit, and the default: clang's code alone
+// fills 96 MiB in one compile, and with 128 its next compile runs what the
+// last one translated.
+const CodeSize = 128 << 20
 
 // Available reports whether this host lets a process map memory that it can
 // write code to and run.
@@ -64,14 +66,53 @@ const (
 	slotExcl     = 16 // the exclusive monitor: address and size, or all ones
 	slotExclWas  = 10 // what the load exclusive read, and for a pair of 16 bytes
 	slotExclWas2 = 11 // the second half of it
-	slotFlags    = 15 // amd64: the guest's flags as LAHF and SETO leave them
+	slotFlags    = 15 // amd64: the guest's flags as LAHF and SETO leave them; arm64: slotMem8
 	slotSpare    = 9  // arm64: where a host register is while a store exclusive needs it
 	slotSpare2   = 8
 	slotIRQ      = 12 // host address of the pending-interrupt word (or a constant zero)
 	slotPage     = 14 // the guest address of the page whose code is running
+	slotStub     = 7  // arm64: where the stub of an access through the stack pointer has its words
 )
 
 func slotOff(slot int) int64 { return -8 * int64(32-slot) }
+
+// The page that the guest's stack was last found in: its number for loads,
+// what the host adds to an address in it, and its number for stores, if
+// they may be made there too. Translated code reads the first two or the
+// last two with one LDP, from these offsets of state.tlb. noPage is no
+// page's number, as in the table of pages: it has bits that none has.
+const (
+	stackLoads  = -8 * (32 + 3)
+	stackStores = -8 * (32 + 2)
+)
+
+// ringTop is the offset of state.stack[2] from state.tlb: translated code
+// reads and writes it with LDP and STP, and the word after it is junk.
+const ringTop = -8 * (32 + 6)
+
+// ringAt returns the places of the ring of calls: 32 of 16 bytes, from a
+// multiple of 512, which translated code goes round with the low 9 bits of
+// an address.
+func (st *state) ringAt() [][2]uint64 {
+	skip := (512 - uintptr(unsafe.Pointer(&st.ring[0]))&511) & 511 / 16
+	return st.ring[skip:][:32]
+}
+
+// unring forgets every call of the ring: a return of the guest to any
+// address goes where the jump cache says then, through landing.
+func (st *state) unring(landing uintptr) {
+	ring := st.ringAt()
+	for i := range ring {
+		ring[i] = [2]uint64{1, uint64(landing)}
+	}
+	st.stack[2] = uint64(uintptr(unsafe.Pointer(&ring[0])))
+}
+
+// unstack forgets the stack's page: whatever takes an entry out of the
+// table of pages, or lets one say less, does.
+func (st *state) unstack() {
+	st.stack[5], st.stack[6], st.stack[7] = noPage, 0, noPage
+}
 
 // A tlbEntry translates the guest page tag for reads and for writes: the
 // host address is the guest address plus add. An empty half has tag noPage.
@@ -90,9 +131,17 @@ type jcEntry struct{ pc, host, pc2, host2 uint64 }
 
 // state is what translated code reaches through rSt, which points at tlb.
 type state struct {
-	pre [32]uint64
-	tlb [tlbSize]tlbEntry
-	jc  [jcSize]jcEntry
+	// ring is where the returns of the calls that translated code made
+	// last are, on an ARM64 host: 32 of them in the part of it that starts
+	// at a multiple of 512 (ringAt). See translator.call.
+	ring [48][2]uint64
+	// stack is the page that the guest's stack was last found in, for
+	// translated code on an ARM64 host, which reaches it with LDP and STP:
+	// see stackFor. stack[2] is the address of ring's last call.
+	stack [8]uint64
+	pre   [32]uint64
+	tlb   [tlbSize]tlbEntry
+	jc    [jcSize]jcEntry
 }
 
 // jcIndex is the set of the jump cache for a pc: its low bits as they are,
@@ -355,7 +404,7 @@ func New(ram []byte, codeSize int) (*Engine, error) {
 // NewWith makes an engine for a guest whose memory is ram, which runs code
 // that it may share with the engines of the guest's other CPUs.
 func NewWith(ram []byte, code *Code) *Engine {
-	e := &Engine{pageTables: pageTables{RAM: ram}, ramBase: uintptr(unsafe.Pointer(&ram[0])), tables: newTables(), Code: code}
+	e := &Engine{pageTables: pageTables{RAM: ram}, ramBase: uintptr(unsafe.Pointer(&ram[0])), tables: newTables(code.landing), Code: code}
 	e.shared = shareAll
 	e.PGD, e.st.pre[slotExcl] = noPage, noPage
 	e.isa = SupportedISA
@@ -467,6 +516,7 @@ func (e *Engine) jcEmpty(i uint32) bool { j := &e.st.jc[i]; return j.host == 0 &
 // executable pages. Most of the time few entries are in use, and only those
 // are written.
 func (e *Engine) forgetCode() {
+	e.st.unring(e.Code.landing)
 	e.gens++
 	e.jcGen = e.gens
 	e.leading = e.leading[:0]
@@ -490,6 +540,7 @@ func (e *Engine) forgetCode() {
 // a small address space nothing.
 func (e *Engine) forget() {
 	e.forgetCode()
+	e.st.unstack()
 	for _, i := range e.tlbUsed.at {
 		e.st.tlb[i] = tlbEntry{rtag: noPage, wtag: noPage}
 	}
@@ -526,6 +577,7 @@ func (e *Engine) Flush(start, end uint64) {
 		return
 	}
 	in := func(vpn uint64) bool { return vpn-first <= last-first }
+	e.st.unstack()
 	// The table of pages: by the places of the range's pages, or by its
 	// entries in use if those are fewer.
 	if last-first < 16 || last-first < uint64(len(e.tlbUsed.at)) {
@@ -552,6 +604,7 @@ func (e *Engine) Flush(start, end uint64) {
 		return
 	}
 	e.Stats.CodeFlushes++
+	e.st.unring(e.Code.landing)
 	if last-first < 16 {
 		for vpn := first; vpn <= last; vpn++ {
 			e.unmap(vpn)
@@ -651,6 +704,7 @@ func (e *Engine) linkable(v *view) bool {
 // shut takes away the entries that let translated code store into the page
 // which the host has at an address.
 func (e *Engine) shut(at uint64) {
+	e.st.unstack()
 	for _, i := range e.tlbUsed.at {
 		if t := &e.st.tlb[i]; t.wtag != noPage && t.wadd != 0 && t.wtag<<12+t.wadd == at {
 			t.wtag = noPage
@@ -845,6 +899,7 @@ func (e *Engine) loosen(v *view) {
 // tighten ends what loosen began: the guest stores into the page through
 // the engine again.
 func (e *Engine) tighten(v *view) {
+	e.st.unstack()
 	for _, vpn := range v.writable {
 		if t := &e.st.tlb[vpn&(tlbSize-1)]; t.wtag == vpn {
 			t.wtag = noPage
@@ -909,6 +964,7 @@ func (e *Engine) extent(b *block, n, ahead int) {
 // unmap takes guest page vpn out of what says where code is, so that code
 // which goes there next is looked at first.
 func (e *Engine) unmap(vpn uint64) {
+	e.st.unring(e.Code.landing)
 	if x := &e.xtab[vpn&(xSize-1)]; x.vpn == vpn {
 		x.vpn = noPage
 	}
@@ -938,7 +994,7 @@ func (e *Engine) find(pc uint64) (b *block, once bool) {
 	if pc&3 != 0 {
 		return nil, false
 	}
-	if !e.several && e.room() < blockRoom {
+	if !e.several && !e.fits() {
 		e.reset()
 	}
 	// fresh says that the mapping is read now, so that the page's blocks
@@ -1039,7 +1095,7 @@ func (e *Engine) roomy() bool {
 	if e.room() < e.spare() {
 		e.full.Store(true)
 	}
-	return e.room() >= blockRoom
+	return e.fits()
 }
 
 // lead puts the blocks of the view's page in the jump cache, for the guest
@@ -1115,7 +1171,7 @@ func (e *Engine) make(pc uint64, pg *page) *block {
 	if e.Timed {
 		e.Stats.Translating += time.Since(began)
 	}
-	if host.PerfMap && b.entry != 0 && e.pos > before {
+	if host.PerfMap && !segmented && b.entry != 0 && e.pos > before {
 		host.NameCode(e.codeBase+uintptr(before), e.pos-before, fmt.Sprintf("arm64:%#x", pc))
 	}
 	if e.covers != nil {
