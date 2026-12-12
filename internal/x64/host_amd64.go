@@ -7,6 +7,25 @@ func cpuid(leaf, sub uint32) (a, b, c, d uint32)
 func dotProbe(ps *[8]uint32, pd *[4]uint64)
 func rcp14Probe(in *[16]uint32, out *[32]uint32)
 
+// hostSlowPDEP reports whether the host's PDEP is microcode, which takes
+// tens of cycles or more where others take three: AMD's processors before
+// Zen 3, of family 0x17, and Hygon's of 0x18, which are those.
+// translator.jcFind takes the bits with shifts there.
+var hostSlowPDEP = func() bool {
+	_, b, c, d := cpuid(0, 0)
+	amd := b == 0x68747541 && d == 0x69746e65 && c == 0x444d4163   // AuthenticAMD
+	hygon := b == 0x6f677948 && d == 0x6e65476e && c == 0x656e6975 // HygonGenuine
+	if !amd && !hygon {
+		return false
+	}
+	a, _, _, _ := cpuid(1, 0)
+	family := a >> 8 & 0xf
+	if family == 0xf {
+		family += a >> 20 & 0xff
+	}
+	return family == 0x17 || family == 0x18
+}()
+
 // hostDotAsInterpreter reports whether the host's DPPS and DPPD choose the
 // NaN that the interpreter's do (dot): in every lane the first product's,
 // of the products that are NaNs. AMD's processors do; Intel's add the

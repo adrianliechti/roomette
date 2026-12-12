@@ -2,7 +2,10 @@ package a64
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math/bits"
+
+	"github.com/adrianliechti/roomette/internal/host"
 )
 
 // A late stub is code that the block's straight path jumps to: it is
@@ -53,6 +56,33 @@ type translator struct {
 	exits []int // the block's entries in e.exits
 
 	fpChecked bool // the block has checked the guest's FPCR: fpDefault
+
+	// The block's stubs, from coldAt in b on, go to the stubs' segment
+	// (Code.cold) at coldBase, and the path before them to hotBase; base
+	// is coldBase less coldAt while the stubs are made.
+	hotBase, coldBase uintptr
+	coldAt            int
+}
+
+// A block's path ends where it has pathEnd bytes or more, which with its
+// last instruction and the stubs of its taken branches, which stay next to
+// it, is hotRoom at most.
+const (
+	pathEnd = 16 << 10
+	hotRoom = 24 << 10
+)
+
+// addr returns the host address of offset off of b.
+func (t *translator) addr(off int) uintptr {
+	if t.coldAt != 0 && off >= t.coldAt {
+		return t.coldBase + uintptr(off-t.coldAt)
+	}
+	return t.hotBase + uintptr(off)
+}
+
+// bindFar is bind of a jump in either part of the block.
+func (t *translator) bindFar(at int) {
+	binary.LittleEndian.PutUint32(t.b[at:], uint32(int64(t.addr(len(t.b)))-int64(t.addr(at)+4)))
 }
 
 func slot(s int) opnd { return xm(xSt, int32(slotOff(s))) }
@@ -1584,8 +1614,14 @@ func (e *Engine) translate(pc uint64, pg *page) *block {
 	phys := ppn<<12 | pc&0xfff
 	b := &block{key: blockKey(phys), page: pg}
 	pg.insert(b)
+	if !e.reserve(hotRoom, stubRoom) {
+		e.Stats.Untranslated++
+		e.extent(b, 0, 1)
+		return b
+	}
 
 	t := translator{e: e, base: e.codeBase + uintptr(e.pos), ppn: ppn, page: pg, start: pc, pc: pc}
+	t.hotBase, t.coldBase = t.base, e.codeBase+uintptr(e.cold)
 	t.b = e.bytes[:0]
 	// From what the page had when it was last looked at, which is what
 	// the block is compared with later, and not from what it has now:
@@ -1601,7 +1637,7 @@ func (e *Engine) translate(pc uint64, pg *page) *block {
 	t.late = append(t.late, late{kind: lateBudget, at: t.jcc(ccS), pc: pc})
 
 	ended := false
-	for t.n < maxBlock && t.pc>>12 == pc>>12 {
+	for t.n < maxBlock && t.pc>>12 == pc>>12 && len(t.b) < pathEnd {
 		ok, end := t.one(binary.LittleEndian.Uint32(code[t.pc-pc:]))
 		if !ok {
 			break
@@ -1633,44 +1669,21 @@ func (e *Engine) translate(pc uint64, pg *page) *block {
 	e.extent(b, t.n, ahead)
 	t.b[charge] = byte(t.n)
 
-	for i := 0; i < len(t.late); i++ {
-		l := t.late[i]
-		if !l.linked {
-			t.bind(l.at)
+	// The stubs of the branches that are taken stay next to the path,
+	// which they continue. The others, which leave it for the engine, go
+	// to their own segment, so that the paths of the blocks that run lie
+	// close together (Code.cold); and so do those that the taken
+	// branches' jumps add.
+	taken := len(t.late)
+	for pass := range 2 {
+		if pass == 1 {
+			t.coldAt = len(t.b)
+			t.base = t.coldBase - uintptr(t.coldAt)
 		}
-		switch l.kind {
-		case lateChain:
-			// The jump itself is what gets patched later, to a block
-			// and back to here.
-			stub := t.base + uintptr(len(t.b))
-			id := t.exit(exitDesc{kind: xChain, pc: l.pc, site: t.base + uintptr(l.at-1), stub: stub, k: t.n})
-			if l.linked {
-				pg.links = append(pg.links, uint64(id))
+		for i := 0; i < len(t.late); i++ {
+			if l := t.late[i]; (i < taken && l.kind == lateTaken) == (pass == 0) {
+				t.stub(l)
 			}
-		case lateMiss, lateMissAt:
-			if l.kind == lateMissAt {
-				t.movTo(true, slot(slotAux), rax)
-			}
-			d := exitDesc{kind: xMiss, pc: l.pc, inst: l.inst, resume: t.base + uintptr(l.resume), k: l.k}
-			if l.after != 0 {
-				d.after = t.base + uintptr(l.after)
-			}
-			t.exit(d)
-		case lateStep:
-			t.exit(exitDesc{kind: xStep, pc: l.pc, k: l.k})
-		case lateIRQ:
-			t.exit(exitDesc{kind: xEvent, pc: l.pc, inst: evInterrupt})
-		case lateBudget:
-			t.aluImm(xAdd, true, xr(xLeft), int32(t.n))
-			t.exit(exitDesc{kind: xBudget, pc: l.pc})
-		case lateJump:
-			t.movTo(true, slot(slotAux), rax)
-			t.exit(exitDesc{kind: xJump, k: t.n})
-		case lateTaken:
-			if refund := t.n - l.k; refund != 0 {
-				t.aluImm(xAdd, true, xr(xLeft), int32(refund))
-			}
-			t.jump(l.pc)
 		}
 	}
 	for _, id := range t.exits {
@@ -1678,10 +1691,62 @@ func (e *Engine) translate(pc uint64, pg *page) *block {
 		d.refund = uint64(t.n - d.k)
 	}
 	b.n = t.n
-	b.entry = e.install(t.b)
+	hot, cold := t.b[:t.coldAt], t.b[t.coldAt:]
+	b.entry = e.install(hot)
+	if b.entry != t.hotBase {
+		panic("a64: a block is not where it was made for")
+	}
+	if host.PerfMap {
+		host.NameCode(t.hotBase, len(hot), fmt.Sprintf("arm64:%#x", pc))
+	}
+	if len(cold) != 0 && e.installCold(cold) != t.coldBase {
+		panic("a64: the stubs of a block are not where they were made for")
+	}
 	e.bytes = t.b[:0]
 	e.Stats.Blocks++
 	e.Stats.Insts += uint64(t.n)
 	e.Stats.Words += uint64(len(t.b) / 4)
 	return b
+}
+
+// stub emits the code that the jump of l goes to: in the block's own part
+// of the code or the stubs' (translator.coldAt).
+func (t *translator) stub(l late) {
+	if !l.linked {
+		t.bindFar(l.at)
+	}
+	switch l.kind {
+	case lateChain:
+		// The jump itself is what gets patched later, to a block
+		// and back to here.
+		stub := t.base + uintptr(len(t.b))
+		id := t.exit(exitDesc{kind: xChain, pc: l.pc, site: t.addr(l.at) - 1, stub: stub, k: t.n})
+		if l.linked {
+			t.page.links = append(t.page.links, uint64(id))
+		}
+	case lateMiss, lateMissAt:
+		if l.kind == lateMissAt {
+			t.movTo(true, slot(slotAux), rax)
+		}
+		d := exitDesc{kind: xMiss, pc: l.pc, inst: l.inst, resume: t.addr(l.resume), k: l.k}
+		if l.after != 0 {
+			d.after = t.addr(l.after)
+		}
+		t.exit(d)
+	case lateStep:
+		t.exit(exitDesc{kind: xStep, pc: l.pc, k: l.k})
+	case lateIRQ:
+		t.exit(exitDesc{kind: xEvent, pc: l.pc, inst: evInterrupt})
+	case lateBudget:
+		t.aluImm(xAdd, true, xr(xLeft), int32(t.n))
+		t.exit(exitDesc{kind: xBudget, pc: l.pc})
+	case lateJump:
+		t.movTo(true, slot(slotAux), rax)
+		t.exit(exitDesc{kind: xJump, k: t.n})
+	case lateTaken:
+		if refund := t.n - l.k; refund != 0 {
+			t.aluImm(xAdd, true, xr(xLeft), int32(refund))
+		}
+		t.jump(l.pc)
+	}
 }

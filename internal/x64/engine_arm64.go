@@ -29,8 +29,19 @@ const codeSize = 120 << 20
 const maxCode = 127 << 20
 
 // segmented says that the paths of blocks and their stubs lie apart
-// (Code.hotEnd): not here, where every stub stays next to its block.
-const segmented = false
+// (Code.hotEnd). The stubs that a TBZ or TBNZ goes to, which reach 32 KiB,
+// and those that go on with the path stay next to it (translator.coldStub).
+const segmented = true
+
+// segmentSize is how much of the code the blocks' straight paths take at a
+// time, at most: an eighth of a small code; their stubs, a sixth of the
+// code's bytes, take a coldShare of that. segmentsNear is how far apart
+// the two parts of a block may be: what a conditional branch reaches.
+const (
+	segmentSize  = 256 << 10
+	segmentsNear = 1 << 20
+	coldShare    = 4
+)
 
 // Slots of state.slot, which translated code reaches through hSt.
 const (
@@ -264,6 +275,28 @@ func (e *engine) begin() {
 	e.strConsts()
 	e.evexConsts()
 	e.st.own()
+}
+
+// watch, readyBudget, give and budgetFault are for an x86-64 host, whose
+// translated code may keep the budget in the stack pointer: this one keeps
+// it in a register of its own.
+func (c *Code) watch()                    {}
+func (e *engine) readyBudget() bool       { return true }
+func (e *engine) give(left uint64) uint64 { return left }
+func (e *engine) budgetFault() *exitDesc  { panic("x64: a fault of translated code") }
+
+// jcIndex is the place in the jump cache of the block at pc: its low bits
+// and the ones above them, added, so that code which is far apart, as a
+// program's is from what it compiled while it ran, shares few places.
+func jcIndex(pc uint64) uint64 { return (pc + bits.RotateLeft64(pc, 64-jcBits)) & (jcSize - 1) }
+
+// mapState is the memory of the state of an address space, and all of it.
+// An x86-64 host has link slots after the state, where a jump to another
+// page costs less than a look in the jump cache; here it costs the same,
+// and translated code has none.
+func mapState(size int, _ uintptr) (mem, all []byte, err error) {
+	mem, err = host.MapTable(size)
+	return mem, mem, err
 }
 
 // own gives the state's slots what they have of the state itself: where

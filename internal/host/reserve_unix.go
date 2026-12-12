@@ -22,4 +22,8 @@ func Reserve(size uint64) ([]byte, error) {
 
 func Commit(b []byte) error { return unix.Mprotect(b, unix.PROT_READ|unix.PROT_WRITE) }
 
+// CommitRead makes a whole number of pages of a reservation readable, as
+// zeros, and nothing else: they cost no memory of their own.
+func CommitRead(b []byte) error { return unix.Mprotect(b, unix.PROT_READ) }
+
 func Release(b []byte) { unix.Munmap(b) }

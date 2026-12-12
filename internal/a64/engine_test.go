@@ -34,7 +34,7 @@ const (
 
 func newMachine(t testing.TB) *machine {
 	m := &machine{t: t, ram: make([]byte, 16<<20), next: testPGD + 0x1000}
-	e, err := New(m.ram, 1<<20)
+	e, err := New(m.ram, 2<<20) // the stubs' segments take some room (Code.layout)
 	if err != nil {
 		t.Fatal(err)
 	}

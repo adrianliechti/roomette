@@ -40,13 +40,13 @@ type Code struct {
 	codeBase   uintptr
 	pos, stubs int
 
-	// On an x86-64 host the code is in segments: the straight paths of
-	// the blocks fill one, from pos up to hotEnd, and the stubs that they
-	// jump to on their way out another, from cold up to coldEnd, so that
-	// the paths of blocks that run follow each other in the code. next is
-	// the first segment that neither had yet.
+	// The code is in segments: the straight paths of the blocks fill one,
+	// from pos up to hotEnd, and the stubs that they jump to on their way
+	// out another, from cold up to coldEnd, so that the paths of blocks
+	// that run follow each other in the code. next is the first segment
+	// that neither had yet.
 	hotEnd, cold, coldEnd, next int
-	segment                     int // the size of a segment
+	segment, coldSegment        int // the sizes of the two parts' segments
 
 	entry      uintptr
 	exitCommon uintptr
@@ -63,6 +63,19 @@ type Code struct {
 	// address in hA (translator.guestRet).
 	landing uintptr
 
+	// An x86-64 host where faults of translated code can be handled: the
+	// budget is in the host's stack pointer, a fault of the look at the
+	// budget's region leaves for the engine (budgetFault), and sites has
+	// where each block looks, in the order of the code.
+	faulting bool
+	unwatch  func()
+	sites    []budgetSite
+	// On an x86-64 host, where a jump to a block of another page goes
+	// while its link slot is not filled (linkSlots), and how many such
+	// jumps there are.
+	linkResolver uintptr
+	linkCount    uint32
+
 	pages map[uintptr]*page
 	exits exitTable
 	// probes is the code of the exits that go by way of the jump cache
@@ -73,6 +86,17 @@ type Code struct {
 	// again once no CPU runs it (Reset).
 	full atomic.Bool
 }
+
+// A budgetSite is where a block of an x86-64 host looks at the budget's
+// region, and the exit that a fault there takes (Code.faulting).
+type budgetSite struct {
+	at uintptr
+	id uint32
+}
+
+// faultInfo is what slotInfo has after a fault of translated code: no exit's
+// number.
+const faultInfo = -1
 
 // NewCode makes code for the translators of a guest's CPUs: several says
 // that more than one is to use it (ShareCode).
@@ -114,6 +138,7 @@ func (c *Code) ready() bool {
 	}
 	c.code, c.codeBase, c.mapped = code, uintptr(unsafe.Pointer(&code[0])), true
 	c.hotEnd = len(code) // the engine's own stubs, before the blocks' segments
+	c.watch()
 	c.emitStubs()
 	c.layout()
 	c.pages = map[uintptr]*page{}
@@ -135,6 +160,8 @@ func (c *Code) reset() {
 		pg.gen++
 	}
 	c.layout()
+	c.sites = c.sites[:0]
+	c.linkCount = 0
 	c.pages = map[uintptr]*page{}
 	c.probes = map[uint64]uintptr{}
 	c.exits.n = 0
@@ -196,20 +223,16 @@ func (c *Code) fits() bool {
 	return ok
 }
 
-// segmentSize is how much of the code one part of it takes at a time on an
-// x86-64 host, the blocks' straight paths or their stubs (Code.hotEnd), at
-// most: an eighth of a small code.
-const segmentSize = 4 << 20
-
 // layout makes the code empty, with the first segments for paths and
-// stubs, which are all of it on an ARM64 host.
+// stubs, or all of it for both where they do not lie apart.
 func (c *Code) layout() {
 	c.pos, c.hotEnd = c.stubs, len(c.code)
 	c.cold, c.coldEnd, c.next = len(c.code), len(c.code), len(c.code)
 	if segmented {
 		c.segment = max(min(segmentSize, len(c.code)/8), 2*blockRoom)
+		c.coldSegment = max(c.segment/coldShare, blockRoom)
 		c.hotEnd = c.stubs + c.segment
-		c.cold, c.coldEnd = c.hotEnd, c.hotEnd+c.segment
+		c.cold, c.coldEnd = c.hotEnd, c.hotEnd+c.coldSegment
 		c.next = c.coldEnd
 	}
 }
@@ -237,19 +260,26 @@ func (c *Code) plan(hot, cold int) (spot, bool) {
 	}
 	for {
 		roomy, coldRoomy := p.hotEnd-p.pos >= hot, p.coldEnd-p.cold >= cold
-		if roomy && coldRoomy {
+		near := max(p.hotEnd, p.coldEnd)-min(p.hotEnd-c.segment, p.coldEnd-c.coldSegment) <= segmentsNear
+		if roomy && coldRoomy && near {
 			return p, true
 		}
-		if p.next+c.segment > len(c.code) {
+		// The part that needs room takes the next segment, or the one
+		// that is behind.
+		hotMoves := !roomy || coldRoomy && p.hotEnd < p.coldEnd
+		size := c.coldSegment
+		if hotMoves {
+			size = c.segment
+		}
+		if p.next+size > len(c.code) {
 			return p, false
 		}
-		// The part that needs room takes the next segment.
-		if !roomy {
-			p.pos, p.hotEnd = p.next, p.next+c.segment
+		if hotMoves {
+			p.pos, p.hotEnd = p.next, p.next+size
 		} else {
-			p.cold, p.coldEnd = p.next, p.next+c.segment
+			p.cold, p.coldEnd = p.next, p.next+size
 		}
-		p.next += c.segment
+		p.next += size
 	}
 }
 
@@ -273,6 +303,9 @@ func (c *Code) close() {
 	last := c.users == 0 && c.mapped
 	c.unlock()
 	if last {
+		if c.unwatch != nil {
+			c.unwatch()
+		}
 		host.UnmapCode(c.code)
 	}
 }

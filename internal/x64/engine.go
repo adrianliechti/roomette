@@ -5,7 +5,6 @@ package x64
 import (
 	"bytes"
 	"fmt"
-	"math/bits"
 	"os"
 	"slices"
 	"time"
@@ -53,11 +52,6 @@ type tlbEntry struct{ rtag, wtag, host, _ uint64 }
 // A jcEntry says where the block of one guest pc starts: neg is the pc
 // negated, so that code finds a match by adding and reads no flag for it.
 type jcEntry struct{ neg, host uint64 }
-
-// jcIndex is the place in the jump cache of the block at pc: its low bits
-// and the ones above them, added, so that code which is far apart, as a
-// program's is from what it compiled while it ran, shares few places.
-func jcIndex(pc uint64) uint64 { return (pc + bits.RotateLeft64(pc, 64-jcBits)) & (jcSize - 1) }
 
 // emptyNeg is the neg of an empty entry: no pc with this index adds to zero.
 func emptyNeg(i uint64) uint64 {
@@ -164,6 +158,7 @@ const (
 	xMiss          // a load or store reached an address that is not in the table
 	xBudget        // the budget does not cover the block at pc
 	xStep          // the instruction at pc is the interpreter's
+	xLink          // continue at the pc in slotA, and fill the link slot of the jump (linkOff)
 )
 
 type exitDesc struct {
@@ -176,6 +171,7 @@ type exitDesc struct {
 	stub   uintptr // xChain: where the branch goes while it leads to no block
 	resume uintptr // xMiss: the instruction's code
 	steps  int     // xStep: instructions for the interpreter
+	link   uint32  // xLink: the slot
 	size   uint8   // xMiss: of the access
 	write  bool
 	align  bool
@@ -249,6 +245,11 @@ type engine struct {
 	// stubsAt is the stubs of the block that place installed last, in
 	// their segment, if they lie apart.
 	stubsAt []byte
+	// Where the code has the budget in the host's stack pointer
+	// (Code.faulting): the CPU's region for it, and where the stack
+	// pointer is at a budget of none.
+	budget     []byte
+	budgetBase uintptr
 	// following is a page that blocks end in, which the engine is to
 	// follow once find lets go of the code's lock (follow).
 	following []byte
@@ -301,10 +302,10 @@ func (e *engine) ready() bool {
 		e.users++
 		e.unlock()
 	}
-	if !e.Code.ready() {
+	if !e.Code.ready() || !e.readyBudget() {
 		return false
 	}
-	e.tables = newTables(e.landing)
+	e.tables = newTables(e.landing, e.linkResolver)
 	for i := range e.kept {
 		e.kept[i].pgd = noPage
 	}
@@ -321,6 +322,10 @@ func (e *engine) ready() bool {
 func (e *engine) close() {
 	if e.Code != nil {
 		e.Code.close()
+	}
+	if e.budget != nil {
+		host.Release(e.budget)
+		e.budget = nil
 	}
 	e.free()
 }
@@ -378,6 +383,7 @@ func (e *engine) forgetCode() {
 	e.jcGen = e.gens
 	e.leading = e.leading[:0]
 	e.st.unring(e.landing)
+	e.unlinkSlots()
 	for _, i := range e.jcUsed.at {
 		e.st.jc[i] = jcEntry{neg: emptyNeg(uint64(i))}
 	}
@@ -473,6 +479,7 @@ func (e *engine) flush(start, end uint64) {
 		}
 	default:
 		e.st.unring(e.landing)
+		e.unlinkSlots()
 		for _, i := range e.xUsed.at {
 			if x := &e.xtab[i]; in(x.vpn) {
 				*x = xEntry{vpn: noPage}
@@ -599,6 +606,7 @@ func (e *engine) unseen(v *view) {
 // unlink makes the branches that go straight to a block of the page go to
 // the engine again. Its caller holds the code's lock.
 func (e *engine) unlink(pg *page) {
+	e.unlinkSlots()
 	e.stats.Unlinks += uint64(e.unlinkPage(pg))
 }
 
@@ -850,6 +858,7 @@ func (e *engine) snapshot(pg *page) []byte {
 // which goes there next is looked at first.
 func (e *engine) unmap(vpn uint64) {
 	e.st.unring(e.landing)
+	e.unlinkSlots()
 	if x := &e.xtab[vpn&(xSize-1)]; x.vpn == vpn {
 		*x = xEntry{vpn: noPage}
 	}
@@ -1486,7 +1495,8 @@ func (e *engine) run(left *uint64, irq *uint32) (steps uint64) {
 	e.check()
 	c, st := e.c, e.st
 	r := c.r
-	st.slot[slotBudget] = *left
+	given := e.give(*left)
+	st.slot[slotBudget] = given
 	st.slot[slotRegs] = uint64(uintptr(unsafe.Pointer(r)))
 	st.slot[slotIRQ] = uint64(uintptr(unsafe.Pointer(&st.slot[slotNone])))
 	if irq != nil {
@@ -1499,6 +1509,7 @@ func (e *engine) run(left *uint64, irq *uint32) (steps uint64) {
 	rst := uintptr(unsafe.Pointer(&st.slot[0]))
 	steps = 1
 	holding, held := false, uint64(0) // the budget without the interrupt
+	linking := uint32(0)              // xLink: the slot to fill, plus one
 	hold := func() {
 		if !holding && irq != nil && *irq != 0 {
 			holding, held = true, st.slot[slotBudget]
@@ -1515,6 +1526,9 @@ run:
 		var entry uintptr
 		if j := &st.jc[jcIndex(pc)]; j.host != 0 && -j.neg == pc {
 			entry = uintptr(j.host)
+			if linking != 0 {
+				e.setLink(linking-1, entry)
+			}
 		} else {
 			b, once := e.find(pc)
 			if b == nil || b.entry == 0 {
@@ -1526,21 +1540,32 @@ run:
 			}
 			if !once {
 				e.jump(pc, b.entry)
+				if linking != 0 {
+					e.setLink(linking-1, b.entry)
+				}
 			}
 			entry = b.entry
 		}
+		linking = 0
 		st.slot[slotA] = pc
 		for {
 			st.slot[slotResume] = uint64(entry)
 			e.stats.Enters++
 			enter(e.entry, rst)
-			d := e.exits.at(st.slot[slotInfo])
+			var d *exitDesc
+			if int32(st.slot[slotInfo]) == faultInfo {
+				d = e.budgetFault()
+			} else {
+				d = e.exits.at(st.slot[slotInfo])
+			}
 			e.keptFlags(d)
 			last = d
 			if d.kind != xMiss {
 				switch pc = e.pcOf(d); d.kind {
 				case xJump:
 					pc = st.slot[slotA]
+				case xLink:
+					pc, linking = st.slot[slotA], d.link+1
 				case xChain:
 					e.link(st.slot[slotInfo])
 					hold()
@@ -1586,7 +1611,7 @@ run:
 	}
 	r.rip = pc
 	e.save(r, last)
-	spent := *left - st.slot[slotBudget]
+	spent := given - st.slot[slotBudget]
 	*left -= spent
 	c.count += spent
 	c.NativeInstructions += spent

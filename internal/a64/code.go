@@ -143,11 +143,6 @@ func (c *Code) fits() bool {
 	return ok
 }
 
-// segmentSize is how much of the code one part of it takes at a time on an
-// ARM64 host, the blocks' straight paths or their stubs (Code.hotEnd), at
-// most: an eighth of a small code.
-const segmentSize = 256 << 10
-
 // The most that the path and the stubs of a block without SVE take: one
 // whose path would take more ends before (translator.pass).
 const (
@@ -193,7 +188,7 @@ func (c *Code) plan(hot, cold int) (place, bool) {
 	}
 	for {
 		roomy, coldRoomy := p.hotEnd-p.pos >= hot, p.coldEnd-p.cold >= cold
-		near := max(p.hotEnd, p.coldEnd)-min(p.hotEnd, p.coldEnd)+c.segment <= 1<<20
+		near := max(p.hotEnd, p.coldEnd)-min(p.hotEnd, p.coldEnd)+c.segment <= segmentsNear
 		if roomy && coldRoomy && near {
 			return p, true
 		}

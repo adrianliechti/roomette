@@ -65,6 +65,15 @@ type hostState struct {
 // segmented says that blocks have their stubs apart from their paths.
 const segmented = true
 
+// segmentSize is how much of the code one part of it takes at a time, the
+// blocks' straight paths or their stubs (Code.hotEnd), at most: an eighth
+// of a small code. segmentsNear is how far apart the two parts of a block
+// may be: what a conditional branch reaches.
+const (
+	segmentSize  = 256 << 10
+	segmentsNear = 1 << 20
+)
+
 // install copies host code to the arena and returns its address.
 func (e *Code) install(w []uint32) uintptr { return e.put(&e.pos, w) }
 

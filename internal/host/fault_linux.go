@@ -1,6 +1,6 @@
 //go:build linux && (arm64 || amd64)
 
-package kernel
+package host
 
 import (
 	"sync"
@@ -10,8 +10,9 @@ import (
 )
 
 // On Linux the handler of SIGSEGV and SIGBUS is faultHandler, in assembly:
-// it runs on the signal's stack, touches only faultCode and what the kernel
-// gives it, and passes any fault that is not of compiled code to the
+// it runs on the signal's stack, touches only faultCode, what the kernel
+// gives it and the memory that watched code that keeps its registers
+// points it at, and passes any fault that is not of watched code to the
 // handler that was there before, as if the kernel had called that one.
 
 // faultHandler is entered as the kernel enters a handler of a signal.

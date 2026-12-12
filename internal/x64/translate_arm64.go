@@ -116,6 +116,66 @@ type translator struct {
 	// last is, if the translator knows: -1 if not.
 	order      ordering
 	rip, known int64
+
+	// The stubs that leave the block go to a segment of their own
+	// (Code.cold), so that the paths of blocks that run follow each other
+	// in the code (coldStub). While they are emitted, w and base are
+	// theirs, and the path's are hot and hotBase.
+	coldOn, inCold    bool
+	hot, coldW        []uint32
+	hotBase, coldBase uintptr
+}
+
+// toCold has the words that follow go to the stubs' segment, and toHot to
+// the path's.
+func (t *translator) toCold() {
+	if !t.inCold {
+		t.hot, t.w, t.base, t.inCold = t.w, t.coldW, t.coldBase, true
+	}
+}
+
+func (t *translator) toHot() {
+	if t.inCold {
+		t.coldW, t.w, t.base, t.inCold = t.w, t.hot, t.hotBase, false
+	}
+}
+
+// hotWord returns the word at of the path.
+func (t *translator) hotWord(at int) *uint32 {
+	if t.inCold {
+		return &t.hot[at]
+	}
+	return &t.w[at]
+}
+
+// coldStub says whether the stub of l goes to the stubs' segment: if it
+// leaves the block, and its branch, which is on the path, is not a TBZ or
+// TBNZ, which reach 32 KiB.
+func (t *translator) coldStub(l late) bool {
+	switch l.kind {
+	case lateChain, lateMiss, lateStep, lateBudget, lateCode:
+		return t.coldOn && *t.hotWord(l.at)&0x7e000000 != 0x36000000
+	}
+	return false
+}
+
+// bindLate makes the branch at at of the path go to the next word, in
+// either segment.
+func (t *translator) bindLate(at int) {
+	if !t.inCold {
+		t.bind(at)
+		return
+	}
+	w := &t.hot[at]
+	d := uint32((int64(t.base+uintptr(4*len(t.w))) - int64(t.hotBase+uintptr(4*at))) >> 2)
+	switch {
+	case *w&0x7c000000 == 0x14000000: // B, BL
+		*w = *w&0xfc000000 | d&0x03ffffff
+	case *w&0x7e000000 == 0x36000000:
+		panic("x64: a test bit and branch to another segment")
+	default: // B.cond, CBZ, CBNZ: the segments are near (segmentsNear)
+		*w = *w&^(0x7ffff<<5) | d&0x7ffff<<5
+	}
 }
 
 // jumpAbs emits a branch to a host address.
@@ -2343,6 +2403,9 @@ func (t *translator) guestRet() {
 // goes by way of the jump cache with (engine.probe), and returns where it
 // is.
 func (e *engine) probeStub(d *exitDesc) uintptr {
+	if !e.reserve(probeRoom, 0) {
+		return 0
+	}
 	t := &translator{e: e, base: e.codeBase + uintptr(e.pos), n: d.k, carry: d.carry, grouped: noReg, page: hB,
 		order: e.c.order, rip: -1, known: -1}
 	t.pcConst(hA, d.pc)
@@ -2874,31 +2937,49 @@ func (t *translator) body(insts []tinst, from int, mem []byte, joined bool) (end
 func (e *engine) place(t *translator) uintptr {
 	e.bytes = t.bytes(e.bytes[:0])
 	entry := e.install(e.bytes)
+	if entry != t.hotBase {
+		panic("x64: a block is not where it was made for")
+	}
 	e.stats.Bytes += uint64(len(e.bytes))
 	e.words = t.w[:0]
+	e.stubsAt = nil
+	if len(t.coldW) != 0 {
+		e.bytes = (&asm{w: t.coldW}).bytes(e.bytes[:0])
+		at := e.installCold(e.bytes)
+		if at != t.coldBase {
+			panic("x64: the stubs of a block are not where they were made for")
+		}
+		e.stubsAt = e.code[at-e.codeBase:][:len(e.bytes)]
+		e.stats.Bytes += uint64(len(e.bytes))
+	}
 	return entry
 }
 
 // emit translates the instructions of a block. If one of them fails, the
 // translator's n says which.
 func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*translator, bool) {
-	t, ok := e.emitWith(b, insts, mem, joined, true)
+	t, ok := e.emitWith(b, insts, mem, joined, true, false)
 	if !ok && t.stray {
 		e.stats.Strays++
-		return e.emitWith(b, insts, mem, joined, false)
+		return e.emitWith(b, insts, mem, joined, false, false)
 	}
 	return t, ok
 }
 
-// emitWith is emit, with groups or without.
-func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups bool) (*translator, bool) {
+// emitWith is emit, with groups or without. The block is made for where
+// the code goes on in its segments, and made again once at the start of
+// new ones if it does not fit there (moved), which leaves no room unused
+// but what the last block of a segment does not need.
+func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups, moved bool) (*translator, bool) {
 	pg := b.page
 	t := &e.t
 	n := len(insts)
 	*t = translator{e: e, base: e.codeBase + uintptr(e.pos), pg: pg, late: t.late[:0], exits: t.exits[:0],
 		groups: t.groups[:0], in: slices.Grow(t.in[:0], n)[:n], sizes: slices.Grow(t.sizes[:0], n)[:n],
-		at: t.at[:0], carryAt: t.carryAt[:0], grouped: noReg, page: hB, order: e.c.order, rip: -1, known: -1}
+		at: t.at[:0], carryAt: t.carryAt[:0], grouped: noReg, page: hB, order: e.c.order, rip: -1, known: -1,
+		coldOn: segmented, coldW: t.coldW[:0], coldBase: e.codeBase + uintptr(e.cold)}
 	t.w = e.words[:0]
+	t.hotBase = t.base
 	if groups {
 		t.groups = planGroups(n, func(i int) *x.Inst { return &insts[i].inst }, func(i int) access {
 			a := groupAccess(&insts[i].inst)
@@ -2919,6 +3000,7 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups bo
 	links := len(pg.links)
 	fail := func() (*translator, bool) {
 		// Nothing of this attempt stays.
+		t.toHot()
 		e.exits.n = mark
 		pg.links = pg.links[:links]
 		e.words = t.w[:0]
@@ -2949,8 +3031,14 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups bo
 
 	for i := 0; i < len(t.late); i++ {
 		l := t.late[i]
+		if t.coldStub(l) {
+			t.toCold()
+		} else {
+			t.toHot()
+		}
+		lates := len(t.late)
 		if !l.linked {
-			t.bind(l.at)
+			t.bindLate(l.at)
 		}
 		t.carry = l.carry
 		switch l.kind {
@@ -2958,7 +3046,7 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups bo
 			// The jump itself is what gets patched later, to a block
 			// and back to here.
 			stub := t.base + uintptr(4*t.pos())
-			id := t.exit(exitDesc{kind: xChain, pc: l.target, site: t.base + uintptr(4*l.at), stub: stub, k: t.n})
+			id := t.exit(exitDesc{kind: xChain, pc: l.target, site: t.hotBase + uintptr(4*l.at), stub: stub, k: t.n})
 			if l.linked {
 				pg.links = append(pg.links, uint64(id))
 			}
@@ -2966,7 +3054,7 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups bo
 			if l.va != hA {
 				t.mov(true, hA, l.va)
 			}
-			t.exit(exitDesc{kind: xMiss, pc: int64(l.off), resume: t.base + uintptr(4*l.resume), k: l.k,
+			t.exit(exitDesc{kind: xMiss, pc: int64(l.off), resume: t.hotBase + uintptr(4*l.resume), k: l.k,
 				size: l.size, write: l.write, align: l.align})
 		case lateGroup:
 			if len(t.at) == 0 {
@@ -3013,7 +3101,7 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups bo
 			}
 			t.to(t.cbnz(true, hB), l.join)
 			out := t.pos()
-			t.exit(exitDesc{kind: xMiss, pc: int64(l.off), resume: t.base + uintptr(4*l.resume), k: l.k,
+			t.exit(exitDesc{kind: xMiss, pc: int64(l.off), resume: t.hotBase + uintptr(4*l.resume), k: l.k,
 				size: l.size, write: l.write})
 			switch {
 			case l.at2 < 0:
@@ -3033,7 +3121,11 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups bo
 			}
 			t.jump(l.target)
 		}
+		if t.inCold && len(t.late) != lates {
+			panic("x64: a stub apart from its block left more for later")
+		}
 	}
+	t.toHot()
 	if t.far {
 		// A block too long for its own branches: half of it, or none of
 		// it if it is one instruction.
@@ -3042,6 +3134,16 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups bo
 		e.words = t.w[:0]
 		t.n = len(insts) / 2
 		return t, false
+	}
+	if hot, cold := 4*len(t.w), 4*len(t.coldW); e.pos+hot > e.hotEnd || e.cold+cold > e.coldEnd {
+		fail()
+		if moved || !e.reserve(hot, cold) {
+			// The interpreter's, as if the first instruction had
+			// no translation.
+			t.n, t.stray = 0, false
+			return t, false
+		}
+		return e.emitWith(b, insts, mem, joined, groups, true)
 	}
 	for _, id := range t.exits {
 		d := e.exits.at(uint64(id))

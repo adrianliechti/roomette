@@ -1,6 +1,9 @@
 package x64
 
 import (
+	"cmp"
+	"fmt"
+	"slices"
 	"sync/atomic"
 	"unsafe"
 
@@ -21,6 +24,16 @@ const maxCode = 1024 << 20
 // segmented says that the paths of blocks and their stubs lie apart
 // (Code.hotEnd).
 const segmented = true
+
+// segmentSize is how much of the code one part of it takes at a time, the
+// blocks' straight paths or their stubs (Code.hotEnd), at most: an eighth
+// of a small code. A jump reaches all of it, so the two parts of a block
+// may be anywhere (segmentsNear).
+const (
+	segmentSize  = 4 << 20
+	segmentsNear = 1 << 62
+	coldShare    = 1 // the stubs' segments are that much smaller
+)
 
 // Slots of state.slot, which translated code reaches through hSt.
 const (
@@ -48,6 +61,18 @@ const (
 	// are open.
 	slotGroup
 	slotHome = slotGroup + groupSlots // the guest registers that have no host register, in order
+	// Where faults of translated code are handled (Code.faulting): the
+	// host's stack pointer while translated code has the budget in it,
+	// and the budget's region (budgetRoom), where the stack pointer is at
+	// a budget of none.
+	slotHostSP = slotHome + 5
+	slotBase   = slotHome + 6
+	// The instruction of translated code that faulted, and in the next
+	// slot the address (host.WatchFaultsInto).
+	slotFault = slotHome + 7
+	// What of a pc PDEP keeps as the place of its entry in the jump
+	// cache (jcIndex), times 16.
+	slotJcMask = slotHome + 9
 	// The guest's opmask registers, on a host without AVX-512
 	// (translate_evex_amd64.go).
 	slotK = 32
@@ -70,6 +95,9 @@ const (
 )
 
 func slot(s int) opnd { return xm(hSt, int32(8*s)) }
+
+// The homed registers and the slots after them fit before slotK.
+const _ = uint(slotK - slotJcMask - 1)
 
 // fcwOff is where a task's registers have the control word of x87.
 const fcwOff = int32(unsafe.Offsetof(registers{}.fpuCW))
@@ -165,7 +193,26 @@ func (e *Code) patch(site, target uintptr) {
 // translated code has in the state; on the way out they go back.
 func (e *Code) emitStubs() {
 	var a asm
+	// At the start of the code, where watch said it would be: the way out
+	// after a fault of translated code.
+	var faulted int
+	if e.faulting {
+		a.movImm(false, slot(slotInfo), faultInfo)
+		faulted = a.jmp()
+	}
+	// Where a jump through a link slot that is not filled yet goes, with
+	// its exit in hB (translator.jump).
+	resolver := len(a.b)
+	a.movTo(false, slot(slotInfo), hB)
+	resolved := a.jmp()
+	enter := len(a.b)
 	a.mov(true, hSt, xr(hRDI))
+	if e.faulting {
+		// The budget, from a count to the stack pointer.
+		a.movTo(true, slot(slotHostSP), hRSP)
+		a.mov(true, hRSP, slot(slotBudget))
+		a.alu(aluAdd, true, hRSP, slot(slotBase))
+	}
 	a.mxcsr(3, slot(slotHostMX))
 	a.mxcsr(2, slot(slotMX))
 	a.mov(true, hA, slot(slotRegs))
@@ -260,6 +307,11 @@ func (e *Code) emitStubs() {
 	}
 	a.saveFlags()
 	a.movTo(false, slot(slotFlags), hRAX)
+	if e.faulting {
+		a.alu(aluSub, true, hRSP, slot(slotBase))
+		a.movTo(true, slot(slotBudget), hRSP)
+		a.mov(true, hRSP, slot(slotHostSP))
+	}
 	for i := range uint8(16) {
 		switch {
 		case zmm:
@@ -284,12 +336,103 @@ func (e *Code) emitStubs() {
 	a.mxcsr(3, slot(slotMX))
 	a.mxcsr(2, slot(slotHostMX))
 	a.raw(0xc3)
-	e.entry = e.install(a.b)
-	e.exitCommon = e.entry + uintptr(exit)
+	if e.faulting {
+		le.PutUint32(a.b[faulted:], uint32(exit-faulted-4))
+	}
+	le.PutUint32(a.b[resolved:], uint32(exit-resolved-4))
+	start := e.install(a.b)
+	e.linkResolver = start + uintptr(resolver)
+	e.entry = start + uintptr(enter)
+	e.exitCommon = start + uintptr(exit)
 	if lowZMM() {
 		e.consts = e.install(zmmConsts())
 	}
 	e.stubs = e.pos
+}
+
+// watch has a fault of translated code go on at the start of the code
+// (emitStubs), where the host lets it. The budget is then in the host's
+// stack pointer, which translated code has no other use for: a block is
+// charged with LEA, and a load from the budget's region at the stack
+// pointer faults where the budget does not cover it, with none of the
+// flags changed.
+func (c *Code) watch() {
+	c.unwatch = host.WatchFaultsInto(c.codeBase, c.codeBase+uintptr(len(c.code)), c.codeBase, hSt, 8*slotFault)
+	c.faulting = c.unwatch != nil
+}
+
+// jcIndex is the place in the jump cache of the block at pc: its low bits,
+// which one PDEP of translated code takes (translator.jcFind). The AArch64
+// host's adds the bits above them, which takes more instructions here than
+// the places that it saves are worth.
+func jcIndex(pc uint64) uint64 { return pc & (jcSize - 1) }
+
+// mapState is the memory of the state of an address space, and all of it,
+// with the link slots right after the state.
+func mapState(size int, resolver uintptr) (mem, all []byte, err error) {
+	all, err = host.MapTable(int(linkOff) + linkSlots*8)
+	if err != nil {
+		return nil, nil, err
+	}
+	fillLinks(all[linkOff:], resolver)
+	return all[:size:linkOff], all, nil
+}
+
+// The budget's region is budgetRoom bytes that read as zeros, after a
+// page that faults for a block charged more than what is left: the most
+// budget that translated code takes at a time.
+const (
+	budgetRoom  = 1 << 20
+	budgetGuard = 4096
+)
+
+// readyBudget maps the CPU's region of the budget, where the code has the
+// budget in the stack pointer, and reports whether there is one.
+func (e *engine) readyBudget() bool {
+	if !e.faulting || e.budget != nil {
+		return true
+	}
+	b, err := host.Reserve(budgetGuard + budgetRoom)
+	if err != nil {
+		return false
+	}
+	if host.CommitRead(b[budgetGuard:]) != nil {
+		host.Release(b)
+		return false
+	}
+	e.budget, e.budgetBase = b, uintptr(unsafe.Pointer(&b[budgetGuard]))
+	return true
+}
+
+// give is how much of the budget left translated code takes.
+func (e *engine) give(left uint64) uint64 {
+	if !e.faulting {
+		return left
+	}
+	e.st.slot[slotBase] = uint64(e.budgetBase)
+	e.st.slot[slotJcMask] = (jcSize - 1) << 4
+	return min(left, budgetRoom)
+}
+
+// budgetFault is the exit of a fault of translated code: a block that
+// looked at the budget's region and found that the budget does not cover
+// it. The block gets back what it was charged, and the exit is the one of
+// its site.
+func (e *engine) budgetFault() *exitDesc {
+	pc := uintptr(e.st.slot[slotFault])
+	e.lock()
+	i, ok := slices.BinarySearchFunc(e.sites, pc, func(s budgetSite, pc uintptr) int { return cmp.Compare(s.at, pc) })
+	var id uint32
+	if ok {
+		id = e.sites[i].id
+	}
+	e.unlock()
+	if !ok {
+		panic(fmt.Sprintf("x64: translated code faulted at %#x, at address %#x", pc, e.st.slot[slotFault+1]))
+	}
+	d := e.exits.at(uint64(id))
+	e.st.slot[slotBudget] += uint64(d.k)
+	return d
 }
 
 // begin readies what the engine has of its own for its code.
@@ -369,7 +512,7 @@ func (e *engine) keptFlags(d *exitDesc) {
 		}
 	}
 	k := e.st.slot[slotKeep]
-	kept := (k&0xd5|2)<<8 | k>>11&1
+	kept := (k>>8&0xd5|2)<<8 | k&1
 	e.st.slot[slotFlags] = e.st.slot[slotFlags]&m | kept&^m
 }
 
