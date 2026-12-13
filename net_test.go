@@ -270,6 +270,7 @@ func TestNetworkQueuePairs(t *testing.T) {
 // before this is asked, and those of nobody, which are not passed to the
 // same numbers on the host's network.
 func TestReachable(t *testing.T) {
+	var access networkAccess
 	for ip, want := range map[string]bool{
 		"93.184.216.34": true, "10.0.0.5": true, "192.168.1.1": true, "2606:2800:220:1::1": true, "fd12:3456::1": true,
 		"169.254.169.254": false, "fe80::1": false, "ff02::1": false, "224.0.0.251": false,
@@ -283,13 +284,13 @@ func TestReachable(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := reachable(a); got != want {
+		if got := access.reachable(a); got != want {
 			t.Errorf("reachable(%s) = %v, want %v", ip, got, want)
 		}
 	}
 	// An IPv4 address in an IPv6 packet.
 	for _, ip := range []string{"::ffff:169.254.169.254", "::ffff:" + GatewayIP} {
-		if reachable(tcpip.AddrFrom16(netip.MustParseAddr(ip).As16())) {
+		if access.reachable(tcpip.AddrFrom16(netip.MustParseAddr(ip).As16())) {
 			t.Errorf("reachable(%s)", ip)
 		}
 	}

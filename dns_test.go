@@ -102,7 +102,7 @@ func TestDNS(t *testing.T) {
 	for i := 0; i < 60; i++ {
 		r.ips["many.example."] = append(r.ips["many.example."], netip.AddrFrom4([4]byte{198, 51, 100, byte(i)}))
 	}
-	d := newDNSServer(r)
+	d := newDNSServer(r, networkAccess{})
 
 	// The names of the network's guests, which the host is not asked
 	// for: each has its guest's two addresses, and a name that two

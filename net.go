@@ -63,11 +63,11 @@ const (
 	netGuests = 252
 )
 
-// A Network is a guest's way out: a gateway in this process that answers the
-// guest's DHCP and DNS and makes the guest's connections its own, from the
-// host. It is a TCP/IP stack (gVisor's) on one link with the guest's
-// Ethernet device, so a packet goes from the guest's memory into the stack
-// and from the stack into the guest's memory, with nothing between.
+// A Network connects a guest to a gateway in this process. The gateway
+// answers DHCP and DNS and forwards connections through the host as
+// allowed by the network's policy. It runs gVisor's TCP/IP stack on one
+// link with the guest's Ethernet device, so packets pass directly between
+// the guest's memory and the stack.
 //
 // A network may have more guests than its first (Join). They reach each
 // other at their addresses and by their names, as the hosts of one Ethernet
@@ -112,6 +112,7 @@ type lan struct {
 	stack   *stack.Stack
 	gateway *gateway
 	names   *dnsServer
+	access  networkAccess
 	// ctx ends with the network, and with it the connections and flows
 	// that the gateway made for its guests.
 	ctx    context.Context
@@ -356,10 +357,19 @@ func (n *Network) keep(c io.Closer) bool {
 	return true
 }
 
-// NewNetwork returns a network for a guest. It ends with Close, or when
-// NewNetwork returns a network, as its first guest has it. It ends with
-// Close, or when parent does.
+// NewNetwork returns a network for its first guest with NetworkDefault
+// access. It ends with Close, or when parent does.
 func NewNetwork(parent context.Context) (*Network, error) {
+	return NewNetworkWithPolicy(parent, NetworkDefault)
+}
+
+// NewNetworkWithPolicy is NewNetwork with an outbound policy that also
+// applies to guests added by Join. Only NetworkDefault allows Config.Loopback.
+func NewNetworkWithPolicy(parent context.Context, policy NetworkPolicy) (*Network, error) {
+	access, err := newNetworkAccess(policy)
+	if err != nil {
+		return nil, err
+	}
 	gateway4, _, _ := address(GatewayIP)
 	host, _, _ := address(HostIP)
 	gateway6, _, _ := address(GatewayIPv6)
@@ -374,9 +384,9 @@ func NewNetwork(parent context.Context) (*Network, error) {
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6},
 		Clock:              networkClock(),
 	})
-	l := &lan{stack: s, names: newDNSServer(net.DefaultResolver)}
-	// The gateway also answers for the host's addresses, and connects what
-	// a guest sends there to the host's own loopback.
+	l := &lan{stack: s, access: access, names: newDNSServer(net.DefaultResolver, access)}
+	// The gateway also answers for the host's addresses so that restricted
+	// networks can refuse connections to them without an ARP or NDP timeout.
 	l.gateway = &gateway{lan: l, mac: tcpip.LinkAddress(mac), answers: map[tcpip.Address]bool{gateway4: true, host: true, gateway6: true, host6: true}}
 	l.ctx, l.cancel = context.WithCancel(context.Background())
 	l.mu.Lock()
@@ -419,21 +429,20 @@ func NewNetwork(parent context.Context) (*Network, error) {
 		return fail(errors.New(err.String()))
 	}
 
-	// A connection of a guest to an address is one of this process to
-	// that address, and to the host's loopback for the host's addresses.
-	// The stack hands its handlers what no socket of its own takes: on
-	// the gateway's addresses that is a port that nothing listens on,
-	// which is refused (reachable). Neither map changes.
+	// The stack hands the forwarders what no socket of its own takes.
+	// Only the default policy maps the host aliases to loopback. Without
+	// this mapping, reachable rejects them like other on-link addresses.
 	loopback := map[tcpip.Address][]string{host: {"127.0.0.1", "::1"}, host6: {"::1", "127.0.0.1"}}
 	loopbackOf := map[tcpip.Address]tcpip.Address{host: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), host6: tcpip.AddrFrom16([16]byte{15: 1})}
+	if policy != NetworkDefault {
+		loopback, loopbackOf = nil, nil
+	}
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, l.forwardTCP(loopback).HandlePacket)
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, l.forwardUDP(loopbackOf))
 	s.SetTransportProtocolHandler(icmp.ProtocolNumber4, l.forwardPing(loopbackOf))
 
-	// DNS, at the gateway's addresses: the names of the network's guests,
-	// and for all others what the host resolves them to. A guest's
-	// resolv.conf names the IPv4 address; a guest that sets its own may
-	// name either.
+	// DNS at both gateway addresses. A guest's resolv.conf names the
+	// IPv4 address, and a guest that sets its own may name either.
 	for _, ip := range []string{GatewayIP, GatewayIPv6} {
 		addr, protocol, _ := address(ip)
 		at := tcpip.FullAddress{NIC: netNIC, Addr: addr, Port: 53}
@@ -478,7 +487,7 @@ var unreachable = []netip.Prefix{netip.MustParsePrefix(netSubnet), netip.MustPar
 // go to its loopback before this is asked. Nor are link-local addresses,
 // IPv4's or IPv6's, which include 169.254.169.254, the metadata service of
 // most clouds, nor loopback, multicast and broadcast addresses.
-func reachable(a tcpip.Address) bool {
+func (access networkAccess) reachable(a tcpip.Address) bool {
 	ip, ok := netip.AddrFromSlice(a.AsSlice())
 	if ip = ip.Unmap(); !ok || !ip.IsGlobalUnicast() {
 		return false
@@ -488,7 +497,7 @@ func reachable(a tcpip.Address) bool {
 			return false
 		}
 	}
-	return true
+	return access.allows(ip)
 }
 
 // group is whether an address is a group's rather than one host's: a

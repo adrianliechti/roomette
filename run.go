@@ -330,6 +330,9 @@ func Run(parent context.Context, c Config) error {
 		if c.Network == nil {
 			return errors.New("Config.Loopback needs Config.Network")
 		}
+		if c.Network.lan.access.policy != NetworkDefault {
+			return errors.New("Config.Loopback requires NetworkDefault")
+		}
 		if c.Sockets == nil {
 			c.Sockets = vsock.New()
 			defer c.Sockets.Close()

@@ -42,7 +42,7 @@
 import { Block } from "./host/blk.js";
 import { Console } from "./host/console.js";
 import { archive, join } from "./host/cpio.js";
-import { open } from "./host/disk.js";
+import { openDisks } from "./host/disk.js";
 import { Entropy, fill } from "./host/entropy.js";
 import { Bus, IRQ_CLOCK, Memory, gather } from "./host/virtio.js";
 import { Sockets } from "./host/vsock.js";
@@ -299,20 +299,7 @@ async function boot({
   if (!/(^| )kw\.loopback=/.test(cmdline)) cmdline += " kw.loopback=1";
 
   // The disks, before the kernel that looks for them.
-  const disks = [];
-  try {
-    for (const [i, d] of wanted.entries()) {
-      const label = d.opfs ?? d.url ?? (d.blob ? d.blob.name || "a blob" : "memory");
-      try {
-        disks.push(Object.assign(await open(d, () => section("roomette.datadisk")), { label, device: "vd" + String.fromCharCode(97 + i) }));
-      } catch (err) {
-        throw Object.assign(new Error(`disk ${i} (${label}): ${err.message || err}`), { disk: i });
-      }
-    }
-  } catch (err) {
-    for (const d of disks) d.close();
-    throw err;
-  }
+  const disks = await openDisks(wanted, () => section("roomette.datadisk"));
   guest = { disks };
 
   const pages = memoryMiB * 16; // of 64 KiB

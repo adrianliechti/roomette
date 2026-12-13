@@ -52,8 +52,8 @@ type Config struct {
 	// or Run returns; a read that is under way then is lost, and Run does
 	// not wait for it. Console is not read from, even where it could be.
 	ConsoleInput io.Reader
-	// Network, from NewNetwork or from the Join of a network, is the
-	// guest's eth0. Without it the guest has no network.
+	// Network, from NewNetwork, NewNetworkWithPolicy or Network.Join,
+	// is the guest's eth0. Without it the guest has no network.
 	Network *Network
 	// Certificates are certificate authorities for the guest to trust
 	// besides its distribution's, such as HostCertificates(). Before the
@@ -75,9 +75,9 @@ type Config struct {
 	// is each side's own, and one that the host does not let this process
 	// open, as those below 1024 on some systems, stays the guest's.
 	//
-	// It takes Network, and a kernel with the boot layer of this version
-	// (kwbox loopback), whose programs the guest's kernel runs for the
-	// sockets of the guest's network namespace: a container in that
+	// It takes a Network with NetworkDefault access and this version's
+	// boot layer (kwbox loopback). The guest's kernel runs its programs
+	// for sockets in the guest's network namespace. A container in that
 	// namespace shares the host's loopback with the guest, and one with
 	// a network of its own keeps a loopback of its own.
 	Loopback bool

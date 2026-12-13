@@ -537,6 +537,38 @@ class Volatile {
 // The directory of the origin's private file system that has the disks.
 export const DIRECTORY = "roomette";
 
+// The kernel probes 32 virtio-mmio slots. The console, entropy and
+// sockets each need one, including when the guest has many disks.
+const MAX_DISKS = 32 - 3;
+
+// Open in parallel, but number the disks and report errors in the order
+// given. Wait for every open so a late success cannot leave a file locked.
+export async function openDisks(wanted, template) {
+  if (wanted.length > MAX_DISKS) {
+    throw new RangeError(`${wanted.length} disks: the kernel has room for ${MAX_DISKS}`);
+  }
+  const results = await Promise.allSettled(wanted.map(async (d, i) => {
+    const label = d.opfs ?? d.url ?? (d.blob ? d.blob.name || "a blob" : "memory");
+    // Linux follows vdz with vdaa, vdab and vdac.
+    const device = (i < 26 ? "vd" : "vda") + String.fromCharCode(97 + i % 26);
+    try {
+      return Object.assign(await open(d, template), { label, device });
+    } catch (err) {
+      throw Object.assign(new Error(`disk ${i} (${label}): ${err.message || err}`), { disk: i });
+    }
+  }));
+  const failure = results.find((r) => r.status === "rejected");
+  if (failure) {
+    for (const r of results) {
+      if (r.status === "fulfilled") {
+        try { r.value.close(); } catch (err) { console.warn(err); }
+      }
+    }
+    throw failure.reason;
+  }
+  return results.map((r) => r.value);
+}
+
 // open is the disk that a description asks for (see roomette.d.ts):
 // {opfs, size, format, readOnly, sync}, {blob}, {url} or {data, readOnly}.
 // template gives the kernel's data disk template.

@@ -1716,6 +1716,42 @@ func (t *wtr) host(size int, write bool) {
 	w.Lookup(&t.C, t.va, t.E, size, access, t.fill, func() { t.exitAt(t.i, wbHost) })
 }
 
+// adjacent reports whether the preceding instruction accessed the field
+// just before this one. Both are scalar unsigned-offset accesses with the
+// same opcode and base. A load must have left the base unchanged.
+func (t *wtr) adjacent(inst uint32, store bool) bool {
+	if t.i == 0 {
+		return false
+	}
+	prev := binary.LittleEndian.Uint32(t.page[t.addr[t.i-1]:])
+	// Ignore Rt and subtract one from the nonzero scaled offset.
+	return prev&^31 == (inst&^31)-(1<<10) &&
+		(store || a64.Rn(prev) == 31 || a64.Rd(prev) != a64.Rn(prev))
+}
+
+// nextField reuses the previous translation only if both accesses fit
+// in the same page. If the first access used the split path, h was never
+// set, but the span check fails too. A miss faults at this instruction.
+func (t *wtr) nextField(size int, store bool) {
+	c := &t.C
+	c.LocalGet(t.va)
+	c.Op(w.I32WrapI64)
+	c.I32Const(int32(size))
+	c.Op(w.I32Sub)
+	c.I32Const(4095)
+	c.Op(w.I32And)
+	c.I32Const(int32(4096 - 2*size))
+	c.Op(w.I32LeU)
+	c.If(w.I32)
+	c.LocalGet(t.h)
+	c.I32Const(int32(size))
+	c.Op(w.I32Add)
+	c.Else()
+	t.host(size, store)
+	c.End()
+	c.LocalSet(t.h)
+}
+
 // An access that crosses into the next page goes through a place in the
 // runtime's memory, after the S-boxes of AES (ISA.Data): the bytes are
 // copied there from both pages before the registers are loaded from it,
@@ -1999,7 +2035,7 @@ func (t *wtr) mem(inst uint32) bool {
 	// for those would make blocks a fifth larger.
 	field := m.Kind == a64.MSingle && !m.Vec && inst>>24&1 != 0 && m.Disp != 0
 	split := !field && (m.Kind == a64.MLiteral || m.Base != 31 || m.Regoff || m.Total > 16 || m.Disp%int64(m.Total) != 0)
-	t.access(int(m.Total), m.Store, split, func(a where) {
+	move := func(a where) {
 		for k, r := range regs {
 			at := uint32(k * el)
 			vreg := uint32(a64.RegV) + 16*r
@@ -2044,7 +2080,13 @@ func (t *wtr) mem(inst uint32) bool {
 				c.LocalSet(val[k])
 			}
 		}
-	})
+	}
+	if field && t.adjacent(inst, m.Store) {
+		t.nextField(el, m.Store)
+		move(where{h: t.h})
+	} else {
+		t.access(int(m.Total), m.Store, split, move)
+	}
 	if !m.Store && !m.Vec {
 		for k, r := range regs {
 			c.LocalGet(val[k])

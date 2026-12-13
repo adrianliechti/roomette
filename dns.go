@@ -19,10 +19,9 @@ import (
 
 // The gateway answers the guests' DNS queries at its addresses, over UDP and
 // TCP. It knows the names of the guests that joined the network with one
-// (Network.Join), and asks the host's resolver for every other name: the
-// host's own way of resolving them, with its hosts file, the servers of its
-// VPN and its rules for which server answers which domain, rather than one
-// server read from a file.
+// (Network.Join). Unless the network is isolated, it uses the host's
+// resolver for other names, with the host's hosts file, VPN servers and
+// rules for which server answers which domain.
 const (
 	dnsTTL = 30 // seconds that the guest may keep an answer
 	// dnsTimeout is how long the host's resolver has for one query: the
@@ -61,14 +60,15 @@ type dnsServer struct {
 	// +checklocks:mu
 	reverse  map[netip.Addr]string
 	resolver hostResolver
+	access   networkAccess
 	slots    chan struct{}
 }
 
 // A dnsGuest is a guest's two addresses.
 type dnsGuest struct{ ip, ip6 netip.Addr }
 
-func newDNSServer(r hostResolver) *dnsServer {
-	return &dnsServer{guests: map[string][]dnsGuest{}, reverse: map[netip.Addr]string{}, resolver: r, slots: make(chan struct{}, dnsInFlight)}
+func newDNSServer(r hostResolver, access networkAccess) *dnsServer {
+	return &dnsServer{guests: map[string][]dnsGuest{}, reverse: map[netip.Addr]string{}, resolver: r, access: access, slots: make(chan struct{}, dnsInFlight)}
 }
 
 // add has a full name, in lower case, answered with a guest's addresses.
@@ -286,6 +286,10 @@ func (d *dnsServer) resolve(ctx context.Context, q dnsmessage.Question) ([]dnsme
 		return answers, dnsmessage.RCodeSuccess
 	}
 
+	// A reverse lookup may still name another guest.
+	if d.access.policy == NetworkIsolated && q.Type != dnsmessage.TypePTR {
+		return nil, dnsmessage.RCodeNameError
+	}
 	switch q.Type {
 	case dnsmessage.TypeA, dnsmessage.TypeAAAA:
 		// Both families at once: a name with addresses of the other
@@ -295,6 +299,9 @@ func (d *dnsServer) resolve(ctx context.Context, q dnsmessage.Question) ([]dnsme
 		var ips []netip.Addr
 		if ips, err = d.resolver.LookupNetIP(ctx, "ip", name); err == nil {
 			for _, ip := range ips {
+				if !d.access.allows(ip) {
+					continue
+				}
 				switch ip = ip.Unmap(); {
 				case ip.Is4() && q.Type == dnsmessage.TypeA:
 					answers = append(answers, answer(&dnsmessage.AResource{A: ip.As4()}))
@@ -312,6 +319,9 @@ func (d *dnsServer) resolve(ctx context.Context, q dnsmessage.Question) ([]dnsme
 		if own, ok := d.named(ip); ok {
 			n, _ := dnsmessage.NewName(own)
 			return []dnsmessage.Resource{answer(&dnsmessage.PTRResource{PTR: n})}, dnsmessage.RCodeSuccess
+		}
+		if !d.access.allows(ip) {
+			return nil, dnsmessage.RCodeNameError
 		}
 		var names []string
 		if names, err = d.resolver.LookupAddr(ctx, ip.String()); err == nil {

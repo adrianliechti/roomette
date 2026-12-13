@@ -37,7 +37,7 @@ The last three are built, not written. `go run ./examples/browser -dist DIR` wri
 | Option | Purpose |
 | --- | --- |
 | `memory` | The guest's memory in MiB, from 64 to 3968: 256 if not given. The tab takes about twice as much, because the guest CPU keeps a copy for its interpreters. |
-| `disks` | The guest's disks, `/dev/vda`, `/dev/vdb` and so on. See [Disks](#disks). |
+| `disks` | Up to 29 disks. The worker opens them concurrently and assigns names in the order given, from `/dev/vda` through `/dev/vdz` and then `/dev/vdaa` through `/dev/vdac`. See [Disks](#disks). |
 | `files` | Files for the kernel's initramfs, by their paths, each executable; a name that ends in a slash is a directory. One named `init` is the guest's first program in place of the kernel's own, as with the Go host's `Config.InitFiles`. |
 | `archives` | Archives (cpio, newc) for the initramfs, after the kernel's own. |
 | `cmdline`, `append` | The kernel's command line, in place of the kernel's own, and more after it. |

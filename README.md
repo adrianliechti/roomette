@@ -63,9 +63,9 @@ hello from Linux 7.3.8+ aarch64
 | `Console` | Receives the guest console: the kernel log and whatever PID 1 prints. |
 | `ConsoleInput` | Optional. What the guest's programs read from the console, as if typed at a terminal; it waits until the guest runs its first program. `Console` is never read from. |
 | `Disks` | Files attached as block devices `/dev/vda`, `/dev/vdb` and so on. |
-| `Network` | An optional private network from `NewNetwork`: the guest's `eth0`. |
+| `Network` | The guest's optional `eth0` from `NewNetwork` or [`NewNetworkWithPolicy`](#outbound-access). |
 | `Certificates` | Optional. Certificate authorities (`[]*x509.Certificate`) for the guest to trust besides its distribution's. `HostCertificates()` gives those that the host trusts, such as a company's root for a proxy that inspects TLS. See [Proxies and certificates](#proxies-and-certificates). |
-| `Loopback` | Shares the host's `localhost` with the guest's, in both directions, for TCP and UDP. Needs `Network`. See [Shared localhost](#shared-localhost). |
+| `Loopback` | Shares the host's `localhost` with the guest's, in both directions, for TCP and UDP. Needs a network with `NetworkDefault`. See [Shared localhost](#shared-localhost). |
 | `Sockets` | The guest's `AF_VSOCK` sockets, from `vsock.New`: streams between guest programs and this process with no network between them. See [Sockets](#sockets). |
 | `Shares` | File systems of the host, such as a directory, that the guest mounts with `mount -t virtiofs`. See [Shared directories](#shared-directories). |
 | `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 128 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory, on Linux in huge pages of 2 MiB where the system has them free (which makes a guest that fills its memory a fifth faster), and those that it frees go back to the host within seconds. When the host's own memory runs short, it takes back what else the guest can spare, mostly its page cache, and the guest takes memory again as it needs it: below a tenth of the system's memory free on Linux, counting the limit of the process's cgroup and the page cache that the system can drop, the system's warning on macOS, and below a tenth of physical memory on Windows. The kernel touches about 1.6 % of them when it boots, for its record of every page: 2 GiB and a second for a guest of 128 GiB. |
@@ -164,6 +164,24 @@ The guest's addresses, its routes and its name server are on the kernel's comman
 
 The network is a TCP/IP stack in this process, gVisor's, on one link with the guest's Ethernet device: a packet goes from the guest's memory into the stack and back with nothing between. The device is standard virtio-net. Neither side verifies checksums, which a packet that never leaves the process's memory does not need, and neither computes those of TCP's large segments, which are as long as the window allows in both directions instead of the MTU. The gateway computes the checksums of the other packets that it sends: the guest's kernel takes no UDP datagram over IPv6 without one. The services on the link are Roomette's own: the gateway's DNS answers for the names of the network's guests and asks the host's resolver for the rest, so the guest resolves names as the host's programs do, with the host's hosts file, its VPN's servers and its rules for which server answers which domain; DHCP has a lease for each guest; and the forwarding makes the guest's connections, datagrams and pings the host's. On a 4-core x86-64 host a guest with one CPU downloads at about 1.2 GiB/s and uploads at about 550 MiB/s, from and to a server on the host's loopback as well as a listener on the gateway, over IPv4 and IPv6 alike. A guest with several CPUs has a pair of queues for each (multiqueue): each CPU sends on its own, and a goroutine for each pair takes what it sent into the stack, so that its CPUs send at once. On an Apple M4, four uploads at once from a guest with four CPUs move about 11 GiB/s instead of 10. Every packet for the guest comes on the first receive queue: spread over the pairs by their flows, four downloads at once were a third slower, as each queue's packets were interrupted for, copied and taken by the driver apart.
 
+### Outbound access
+
+`NewNetwork(ctx)` uses `NetworkDefault`, with the host access described above. To limit what guests can reach, choose a policy when creating the network.
+
+```go
+network, err := roomette.NewNetworkWithPolicy(ctx, roomette.NetworkIsolated)
+if err != nil {
+    return err
+}
+defer network.Close()
+return roomette.Run(ctx, roomette.Config{Kernel: roomette.Bundle, Network: network})
+```
+
+- `NetworkIsolated` disables forwarding through the host and all host DNS lookups. The gateway still provides DHCP and answers DNS for guests on this network.
+- `NetworkPublicOnly` checks the destination IP of each outgoing TCP connection, UDP flow and IPv4 ping. It excludes private and special-use ranges and the host's own addresses as of network creation. The gateway still uses the host's resolver, filters its A and AAAA answers, and skips reverse lookups for excluded addresses. Public addresses routed internally, for example over a VPN, can still be reached. Use `NetworkIsolated` when guests must stay on the virtual network.
+
+Both policies apply to every guest added by `Join`. Guests can reach each other and services you provide with `Listen` and `ListenPacket`. The host can still use `Publish`, `Dial` and `DialUDP`. Neither policy forwards `HostIP` or `HostIPv6` to the host's loopback, and `Run` rejects `Config.Loopback` with either.
+
 ### Shared localhost
 
 `Config.Loopback` makes the guest's `localhost` and the host's one, in both directions, for TCP and UDP, over `127.0.0.1` and `::1`. What a program of the guest listens on is on the host's `localhost` at the same port, and what a program of the host listens on is on the guest's. It is what a container with the host's network has (`--network host`), for a guest that is a machine of its own.
@@ -197,7 +215,7 @@ roomette.Run(ctx, roomette.Config{Kernel: roomette.Bundle, Network: web /* ... *
 - Each `Network` is the network as one guest has it: `IP` and `IPv6` are that guest's addresses, and `Publish`, `Dial` and `DialUDP` reach that guest. `Listen` and `ListenAt` serve every guest of the network.
 - A name that several guests joined with has the addresses of all of them. A guest's name wins over the same name on the host's network.
 - `Close` takes a guest off the network: its published ports close, and its names and addresses are free for the next that joins. The `Close` of the network that `NewNetwork` returned ends it for all. A guest can run again on its `Network` after it stopped, with the same addresses.
-- A network has up to 252 guests. Every guest still reaches the host's loopback at `HostIP`, and the host's network through the gateway.
+- A network has up to 252 guests. With `NetworkDefault` every guest reaches the host's loopback at `HostIP`, and the host's network through the gateway.
 
 Packets between two guests go from one guest's memory to the other's, with the checksums and the large TCP segments left as the sender's kernel made them.
 
@@ -483,6 +501,8 @@ The translators to WebAssembly are tested in Node against the interpreters (the 
 GOOS=js GOARCH=wasm go test -c -o /tmp/a64.test ./internal/a64/wasm
 cd internal/a64/wasm && env -i PATH="$PATH" node "$(go env GOROOT)/lib/wasm/wasm_exec_node.js" /tmp/a64.test
 ```
+
+To measure AArch64 address translation, run the same Node command with `-test.run '^$' -test.bench '^BenchmarkWasmMemoryRuns$' -test.count=3` after `/tmp/a64.test`. Each loop makes four adjacent loads or stores. Compare `ns/loop` for a fixed address, a page boundary and an address that moves through a page.
 
 The same for `./internal/x64/wasm`. `node examples/browser/e2e.cjs` boots the browser example in headless Chromium (Playwright) and checks the SDK there: the console, the ports, and disks that are there again after the page is loaded again. `cd browser && node --test` tests what keeps a disk in a file of the browser, against a file in memory, and the service worker that serves the guest's ports, against a guest of the test's own. To list the instructions that a translator still leaves to its interpreter, and to time translation:
 

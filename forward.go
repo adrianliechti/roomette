@@ -64,7 +64,7 @@ func (l *lan) forwardTCP(loopback map[tcpip.Address][]string) *tcp.Forwarder {
 		dial := &forwardDial
 		to := loopback[id.LocalAddress]
 		if to == nil {
-			if !reachable(id.LocalAddress) {
+			if !l.access.reachable(id.LocalAddress) {
 				r.Complete(true)
 				return
 			}
@@ -129,7 +129,7 @@ func (l *lan) forwardUDP(loopback map[tcpip.Address]tcpip.Address) func(stack.Tr
 		return true
 	})
 	return func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
-		if _, ok := loopback[id.LocalAddress]; !ok && !reachable(id.LocalAddress) {
+		if _, ok := loopback[id.LocalAddress]; !ok && !l.access.reachable(id.LocalAddress) {
 			// A datagram to a group is not for a socket of the host, and
 			// no error answers it. One to another address that is not
 			// the guest's to reach is refused, as by a host where nothing
@@ -239,7 +239,7 @@ func (l *lan) forwardPing(loopback map[tcpip.Address]tcpip.Address) func(stack.T
 	return func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
 		to, ok := loopback[id.LocalAddress]
 		if !ok {
-			if !reachable(id.LocalAddress) {
+			if !l.access.reachable(id.LocalAddress) {
 				return true
 			}
 			to = id.LocalAddress

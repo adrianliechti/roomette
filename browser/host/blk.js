@@ -26,6 +26,7 @@ const SECTORS_AT_ONCE = 1 << 22;
 const DISCARD_ALIGN = 8; // sectors: a block of 4 KiB
 const HEADER = 16;
 const ID_SIZE = 20;
+const BATCH = 512 << 10;
 
 export class Block extends Device {
   // disk is what holds the blocks (disk.js), and index the disk's place
@@ -111,12 +112,7 @@ export class Block extends Device {
         if (op === OUT) writable();
         if (length % 512) throw IO_ERROR;
         within(sector, length / 512);
-        let at = sector * 512;
-        for (const b of bufs) {
-          if (op === IN) disk.read(b, at);
-          else disk.write(b, at);
-          at += b.length;
-        }
+        this.transfer(op, bufs, sector * 512, length);
         return op === IN ? length : 0;
       }
       case FLUSH:
@@ -150,5 +146,53 @@ export class Block extends Device {
       }
     }
     throw UNSUPPORTED;
+  }
+
+  // A request is contiguous on disk even when its pages in the guest
+  // are scattered. Keep a single view where possible. Otherwise batch
+  // the file calls through one buffer, reused across synchronous kicks.
+  transfer(op, bufs, at, length) {
+    if (!length) return;
+    const disk = this.disk, first = bufs[0];
+    let end = first.byteOffset;
+    for (const b of bufs) {
+      if (b.buffer !== first.buffer || b.byteOffset !== end) break;
+      end += b.length;
+    }
+    if (end - first.byteOffset === length) {
+      const view = bufs.length === 1 ? first : new Uint8Array(first.buffer, first.byteOffset, length);
+      if (op === IN) disk.read(view, at);
+      else disk.write(view, at);
+      return;
+    }
+    // An in-memory disk already copies straight between the two arrays.
+    if (disk.data) {
+      for (const b of bufs) {
+        if (op === IN) disk.read(b, at);
+        else disk.write(b, at);
+        at += b.length;
+      }
+      return;
+    }
+    const scratch = this.scratch ??= new Uint8Array(BATCH);
+    let i = 0, offset = 0;
+    while (length) {
+      const batch = scratch.subarray(0, Math.min(length, BATCH));
+      if (op === IN) disk.read(batch, at);
+      for (let pos = 0; pos < batch.length;) {
+        const b = bufs[i], n = Math.min(batch.length - pos, b.length - offset);
+        if (op === IN) b.set(batch.subarray(pos, pos + n), offset);
+        else batch.set(b.subarray(offset, offset + n), pos);
+        pos += n;
+        offset += n;
+        if (offset === b.length) {
+          i++;
+          offset = 0;
+        }
+      }
+      if (op === OUT) disk.write(batch, at);
+      at += batch.length;
+      length -= batch.length;
+    }
   }
 }

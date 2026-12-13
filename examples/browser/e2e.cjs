@@ -424,8 +424,8 @@ async function sdk(page, browser, url, lap) {
   lap("an image as a read-only second disk");
 
   // A guest of the SDK alone, beside the page's: its own first program, a
-  // word more on the kernel's command line, a disk in memory that it
-  // writes to, and its exit.
+  // word more on the kernel's command line, as many disks as leave
+  // room for entropy and vsock, and its exit.
   const own = await page.evaluate(async () => {
     const { boot } = await import("./roomette/roomette.js");
     const init = `#!/bin/busybox sh
@@ -436,13 +436,16 @@ mount -t sysfs sysfs /sys
 echo "init: $(cat /greeting) $(grep -o 'sdk\\.[a-z]*=[0-9]*' /proc/cmdline) $(stty size < /dev/console)"
 echo written | dd of=/dev/vda bs=512 seek=9 conv=notrunc 2>/dev/null
 echo "init: disk $(cat /sys/block/vda/size) $(dd if=/dev/vda bs=512 skip=9 count=1 2>/dev/null | head -n 1) $(dd if=/dev/vda bs=512 skip=3 count=1 2>/dev/null | head -c 5)"
+cd /sys/bus/virtio/devices
+echo "init: last $(cat /sys/block/vdac/size) rng $(cat virtio30/device) vsock $(cat virtio31/device)"
 exec poweroff -f
 `;
     const image = new Uint8Array(64 * 512);
     image.set(new TextEncoder().encode("third"), 3 * 512);
+    const disks = Array.from({ length: 29 }, (_, i) => ({ data: i ? new Uint8Array((i + 1) * 512) : image }));
     const vm = await boot({
       memory: 96, files: { init, greeting: "hello", "empty/": null }, append: "sdk.flag=1",
-      disks: [{ data: image }], columns: 132, rows: 43,
+      disks, columns: 132, rows: 43,
     });
     // After boot resolved: the console's output from before is kept.
     let text = "";
@@ -451,7 +454,10 @@ exec poweroff -f
     const code = await vm.exited;
     return { code, lines: text.split("\n").filter((l) => l.startsWith("init: ")).map((l) => l.trim()), kernel: text.includes("Linux version"), memory: vm.memory };
   });
-  expect("a guest of the SDK alone", JSON.stringify(own), JSON.stringify({ code: 0, lines: ["init: hello sdk.flag=1 43 132", "init: disk 64 written third"], kernel: true, memory: 96 }));
+  expect("a guest of the SDK alone", JSON.stringify(own), JSON.stringify({
+    code: 0, lines: ["init: hello sdk.flag=1 43 132", "init: disk 64 written third", "init: last 29 rng 0x0004 vsock 0x0013"],
+    kernel: true, memory: 96,
+  }));
   // An image that the page stores is a disk as it is: the guest writes
   // to it in place, and the next guest reads what the last one wrote.
   const image = await page.evaluate(async () => {
@@ -487,7 +493,7 @@ exec poweroff -f
   expect("a guest with a disk that is open", refused[1], /^disk 0 \(data\): another page or guest has the disk open.* \[0\]$/);
   expect("a guest with a read-only disk that is not there", refused[2], /^disk 0 \(none\): there is no such disk.* \[0\]$/);
   expect("a guest with a kernel that is none", refused[3], /./);
-  lap("guests of the SDK alone: its own init and a disk in memory, an image that the page stored, and four that cannot start");
+  lap("guests of the SDK alone with 29 disks, a stored image, and four that cannot start");
 
   // The guest's end is that of what waits for it: a stream of the page's,
   // and a request whose answer the guest's server has not finished. And

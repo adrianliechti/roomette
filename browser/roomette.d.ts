@@ -82,7 +82,7 @@ export interface Options {
   files?: Record<string, string | BufferSource | Blob | Response | null> | Map<string, string | BufferSource | Blob | Response | null>;
   /** Archives (cpio, newc) for the initramfs, after the kernel's own. */
   archives?: Source[];
-  /** The guest's disks: /dev/vda, /dev/vdb and so on. */
+  /** Up to 29 disks, from /dev/vda through /dev/vdz and /dev/vdaa through /dev/vdac. */
   disks?: Disk[];
   /** The console's window: 80 columns and 24 rows if not given. */
   columns?: number;
