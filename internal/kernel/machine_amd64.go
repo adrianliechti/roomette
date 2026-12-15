@@ -10,7 +10,8 @@ import (
 // stack and pass arguments (RDI, RSI, RDX, RCX; results in RAX). RBX, R8,
 // R9, R12 and R13 belong to locals and survive calls. R10 and R11 are the
 // machine's own, R14 is the address of the memory, R15 the context, RBP the
-// frame. XMM0 to XMM7 are for floating point, XMM14 and XMM15 the machine's.
+// frame. XMM0 to XMM7 are for floating point and vectors, XMM8 to XMM10 the
+// vector instructions' (vector_amd64.go), XMM14 and XMM15 the machine's.
 //
 // A 32-bit value always has zeros in the upper half of its register, as
 // every 32-bit instruction leaves them, so it is an address as it is.
@@ -46,6 +47,8 @@ const (
 
 var (
 	pinRegs  = []reg{rbx, r8, r9, r12, r13}
+	leafRegs []reg // none: the scratch registers are few, and some instructions need theirs
+	leafMore []reg
 	argRegs  = []reg{rdi, rsi, rdx, rcx}
 	fargRegs = []reg{32, 33, 34, 35, 36, 37, 38, 39}
 )
@@ -70,6 +73,7 @@ type machine struct {
 	// Where the code jumps to trapAt and calls hookAt: linkStubs writes
 	// how far those are, once the code is where it stays (join).
 	traps, hooks []int
+	natives      []int32 // unused: see nativeImports
 }
 
 // grow makes room for the code of n bytes of function bodies. The room is
@@ -259,9 +263,22 @@ func (m *machine) word(load bool, r reg, at opnd) {
 	}
 }
 
-func (m *machine) loadSlot(d reg, off int32, _ ValType)  { m.word(true, d, frame(off)) }
-func (m *machine) storeSlot(s reg, off int32, _ ValType) { m.word(false, s, frame(off)) }
-func (m *machine) storeOut(r reg, off int32, _ ValType)  { m.word(false, r, xm(rsp, off)) }
+func (m *machine) loadSlot(d reg, off int32, t ValType) {
+	if t == V128 {
+		m.frameV(true, d, off)
+	} else {
+		m.word(true, d, frame(off))
+	}
+}
+
+func (m *machine) storeSlot(s reg, off int32, t ValType) {
+	if t == V128 {
+		m.frameV(false, s, off)
+	} else {
+		m.word(false, s, frame(off))
+	}
+}
+func (m *machine) storeOut(r reg, off int32, _ ValType) { m.word(false, r, xm(rsp, off)) }
 func (m *machine) zeroSlot(off int32) {
 	m.ins(0, true, 0, frame(off), false, 0xc7)
 	m.imm32(0)
@@ -797,6 +814,33 @@ func (m *machine) leave(at int, saved []reg, size int32) {
 	m.raw(0x48, 0x89, 0xec, 0x5d, 0xc3) // mov rsp, rbp; pop rbp; ret
 }
 
+// pairSlots is for machines that store two registers at once.
+func (m *machine) pairSlots(bool, reg, reg, int32) bool { return false }
+
+// ret is the end of a function that has no frame.
+func (m *machine) ret() { m.raw(0xc3) }
+
+// unwind takes the function's frame away as leave does, but for the ret:
+// what comes next goes on in another function, which returns to this one's
+// caller (a tail call).
+func (m *machine) unwind(saved []reg) {
+	for i, r := range saved {
+		m.mov(true, r, frame(-8*int32(i+1)))
+	}
+	m.raw(0x48, 0x89, 0xec, 0x5d) // mov rsp, rbp; pop rbp
+}
+
+// jump emits the jump of a tail call, which link makes go to its target.
+func (m *machine) jump() int { m.raw(0xe9, 0, 0, 0, 0); return m.pos() - 4 }
+
+// jumpSlot is the tail call of the function whose address is in the frame
+// at off (indirect).
+func (m *machine) jumpSlot(off int32, saved []reg) {
+	m.mov(true, tmpReg, frame(off))
+	m.unwind(saved)
+	m.raw(0x41, 0xff, 0xe3) // jmp r11
+}
+
 // hook emits the question to the host that comes before a function.
 func (m *machine) hook(h Hook, ft *FuncType) {
 	skip := -1
@@ -839,6 +883,7 @@ func (m *machine) hook(h Hook, ft *FuncType) {
 
 type stubs struct {
 	resume  int
+	ask     int
 	task    int
 	copy    int
 	fill    int
@@ -850,6 +895,10 @@ func (m *machine) jmpTo(target int) {
 	m.raw(0xe9)
 	m.imm32(int32(target - m.pos() - 4))
 }
+
+// nativeImports says that an import's stub calls its native code if the
+// host gave it some (Instance.SetNative): not on this host, which has none.
+const nativeImports = false
 
 func (m *machine) preamble(imports int) (s stubs) {
 	kept := []reg{rbx, r8, r9, r12, r13, rbp}
@@ -889,6 +938,7 @@ func (m *machine) preamble(imports int) (s stubs) {
 	// import or hook, R11 which of the two, and R10 how far above the stack
 	// pointer the arguments are that came on the stack.
 	ask := m.pos()
+	s.ask = ask
 	for i, r := range argRegs {
 		m.movTo(true, ctxWord(ctxArgs+int32(i)), r)
 	}

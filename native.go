@@ -27,10 +27,17 @@ type native struct {
 	ref     *a64.Interpreter
 	x86     *x64.CPU
 	fullISA bool
-	steps   uint64
-	timed   bool
-	guest   time.Duration
-	began   time.Time
+	// native has the kernel's code run the translated code itself, or no
+	// longer, if the host lets it (a64.Engine.Native).
+	native func(on bool)
+	// nativeX64 is the same for the translator of x86-64 guests, which has
+	// a way in once it ran (x64.CPU.Native): runX64 calls it until it
+	// reports that it is done.
+	nativeX64 func() bool
+	steps     uint64
+	timed     bool
+	guest     time.Duration
+	began     time.Time
 
 	// For a guest with several CPUs, whose translators have to hear of
 	// each other (siblings).
@@ -38,10 +45,12 @@ type native struct {
 	id     int
 	// g is held by whoever calls the CPU's translators: the CPU while it
 	// runs guest code, the kernel's calls for it, and another CPU that
-	// answers for it what it was asked while it does neither.
-	g     sync.Mutex
+	// answers for it what it was asked while it does neither. The
+	// kernel's code takes it too, where it runs the translators' code
+	// itself (a64.Engine.Native, x64.CPU.Native). Its Asked says that asks
+	// is not empty.
+	g     host.Gate
 	irq   atomic.Uint64 // where the kernel keeps the CPU's interrupts
-	asked atomic.Bool   // asks is not empty
 	inbox sync.Mutex
 	// +checklocks:inbox
 	asks    []ask
@@ -216,6 +225,9 @@ func (s *siblings) join(n *native) {
 	defer s.lone.Unlock()
 	cpus := *s.cpus.Load()
 	n.others, n.id = s, len(cpus)
+	n.g.Alone = &s.alone
+	n.fast.SetGate(&n.g)
+	n.x86.SetGate(&n.g)
 	n.fast.Watch(func(page []byte) bool {
 		n.x86.Shut(page)
 		return n.keeping(page, x86Bits)
@@ -301,7 +313,7 @@ func (n *native) leave() {
 func (n *native) release() {
 	for {
 		n.g.Unlock()
-		if !n.asked.Load() || !n.g.TryLock() {
+		if !n.g.Asked.Load() || !n.g.TryLock() {
 			return
 		}
 		n.serve()
@@ -310,11 +322,11 @@ func (n *native) release() {
 
 // serve does what the CPU was asked. Its caller holds the CPU's lock.
 func (n *native) serve() {
-	for n.asked.Load() {
+	for n.g.Asked.Load() {
 		n.inbox.Lock()
 		asks := n.asks
 		n.asks = n.spare[:0]
-		n.asked.Store(false)
+		n.g.Asked.Store(false)
 		n.inbox.Unlock()
 		for _, a := range asks {
 			n.do(a)
@@ -373,7 +385,7 @@ func (n *native) post(set uint64, page uint32, what uint8) (done bool) {
 		if last := len(o.asks) - 1; last < 0 || o.asks[last] != a {
 			o.asks = append(o.asks, a)
 		}
-		o.asked.Store(true)
+		o.g.Asked.Store(true)
 		o.inbox.Unlock()
 		// Whoever holds the lock sees the ask before it lets go, or the
 		// CPU does before it runs the guest's code again (enter); a
@@ -796,6 +808,9 @@ func (n *native) addressSpace(cpu uint64) (base, pgd uint64) {
 
 func (n *native) runX64(cpu, regs uint64) uint64 {
 	ev := n.runX86(cpu, regs)
+	if n.nativeX64 != nil && n.nativeX64() {
+		n.nativeX64 = nil
+	}
 	if s := n.others; s != nil && s.x86 != nil && s.x86.Full() {
 		// Code that all the CPUs run starts again once none of them
 		// does.
@@ -870,8 +885,8 @@ func reportX64(s *x64.Stats) {
 	if s == nil || s.Blocks == 0 && s.Untranslated == 0 {
 		return
 	}
-	fmt.Fprintf(os.Stderr, "native: x86-64: %d blocks of %d instructions in %d bytes, %d not translated; %d entries, %d misses (%d filled), %d links, %d resets\n",
-		s.Blocks, s.Insts, s.Bytes, s.Untranslated, s.Enters, s.Misses, s.Fills, s.Links, s.Resets)
+	fmt.Fprintf(os.Stderr, "native: x86-64: %d blocks of %d instructions in %d bytes, %d not translated; %d entries, %d system calls, %d misses (%d filled), %d links, %d resets\n",
+		s.Blocks, s.Insts, s.Bytes, s.Untranslated, s.Enters, s.Syscalls, s.Misses, s.Fills, s.Links, s.Resets)
 	fmt.Fprintf(os.Stderr, "native: x86-64: interpreter exits: %d at a block's start, %d budget, %d inside a block, %d for an access (%d of them for two pages with one place in the table); %d flushes (%d full), %d finds, %d pages compared, %d loosened, %d changed, %d blocks dropped, %d unlinked; %d blocks ran after a look at a page that another CPU stored into\n",
 		s.Why[0], s.Why[1], s.Why[2], s.Why[3], s.Turns, s.Flushes, s.FullFlushes, s.Finds, s.Compares, s.Loosened, s.Changed, s.Drops, s.Unlinks, s.Once)
 	fmt.Fprintf(os.Stderr, "native: x86-64: %d switches to another address space, %d of them to one whose tables were kept; %d accesses into two pages, %d of them made by the engine\n", s.Switches, s.Kept, s.Straddles, s.Spans)
@@ -895,6 +910,9 @@ func (n *native) setISA(mask uint64) uint64 {
 	mask = n.ref.SetISA(mask)
 	n.fullISA = a64.Translates(mask)
 	n.leave()
+	if n.native != nil {
+		n.native(n.fast != nil && n.fullISA)
+	}
 	return mask
 }
 
@@ -908,7 +926,9 @@ func (n *native) run(cpu, regs uint64) uint64 {
 	irq := binary.LittleEndian.Uint64(c[16:])
 	for {
 		limit := budget()
-		if n.fast != nil && n.fullISA && limit != 0 && limit <= 1<<63-1 && (irq == 0 || binary.LittleEndian.Uint32(n.ram[irq:]) == 0) {
+		// The kernel's code may have left the engine at an exit to take
+		// (a64.Engine.Native), with the guest's state its own until it has.
+		if n.fast != nil && n.fast.Pending() || n.fast != nil && n.fullISA && limit != 0 && limit <= 1<<63-1 && (irq == 0 || binary.LittleEndian.Uint32(n.ram[irq:]) == 0) {
 			steps, event := n.fast.Run(cpu, regs, false)
 			if n.others != nil && n.fast.Full() {
 				// Code that all the CPUs run starts again once none of

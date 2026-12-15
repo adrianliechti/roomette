@@ -16,6 +16,7 @@
 //	go run ./examples/bench -cpus 4 smp          # with four guest CPUs, the workloads of four programs
 //	go run ./examples/bench -cpus 16 pods        # with sixteen, the pods of a container runtime
 //	go run ./examples/bench -simd DIR simd       # the programs that simd/build.sh made
+//	go run ./examples/bench -repeat 20 mem       # each workload of mem 20 times, for a profile
 //
 // The workloads run on the initramfs's busybox, an ARM64 program. With
 // -busybox they run on a static busybox from the host instead, shell
@@ -259,6 +260,7 @@ func main() {
 	cpus := flag.Int("cpus", 1, fmt.Sprintf("guest CPUs, from 1 to %d", roomette.MaxCPUs))
 	simd := flag.String("simd", "", "a directory of the programs that simd/build.sh makes, for the simd group")
 	overlay := flag.Bool("overlay", false, "make the disks overlays of their files, with deltas of their own")
+	repeat := flag.Int("repeat", 1, "run the chosen workloads this many times, one round after another: for a profile (tools/profile) with more samples")
 	flag.Parse()
 	mode, ok := modes[*name]
 	if !ok {
@@ -268,12 +270,15 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := run(flag.Args(), kernel, mode, *busybox, *simd, *memory<<20, *cpus, *overlay); err != nil {
+	if *repeat < 1 {
+		log.Fatal("-repeat must be at least 1")
+	}
+	if err := run(flag.Args(), kernel, mode, *busybox, *simd, *memory<<20, *cpus, *overlay, *repeat); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox, simd string, memory int64, cpus int, overlay bool) error {
+func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox, simd string, memory int64, cpus int, overlay bool, repeat int) error {
 	files := map[string][]byte{}
 	shell := "/bin/busybox"
 	if busybox != "" {
@@ -323,6 +328,7 @@ func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox, simd s
 			network = network || w.group == "net"
 		}
 	}
+	chosen = slices.Repeat(chosen, repeat)
 
 	var script strings.Builder
 	fmt.Fprintf(&script, prelude, shell)

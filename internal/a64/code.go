@@ -36,6 +36,8 @@ type Code struct {
 	codeBase          uintptr
 	pos, stubs        int
 	entry, exitCommon uintptr
+	native            uintptr // Engine.Native, on an ARM64 host
+	nativeClear       uintptr // and Engine.NativeClear
 	// On an ARM64 host the code is in segments: the straight paths of
 	// the blocks fill one, from pos up to hotEnd, and the stubs that they
 	// branch to on their way out another, from cold up to coldEnd, which

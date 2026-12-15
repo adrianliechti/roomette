@@ -10,3 +10,17 @@ TEXT ·enter(SB),NOSPLIT,$16-16
 	MOVD	st+8(FP), R0
 	CALL	(R16)
 	RET
+
+// func callNative(code, cpu, regs, data uintptr) (event, host uint64)
+//
+// Calls code as the kernel's compiled code calls Engine.Native: for tests.
+// The code takes 128 bytes of the stack below this frame.
+TEXT ·callNative(SB),NOSPLIT,$32-48
+	MOVD	code+0(FP), R16
+	MOVD	cpu+8(FP), R0
+	MOVD	regs+16(FP), R1
+	MOVD	data+24(FP), R8
+	CALL	(R16)
+	MOVD	R0, event+32(FP)
+	MOVD	R1, host+40(FP)
+	RET

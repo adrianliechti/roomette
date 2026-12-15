@@ -1268,3 +1268,256 @@ func TestCompareSelect(t *testing.T) {
 		}
 	}
 }
+
+func TestTailCalls(t *testing.T) {
+	i64 := []ValType{I64}
+	rcall := func(fn uint64) []byte { return cat([]byte{0x12}, leb(fn)) }
+	// The table has function i at entry i, of type i (one import first).
+	rcallInd := func(fn uint64) []byte { return cat(i32c(int32(fn)), []byte{0x13}, leb(fn), []byte{0}) }
+	fourteen := make([]ValType, 14)
+	for i := range fourteen {
+		fourteen[i] = I64
+	}
+	five := []ValType{I64, I64, I64, I64, I64}
+	// pinned sets locals 1 to 5 to x*mul+k and returns the code that adds
+	// each of them twice to what is on the stack: each is touched three
+	// times, and so has a register of its own.
+	pinned := func(mul int64) (set, use []byte) {
+		for k := range uint64(5) {
+			set = cat(set, get(0), i64c(mul), []byte{0x7e}, i64c(int64(k+1)), []byte{0x7c}, tee(k+1), []byte{0x1a})
+			use = cat(use, get(k+1), []byte{0x7c}, get(k+1), i64c(int64(k+1)), []byte{0x7e, 0x7c})
+		}
+		return
+	}
+	keepSet, keepUse := pinned(1)
+	tailSet, tailUse := pinned(7)
+	leafSet, leafUse := pinned(3)
+	m := tmod{
+		imports: []tfunc{{name: "twice", params: i64, results: i64}}, // 0
+		funcs: []tfunc{
+			// 1: the sum of 1 to n, one tail call for each, deeper than
+			// the stack would be with calls.
+			{name: "sum", params: []ValType{I64, I64}, results: i64, body: cat(
+				get(0), []byte{0x50}, if_(void), get(1), []byte{0x0f}, end,
+				get(0), i64c(1), []byte{0x7d}, get(1), get(0), []byte{0x7c}, rcall(1))},
+			// 2 and 3: whether n is even, through the table.
+			{name: "even", params: i64, results: i64, body: cat(
+				get(0), []byte{0x50}, if_(void), i64c(1), []byte{0x0f}, end, get(0), i64c(1), []byte{0x7d}, rcallInd(3))},
+			{name: "odd", params: i64, results: i64, body: cat(
+				get(0), []byte{0x50}, if_(void), i64c(0), []byte{0x0f}, end, get(0), i64c(1), []byte{0x7d}, rcallInd(2))},
+			// 4: an import as the callee.
+			{name: "viahost", params: i64, results: i64, body: cat(get(0), i64c(1), []byte{0x7c}, rcall(0))},
+			// 5 and 6: a callee with arguments on the stack: a call and a
+			// return.
+			{name: "many", params: fourteen, results: i64, body: func() []byte {
+				b := get(0)
+				for i := 1; i < 14; i++ {
+					b = cat(b, i64c(3), []byte{0x7e}, get(uint64(i)), []byte{0x7c})
+				}
+				return b
+			}()},
+			{name: "tomany", params: i64, results: i64, body: func() []byte {
+				var b []byte
+				for i := range 14 {
+					b = cat(b, get(0), i64c(int64(i)), []byte{0x7c})
+				}
+				return cat(b, rcall(5))
+			}()},
+			// 7, 8 and 9: the locals of keeper stay in their registers
+			// over tailer, which has registers of its own and leaves
+			// leaf to return.
+			{name: "keeper", params: i64, results: i64, locals: five, body: cat(keepSet, get(0), call(8), keepUse)},
+			{name: "tailer", params: i64, results: i64, locals: five, body: cat(tailSet, get(0), tailUse, rcallInd(9))},
+			{name: "leaf", params: i64, results: i64, locals: five, body: cat(leafSet, get(0), leafUse)},
+			// 10: a float argument.
+			{name: "fsum", params: []ValType{F64, I64}, results: []ValType{F64}, body: cat(
+				get(1), []byte{0x50}, if_(void), get(0), []byte{0x0f}, end,
+				get(0), []byte{0x44}, binary64(1.5), []byte{0xa0}, get(1), i64c(1), []byte{0x7d}, rcall(10))},
+			// 11: the tail call of an indirect call whose callee has
+			// arguments on the stack.
+			{name: "tomanyind", params: i64, results: i64, body: func() []byte {
+				var b []byte
+				for i := range 14 {
+					b = cat(b, get(0), i64c(int64(i)), []byte{0x7c})
+				}
+				return cat(b, rcallInd(5))
+			}()},
+			// 12: fsum for Call, which passes integers.
+			{name: "fsumw", params: []ValType{I64, I64}, results: i64, body: cat(get(1), []byte{0xbf}, get(0), call(10), []byte{0xbd})},
+		},
+	}
+	inst := instance(t, m, map[string]HostFunc{"twice": func(_ *Task, a []uint64) bool { a[0] *= 2; return false }}, nil)
+	uses := func(x, mul uint64) (v uint64) {
+		for k := uint64(1); k <= 5; k++ {
+			v += (x*mul + k) * (1 + k)
+		}
+		return v
+	}
+	leaf := func(y uint64) uint64 { return y + uses(y, 3) }
+	tailer := func(x uint64) uint64 { return leaf(x + uses(x, 7)) }
+	many := func(a uint64) uint64 {
+		v := a
+		for i := 1; i < 14; i++ {
+			v = v*3 + a + uint64(i)
+		}
+		return v
+	}
+	const deep = 1 << 20 // 512 KiB of stack has no room for so many frames
+	for _, c := range []struct {
+		name string
+		args []uint64
+		want uint64
+	}{
+		{"sum", []uint64{deep, 0}, deep * (deep + 1) / 2},
+		{"even", []uint64{deep + 1}, 0}, {"even", []uint64{deep}, 1}, {"odd", []uint64{7}, 1},
+		{"viahost", []uint64{20}, 42},
+		{"tomany", []uint64{2}, many(2)}, {"tomanyind", []uint64{5}, many(5)},
+		{"keeper", []uint64{11}, tailer(11) + uses(11, 1)},
+		{"fsumw", []uint64{1000, math.Float64bits(0.25)}, math.Float64bits(0.25 + 1500)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := run(t, inst, c.name, c.args...); got != c.want {
+				t.Errorf("%s%v = %#x, want %#x", c.name, c.args, got, c.want)
+			}
+		})
+	}
+}
+
+// TestLeafRegisters checks a function that calls nothing and has more
+// locals in registers than pinRegs has: some in leafRegs, and, where there
+// are more still, in leafMore, which are argument registers. Parameters
+// arrive in those, so none of them may be the home of another parameter
+// that moves before it does: here the locals weigh more than the
+// parameters, which come last, in leafMore if any may.
+func TestLeafRegisters(t *testing.T) {
+	const nparams, nlocals = 8, 16
+	var body []byte
+	for k := range nlocals {
+		body = cat(body, get(uint64(k%nparams)), i64c(int64(k+3)), []byte{0x7e}, set(uint64(nparams+k))) // l = p*(k+3)
+	}
+	body = cat(body, i64c(0))
+	for round := range 7 {
+		for k := range nlocals {
+			body = cat(body, get(uint64(nparams+k)), i64c(int64(round)), []byte{0x7c, 0x85}) // acc ^= l + round
+		}
+	}
+	for i := range nparams {
+		body = cat(body, get(uint64(i)), get(uint64(i)), []byte{0x7e, 0x7c}) // acc += p*p
+	}
+	params := make([]ValType, nparams)
+	locals := make([]ValType, nlocals)
+	for i := range params {
+		params[i] = I64
+	}
+	for i := range locals {
+		locals[i] = I64
+	}
+	inst := instance(t, tmod{funcs: []tfunc{{name: "leaf", params: params, results: []ValType{I64}, locals: locals, body: body}}}, nil, nil)
+	want := func(p []uint64) uint64 {
+		var l [nlocals]uint64
+		for k := range l {
+			l[k] = p[k%nparams] * uint64(k+3)
+		}
+		acc := uint64(0)
+		for round := range 7 {
+			for k := range l {
+				acc ^= l[k] + uint64(round)
+			}
+		}
+		for i := range nparams {
+			acc += p[i] * p[i]
+		}
+		return acc
+	}
+	for trial := range 20 {
+		p := make([]uint64, nparams)
+		for i := range p {
+			p[i] = uint64(trial*1000+i*7919+1) * 0x9e3779b97f4a7c15
+		}
+		if got, w := run(t, inst, "leaf", p...), want(p); got != w {
+			t.Fatalf("leaf%v = %#x, want %#x", p, got, w)
+		}
+	}
+}
+
+// TestLocalsAcrossCalls checks a function that calls, in a loop, and has
+// more locals that it uses often than pinRegs has: those after them are in
+// leafRegs, which every call takes, so each call stores them to their slots
+// and loads them back. The calls are a direct one, an indirect one and one
+// of the host, which runs Go.
+func TestLocalsAcrossCalls(t *testing.T) {
+	const nlocals = 14
+	i64 := []ValType{I64}
+	// Function 0 is the import, 1 mix(a, b) = a*3 + b (also entry 1 of
+	// the table, of type 1), and 2 the caller(n), whose locals 1 to 14 are
+	// used eight times or more a round, against three calls.
+	var body []byte
+	for j := range nlocals {
+		body = cat(body, get(0), i64c(int64(j+1)), []byte{0x7e}, set(uint64(1+j))) // l = n*(j+1)
+	}
+	body = cat(body, loop(0x40))
+	for range 4 {
+		for j := range nlocals {
+			// l = l*31 + j + n
+			body = cat(body, get(uint64(1+j)), i64c(31), []byte{0x7e}, i64c(int64(j)), []byte{0x7c}, get(0), []byte{0x7c}, set(uint64(1+j)))
+		}
+	}
+	// l1 += mix(l2, l3); l4 += mix via the table(l5, l6); l7 += twice(l8)
+	body = cat(body, get(1), get(2), get(3), call(1), []byte{0x7c}, set(1))
+	body = cat(body, get(4), get(5), get(6), i32c(1), []byte{0x11}, leb(1), []byte{0}, []byte{0x7c}, set(4))
+	body = cat(body, get(7), get(8), call(0), []byte{0x7c}, set(7))
+	// n -= 1; again while n != 0
+	body = cat(body, get(0), i64c(1), []byte{0x7d}, tee(0), []byte{0x50, 0x45}, brIf(0), end)
+	body = cat(body, i64c(0))
+	for j := range nlocals {
+		body = cat(body, get(uint64(1+j)), i64c(int64(j)), []byte{0x89}, []byte{0x85}) // acc ^= rotl(l, j)
+	}
+	locals := make([]ValType, nlocals)
+	for i := range locals {
+		locals[i] = I64
+	}
+	m := tmod{
+		imports: []tfunc{{name: "twice", params: i64, results: i64}},
+		funcs: []tfunc{
+			{name: "mix", params: []ValType{I64, I64}, results: i64, body: cat(get(0), i64c(3), []byte{0x7e}, get(1), []byte{0x7c})},
+			{name: "caller", params: i64, results: i64, locals: locals, body: body},
+		},
+	}
+	inst := instance(t, m, map[string]HostFunc{"twice": func(_ *Task, a []uint64) bool { a[0] *= 2; return false }}, nil)
+	want := func(n uint64) uint64 {
+		var l [nlocals + 1]uint64
+		for j := range nlocals {
+			l[1+j] = n * uint64(j+1)
+		}
+		for {
+			for range 4 {
+				for j := range nlocals {
+					l[1+j] = l[1+j]*31 + uint64(j) + n
+				}
+			}
+			l[1] += l[2]*3 + l[3]
+			l[4] += l[5]*3 + l[6]
+			l[7] += l[8] * 2
+			if n--; n == 0 {
+				break
+			}
+		}
+		acc := uint64(0)
+		for j := range nlocals {
+			acc ^= bits.RotateLeft64(l[1+j], j)
+		}
+		return acc
+	}
+	for _, n := range []uint64{1, 2, 7, 100, 1000} {
+		if got, w := run(t, inst, "caller", n), want(n); got != w {
+			t.Fatalf("caller(%d) = %#x, want %#x", n, got, w)
+		}
+	}
+	// The locals did go to leafRegs: the test is about them.
+	mod, _ := Decode(m.bytes())
+	c := newCompiler(mod, pageSize, false)
+	c.function(2)
+	if len(c.across) == 0 && len(leafRegs) > 0 {
+		t.Errorf("no local of the caller is in a register that calls take")
+	}
+}

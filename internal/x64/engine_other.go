@@ -2,10 +2,14 @@
 
 package x64
 
+import "github.com/adrianliechti/roomette/internal/host"
+
 // Hosts without a translator run x86-64 guests on the interpreter alone.
 type engine struct {
-	stats Stats
-	timed bool
+	stats   Stats
+	timed   bool
+	pending bool
+	gate    *host.Gate
 }
 
 const maxBlock = 64
@@ -21,6 +25,7 @@ func (*engine) shut([]byte)                 {}
 func (*engine) usable(*registers) bool      { return false }
 func (*engine) space(uint64, uint64)        {}
 func (*engine) run(*uint64, *uint32) uint64 { return 1 }
+func (*engine) native() (uintptr, uintptr)  { return 0, 0 }
 
 func (*engine) flushSpace(base, pgd, start, end uint64) {}
 

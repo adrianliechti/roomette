@@ -2,8 +2,10 @@
 // the WebAssembly module that the kernel is, compiles it to the host's
 // machine code and runs that. It covers what the kernel uses: the first
 // version of the format with mutable globals, sign extension, saturating
-// conversions, bulk memory, several results and one table of functions. It
-// has no SIMD, threads, tail calls or exceptions.
+// conversions, bulk memory, several results, one table of functions, the
+// atomic instructions of threads and tail calls, and the
+// vector instructions (SIMD) that a kernel built with -msimd128 has
+// (vector.go). It has no exceptions.
 package kernel
 
 import (
@@ -22,6 +24,7 @@ const (
 	I64     ValType = 0x7e
 	F32     ValType = 0x7d
 	F64     ValType = 0x7c
+	V128    ValType = 0x7b
 	FuncRef ValType = 0x70
 )
 
@@ -225,9 +228,18 @@ func (r *reader) limits(memory bool) (l Limits) {
 func (r *reader) valType() ValType {
 	t := ValType(r.byte())
 	switch t {
-	case I32, I64, F32, F64, FuncRef:
+	case I32, I64, F32, F64, V128, FuncRef:
 	default:
 		r.fail("unknown value type")
+	}
+	return t
+}
+
+// globalType is the type of a global, which holds 64 bits at most.
+func (r *reader) globalType() ValType {
+	t := r.valType()
+	if t == V128 {
+		r.fail("vector global")
 	}
 	return t
 }
@@ -319,7 +331,7 @@ func Decode(b []byte) (*Module, error) {
 					im.Limits = r.limits(true)
 					m.Mems = append(m.Mems, im.Limits)
 				case KindGlobal:
-					im.Global = Global{Type: r.valType(), Mutable: r.byte() != 0}
+					im.Global = Global{Type: r.globalType(), Mutable: r.byte() != 0}
 					m.Globals = append(m.Globals, im.Global)
 					m.ImportedGlobals++
 				default:
@@ -344,7 +356,7 @@ func Decode(b []byte) (*Module, error) {
 			}
 		case 6:
 			for range r.u32() {
-				g := Global{Type: r.valType(), Mutable: r.byte() != 0}
+				g := Global{Type: r.globalType(), Mutable: r.byte() != 0}
 				g.Init = r.constExpr()
 				m.Globals = append(m.Globals, g)
 			}

@@ -585,3 +585,39 @@ func TestEngineChangedBesideCode(t *testing.T) {
 		t.Error("the block of the code that changed is still there")
 	}
 }
+
+// A SYSCALL after translated code is the engine's to run (exitDesc.syscall):
+// it leaves what the interpreter does, with the flags of an addition and of
+// a subtraction in R11.
+func TestEngineSyscallExit(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	ref, refMem, refRegs := testCPU(t)
+	code := []byte{
+		0x48, 0x01, 0xd8, // add rax, rbx
+		0x0f, 0x05, // syscall
+		0x48, 0x83, 0xe8, 0x01, // sub rax, 1
+		0x0f, 0x05, // syscall
+		0xeb, 0xf3, // jmp 0
+	}
+	copy(m.page[0][:], code)
+	copy(refMem.page[0][:], code)
+	for _, in := range [][2]uint64{{0, 0}, {^uint64(0), 1}, {1<<63 - 1, 1}, {0xf, 1}, {1, 2}, {1 << 63, 1 << 63}, {0x7e, 0x0f}} {
+		for _, x := range []*registers{r, refRegs} {
+			x.rip, x.gpr[0], x.gpr[3] = 0, in[0], in[1]
+		}
+		for i := range 6 {
+			got, want := run(c, 1000), run(ref, 1000)
+			if got != syscall || want != syscall || *r != *refRegs || !bytes.Equal(c.ram[24:64], ref.ram[24:64]) {
+				t.Fatalf("%x, event %d: %d rip %#x rcx %#x r11 %#x rax %#x, want %d rip %#x rcx %#x r11 %#x rax %#x",
+					in, i, got, r.rip, r.gpr[1], r.gpr[11], r.gpr[0], want, refRegs.rip, refRegs.gpr[1], refRegs.gpr[11], refRegs.gpr[0])
+			}
+		}
+	}
+	if c.eng.stats.Syscalls == 0 {
+		t.Fatal("no SYSCALL ran in the engine")
+	}
+}

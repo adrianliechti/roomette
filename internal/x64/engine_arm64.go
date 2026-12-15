@@ -259,12 +259,15 @@ func (e *Code) emitStubs() {
 	landing := a.pos()
 	a.movImm(hB, 0)
 	a.to(a.b(), exit)
+	native := a.pos()
+	emitNative(&a)
 	e.entry = e.install(a.bytes(nil))
 	e.div128 = e.entry + uintptr(4*div)
 	e.exitCommon = e.entry + uintptr(4*exit)
 	e.fpOn = e.entry + uintptr(4*fp)
 	e.stackRead, e.stackWrite = e.entry+uintptr(4*helpers[0]), e.entry+uintptr(4*helpers[1])
 	e.landing = e.entry + uintptr(4*landing)
+	e.native = e.entry + uintptr(4*native)
 	e.stubs = e.pos
 }
 

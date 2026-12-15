@@ -299,6 +299,7 @@ type Stats struct {
 	Blocks, Insts, Words uint64 // translated
 	Untranslated         uint64 // blocks whose first instruction is the reference's
 	Enters, Events       uint64
+	Native               uint64 // runs as far as an event that the kernel's code made itself (Native)
 	Faults, Slices       uint64 // page faults and ends of a time slice that went to the kernel without the reference
 	Misses, Fills        uint64
 	Straddles            uint64
@@ -340,6 +341,13 @@ type Engine struct {
 	*Code
 	views map[uint64]*view
 	seen  uint64 // Code.resets when the views and the tables were emptied
+	// pending says that the kernel's code ran translated code itself
+	// (Native), which stopped at an exit that Run is to take: near the
+	// start, where a store of a byte reaches it.
+	pending bool
+	// gate is the CPU's lock on a CPU of several (SetGate), which Native
+	// takes in machine code.
+	gate *host.Gate
 	hostState
 	isa uint64 // the guest's features, as Interpreter.SetISA left them
 	// linking says that the block that translate makes may branch
@@ -1323,38 +1331,47 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 // that event of kw_run, already in struct kw_cpu; otherwise it is negative.
 func (e *Engine) Run(cpu, regsAt uint64, fresh bool) (steps uint64, event int) {
 	regs := e.RAM[regsAt:][:RegV+32*16]
-	e.check()
-	if e.isa != e.Code.isa.Load() {
-		// The blocks are for a guest with other features.
-		e.Stats.Why[0]++
-		return e.U64(uint64(cpu) + CPUBudget), -1
-	}
-	// The address space first: what the reference does in it may reach
-	// the engine's tables (Flush, Stored).
-	e.PhysBase = e.U64(uint64(cpu) + cpuPhysBase)
-	if pgd := e.U64(uint64(cpu) + cpuPGD); pgd != e.PGD {
-		e.use(pgd)
+	// The kernel's code may have begun (Native): with all of this done,
+	// and translated code stopped at an exit to take.
+	took := e.pending
+	e.pending = false
+	if !took {
+		e.check()
+		if e.isa != e.Code.isa.Load() {
+			// The blocks are for a guest with other features.
+			e.Stats.Why[0]++
+			return e.U64(uint64(cpu) + CPUBudget), -1
+		}
+		// The address space first: what the reference does in it may
+		// reach the engine's tables (Flush, Stored).
+		e.PhysBase = e.U64(uint64(cpu) + cpuPhysBase)
+		if pgd := e.U64(uint64(cpu) + cpuPGD); pgd != e.PGD {
+			e.use(pgd)
+		}
+		if !hostRunsFPCR(binary.LittleEndian.Uint32(regs[RegFPCR:])) {
+			e.Stats.Why[0]++
+			return e.U64(uint64(cpu) + CPUBudget), -1
+		}
 	}
 	st := e.st // the address space's
-	if !hostRunsFPCR(binary.LittleEndian.Uint32(regs[RegFPCR:])) {
-		e.Stats.Why[0]++
-		return e.U64(uint64(cpu) + CPUBudget), -1
-	}
 	budget := e.U64(uint64(cpu) + CPUBudget)
-	st.pre[slotBudget] = budget
-	irq := e.U64(uint64(cpu) + 16)
-	// Slot zero stays zero and supplies the value for a null IRQ pointer.
-	st.pre[slotIRQ] = uint64(uintptr(unsafe.Pointer(&st.pre[0])))
-	if irq != 0 {
-		word := e.RAM[irq:][:4]
-		st.pre[slotIRQ] = uint64(uintptr(unsafe.Pointer(&word[0])))
+	if !took {
+		st.pre[slotBudget] = budget
+		irq := e.U64(uint64(cpu) + 16)
+		// Slot zero stays zero and supplies the value for a null IRQ
+		// pointer.
+		st.pre[slotIRQ] = uint64(uintptr(unsafe.Pointer(&st.pre[0])))
+		if irq != 0 {
+			word := e.RAM[irq:][:4]
+			st.pre[slotIRQ] = uint64(uintptr(unsafe.Pointer(&word[0])))
+		}
+		e.syncIn(regs)
+		if fresh {
+			// Every return from the kernel clears the monitor.
+			st.pre[slotExcl] = noPage
+		}
+		st.pre[slotRegs] = uint64(e.ramBase) + uint64(regsAt)
 	}
-	e.syncIn(regs)
-	if fresh {
-		// Every return from the kernel clears the monitor.
-		st.pre[slotExcl] = noPage
-	}
-	st.pre[slotRegs] = uint64(e.ramBase) + uint64(regsAt)
 	pc := binary.LittleEndian.Uint64(regs[RegPC:])
 	rst := uintptr(unsafe.Pointer(&st.tlb[0]))
 	steps, event = 1, -1
@@ -1370,45 +1387,51 @@ func (e *Engine) Run(cpu, regsAt uint64, fresh bool) (steps uint64, event int) {
 
 run:
 	for {
-		// A branch to a tagged address leaves the code through its probe
-		// of the jump cache, which has no such address.
-		pc = untag(pc)
 		var entry uintptr
-		i := jcIndex(pc)
-		switch j := &st.jc[i]; pc {
-		case j.pc:
-			entry = uintptr(j.host)
-		case j.pc2:
-			entry = uintptr(j.host2)
-		default:
-			b, once := e.find(pc)
-			if b == nil || b.entry == 0 {
-				e.Stats.Why[0]++
-				if b != nil && b.steps > 1 {
-					steps = uint64(b.steps)
+		if !took {
+			// A branch to a tagged address leaves the code through its
+			// probe of the jump cache, which has no such address.
+			pc = untag(pc)
+			i := jcIndex(pc)
+			switch j := &st.jc[i]; pc {
+			case j.pc:
+				entry = uintptr(j.host)
+			case j.pc2:
+				entry = uintptr(j.host2)
+			default:
+				b, once := e.find(pc)
+				if b == nil || b.entry == 0 {
+					e.Stats.Why[0]++
+					if b != nil && b.steps > 1 {
+						steps = uint64(b.steps)
+					}
+					break run
 				}
-				break run
+				if !once {
+					e.jump(pc, b.entry)
+				} else {
+					// A loose page skips xput, but a call from it can
+					// still leave a return in the ring that Flush must
+					// discard.
+					e.markRan(pc >> 12)
+				}
+				entry = b.entry
 			}
-			if !once {
-				e.jump(pc, b.entry)
-			} else {
-				// A loose page skips xput, but a call from it can still
-				// leave a return in the ring that Flush must discard.
-				e.markRan(pc >> 12)
-			}
-			entry = b.entry
+			st.pre[slotPage] = pc &^ 0xfff
 		}
-		st.pre[slotPage] = pc &^ 0xfff
 		for {
-			st.pre[slotResume] = uint64(entry)
-			e.Stats.Enters++
-			if e.Timed {
-				t := time.Now()
-				enter(e.entry, rst)
-				inside += time.Since(t)
-			} else {
-				enter(e.entry, rst)
+			if !took {
+				st.pre[slotResume] = uint64(entry)
+				e.Stats.Enters++
+				if e.Timed {
+					t := time.Now()
+					enter(e.entry, rst)
+					inside += time.Since(t)
+				} else {
+					enter(e.entry, rst)
+				}
 			}
+			took = false
 			d := e.exits.at(st.pre[slotInfo])
 			if d.kind != xMiss {
 				switch pc = e.pcOf(d); d.kind {
@@ -1482,6 +1505,42 @@ run:
 	e.noteStep(pc)
 	return steps, -1
 }
+
+// Native is the engine's way in for the kernel's compiled code, for its
+// import of Run (kernel.Instance.SetNative): code runs translated code as
+// Run does, if the jump cache has the block at the guest's pc and nothing
+// else needs the host, and returns the kernel's event, with data in X8.
+// Anything else it leaves to Run, which is to be called next with the
+// same CPU and registers: Pending says whether it stopped at an exit that
+// Run is to take. code is zero where the engine has none: on an x86-64
+// host, and where the guest's memory is a copy or Run is timed.
+func (e *Engine) Native() (code, data uintptr) {
+	if e.native == 0 || e.Mirror != nil || e.Timed || e.shared && e.gate == nil {
+		return 0, 0
+	}
+	return e.native, uintptr(unsafe.Pointer(e))
+}
+
+// SetGate gives a CPU of several the lock that Native takes in machine code,
+// which is the one that Go takes around Run. Without one, the CPU's engine
+// has no Native.
+func (e *Engine) SetGate(g *host.Gate) { e.gate = g }
+
+// NativeClear is the engine's way in for the kernel's import that clears
+// the exclusive monitor, as Interpreter.ClearReservation does: the kernel
+// calls it before each return to user code. It takes no lock: on a CPU of
+// several, it is there without a gate (SetGate) too.
+func (e *Engine) NativeClear() (code, data uintptr) {
+	if e.native == 0 || e.Mirror != nil || e.Timed {
+		return 0, 0
+	}
+	return e.nativeClear, uintptr(unsafe.Pointer(e))
+}
+
+// Pending says whether translated code that the kernel's code ran stopped
+// at an exit that Run is to take, with the state as Run has it there: Run
+// is to be called, before anything else of the engine's.
+func (e *Engine) Pending() bool { return e.pending }
 
 // jump puts the block at pc, whose code is at entry, first in its set of the
 // jump cache.

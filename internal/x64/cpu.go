@@ -384,6 +384,30 @@ func (c *CPU) Timed(on, names bool) {
 }
 
 // Translated returns what the translator counted, or nil without one.
+// Native is the translator's way in for the kernel's compiled code, as
+// a64.Engine.Native is the other guest's: machine code that does what Run
+// does for a block that the jump cache has, as far as a SYSCALL that a
+// block leads to or the end of the budget, and leaves anything else to Run.
+// It takes the CPU and the registers as Run does, and data in X8. Both are
+// zero where there is none: on a host other than ARM64, before the first
+// x86-64 program has run (which maps the translator's memory), among
+// several CPUs, and while Run is timed.
+func (c *CPU) Native() (code, data uintptr) {
+	if c.eng == nil {
+		return 0, 0
+	}
+	return c.eng.native()
+}
+
+// SetGate gives a CPU of several the lock that Native takes in machine
+// code, which is the one that Go takes around Run. Without one, a CPU of
+// several has no Native.
+func (c *CPU) SetGate(g *host.Gate) {
+	if c.eng != nil {
+		c.eng.gate = g
+	}
+}
+
 func (c *CPU) Translated() *Stats {
 	if c.eng == nil {
 		return nil
@@ -427,6 +451,12 @@ func (c *CPU) Run(cpu, frame uint64) uint64 {
 	// is tried again.
 	var steps uint64
 	for c.event == running {
+		if c.eng != nil && c.eng.pending {
+			// The exit of translated code that the kernel's code ran
+			// before anything else (Native).
+			steps = c.eng.run(&left, pending)
+			continue
+		}
 		if pending != nil && *pending != 0 {
 			c.event = interrupt
 			break

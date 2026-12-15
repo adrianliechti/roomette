@@ -19,8 +19,9 @@ type machine struct {
 	t       testing.TB
 	ram     []byte
 	e       *Engine
-	next    uint64 // next free physical page
-	stepped int    // instructions that step ran in the engine's place
+	next    uint64       // next free physical page
+	stepped int          // instructions that step ran in the engine's place
+	ref     *Interpreter // for TestNative
 }
 
 const (

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/bits"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,10 @@ type reg int16
 const noReg reg = -1
 
 func (r reg) isF() bool { return r >= 32 }
+
+// inF says whether values of type t live in the floating-point registers:
+// floats, and vectors, for which those registers are 128 bits wide.
+func inF(t ValType) bool { return t == F32 || t == F64 || t == V128 }
 
 // A val is an entry of the operand stack at compile time.
 type val struct {
@@ -157,7 +162,9 @@ func (c *compiler) own(own int, last uint64) {
 	ft := c.ownType(own)
 	c.push(val{k: vConst, t: ft.Params[len(ft.Params)-1], bits: last})
 	c.args(ft)
+	c.keepAcross(false)
 	c.calls = append(c.calls, callFix{c.call(), stubOwn - own})
+	c.keepAcross(true)
 	c.result(ft)
 }
 
@@ -229,21 +236,29 @@ type compiler struct {
 	calls  []callFix
 
 	// The function being compiled.
-	fn     int
-	ft     *FuncType
-	body   []byte
-	pc     int
-	homes  []home
-	st     []val
-	labels []label
-	free   uint32 // scratch registers not in use, a bit each
-	freeF  uint32
-	base   int32 // bytes below the frame pointer for saved registers and locals
-	npin   int   // locals with a register
-	maxSt  int
-	maxOut int
-	dead   bool
-	weight []uint32
+	fn      int
+	ft      *FuncType
+	body    []byte
+	pc      int
+	homes   []home
+	st      []val
+	labels  []label
+	free    uint32 // scratch registers not in use, a bit each
+	freeF   uint32
+	base    int32 // bytes below the frame pointer for saved registers and locals
+	vec     bool  // the function has vectors: its slots are 16 bytes
+	leaf    bool  // the function calls nothing (pin)
+	slots   bool  // the code has used a slot of the operand stack
+	trace   bool  // ops is kept, for Disassemble
+	ops     []mark
+	npin    int    // locals with a register
+	saved   []reg  // the registers of locals that the function keeps for its caller
+	across  []int  // the locals in registers that a call takes, which keep them in their slots across it
+	scratch uint32 // the registers that alloc hands out: scratchMask, but for a leaf's locals
+	maxSt   int
+	maxOut  int
+	dead    bool
+	weight  []uint32
 	// What pin knows of each local while it reads the body (unread,
 	// written or read first), the locals first written in the blocks that
 	// are open, and where each block's begin.
@@ -252,6 +267,15 @@ type compiler struct {
 	marks   []int
 	err     error
 }
+
+// acrossCost is what a call costs a local in a register that calls take,
+// against a use of one in a slot, in halves: such a local has to be used
+// more than acrossCost/2 times as often as the function calls. The calls
+// store and load those registers in pairs, beside what they do anyway,
+// where a use of a slot is a load on the way of what follows: 1 (2/2) and
+// 1/2 measured about alike, 1 % faster than without (mem, switch, net,
+// rng), 2 a little less.
+var acrossCost uint64 = 2
 
 // zeroLocals has every local start as zero, whether or not the body may
 // read it first, as the compiler did before it looked. Tests set it.
@@ -292,6 +316,7 @@ const pieceBytes = 64 << 10
 // code is the same however many compile at a time.
 func (c *compiler) module() (st stubs, err error) {
 	m := c.m
+	c.natives = nativeSlots(m)
 	st = c.preamble(m.ImportedFuncs + ownCount)
 	c.starts = append(c.starts, st.imports[:m.ImportedFuncs]...)
 
@@ -325,8 +350,8 @@ func (c *compiler) module() (st stubs, err error) {
 				w.memMode = c.memMode
 				w.grow(p.size)
 				for fn := p.from; fn < p.to && w.err == nil; fn++ {
-					w.starts = append(w.starts, w.pos())
-					w.function(fn)
+					start := w.pos()
+					w.starts = append(w.starts, start+w.function(fn))
 				}
 				p.c = w
 			}
@@ -435,13 +460,13 @@ func (c *compiler) skip(op byte) {
 	switch {
 	case op == 0x02, op == 0x03, op == 0x04:
 		c.s64()
-	case op == 0x0c, op == 0x0d, op == 0x10, op >= 0x20 && op <= 0x24:
+	case op == 0x0c, op == 0x0d, op == 0x10, op == 0x12, op >= 0x20 && op <= 0x24:
 		c.u32()
 	case op == 0x0e:
 		for range c.u32() + 1 {
 			c.u32()
 		}
-	case op == 0x11:
+	case op == 0x11, op == 0x13:
 		c.u32()
 		c.u32()
 	case op >= 0x28 && op <= 0x3e:
@@ -469,6 +494,8 @@ func (c *compiler) skip(op byte) {
 		default:
 			c.fail("unsupported instruction")
 		}
+	case op == 0xfd:
+		c.skipVector()
 	case op == 0xfe:
 		if sub := c.u32(); sub == 3 {
 			c.pc++
@@ -482,7 +509,7 @@ func (c *compiler) skip(op byte) {
 // Registers.
 
 func (c *compiler) alloc(t ValType) reg {
-	if t == F32 || t == F64 {
+	if inF(t) {
 		if c.freeF == 0 {
 			c.spillOne(true)
 		}
@@ -504,11 +531,23 @@ func (c *compiler) release(r reg) {
 	case r.isF():
 		c.freeF |= 1 << (r - 32) & fscratchMask
 	case r >= 0:
-		c.free |= 1 << r & scratchMask
+		c.free |= 1 << r & c.scratch
 	}
 }
 
-func (c *compiler) slotOff(p int) int32 { return -(c.base + 8*int32(p+1)) }
+// slotOff is where the value at position p of the operand stack goes in the
+// frame. A slot is 8 bytes, or 16 in a function with vectors (wide).
+func (c *compiler) slotOff(p int) int32 {
+	c.slots = true
+	return -(c.base + c.slotSize()*int32(p+1))
+}
+
+func (c *compiler) slotSize() int32 {
+	if c.vec {
+		return 16
+	}
+	return 8
+}
 
 // spillOne writes the deepest value that is in a register to its slot.
 func (c *compiler) spillOne(float bool) {
@@ -524,7 +563,7 @@ func (c *compiler) spillOne(float bool) {
 	if float {
 		c.freeF = fscratchMask
 	} else {
-		c.free = scratchMask
+		c.free = c.scratch
 	}
 }
 
@@ -555,7 +594,7 @@ func (c *compiler) localReg(i uint32, t ValType) reg {
 		return h.r
 	}
 	r := tmpReg
-	if t == F32 || t == F64 {
+	if inF(t) {
 		r = tmpF
 	}
 	c.loadSlot(r, h.off, h.t)
@@ -669,7 +708,7 @@ type dest struct {
 // dst chooses the register for a result of type t. An operand's register
 // that the caller owns is taken before a new one.
 func (c *compiler) dst(t ValType, x reg, ox bool, y reg, oy bool) dest {
-	if c.pc < len(c.body) && (c.body[c.pc] == 0x21 || c.body[c.pc] == 0x22) && t != F32 && t != F64 {
+	if c.pc < len(c.body) && (c.body[c.pc] == 0x21 || c.body[c.pc] == 0x22) && !inF(t) {
 		save := c.pc
 		tee := c.body[c.pc] == 0x22
 		c.pc++
@@ -681,9 +720,9 @@ func (c *compiler) dst(t ValType, x reg, ox bool, y reg, oy bool) dest {
 		c.pc = save
 	}
 	switch {
-	case ox && x.isF() == (t == F32 || t == F64):
+	case ox && x.isF() == inF(t):
 		return dest{r: x, set: -1}
-	case oy && y.isF() == (t == F32 || t == F64):
+	case oy && y.isF() == inF(t):
 		return dest{r: y, set: -1}
 	}
 	return dest{r: c.alloc(t), set: -1}
@@ -713,11 +752,11 @@ func (c *compiler) done(d dest, t ValType, x reg, ox bool, y reg, oy bool) {
 func (c *compiler) kill() {
 	c.dead = true
 	c.st = c.st[:c.labels[len(c.labels)-1].height]
-	c.free, c.freeF = scratchMask, fscratchMask
+	c.free, c.freeF = c.scratch, fscratchMask
 }
 
 func resultReg(t ValType) reg {
-	if t == F32 || t == F64 {
+	if inF(t) {
 		return fresultReg
 	}
 	return iresultReg
@@ -784,7 +823,7 @@ func (c *compiler) end() {
 		return
 	}
 	c.st = c.st[:l.height]
-	c.free, c.freeF = scratchMask, fscratchMask
+	c.free, c.freeF = c.scratch, fscratchMask
 	c.labels = c.labels[:len(c.labels)-1]
 	for _, f := range l.fixes {
 		c.bind(f, c.pos())
@@ -813,6 +852,8 @@ func (c *compiler) blockType() ValType {
 		return F32
 	case -4:
 		return F64
+	case -5:
+		return V128
 	}
 	c.fail("block with a type of its own")
 	return 0
@@ -834,6 +875,10 @@ func (c *compiler) test() cond {
 // args moves the n values on top of the stack to where a callee of type ft
 // expects its parameters, and everything below them to the frame.
 func (c *compiler) args(ft *FuncType) {
+	if slices.Contains(ft.Params, V128) || slices.Contains(ft.Results, V128) {
+		c.fail("a call with a vector parameter or result")
+		return
+	}
 	n := len(ft.Params)
 	if len(c.st)-c.labels[len(c.labels)-1].height < n {
 		c.fail("operand stack underflow")
@@ -930,7 +975,43 @@ func (c *compiler) args(ft *FuncType) {
 		}
 	}
 	c.st = c.st[:first]
-	c.free, c.freeF = scratchMask, fscratchMask
+	c.free, c.freeF = c.scratch, fscratchMask
+}
+
+// A tail call (return_call, return_call_indirect) takes the caller's frame
+// away and jumps to the callee, which returns to the caller's caller: a
+// chain of them does not grow the stack. One whose callee takes arguments
+// on the stack, which would go where the caller's own may still be read, is
+// a call and a return instead.
+
+// tailable says whether a function of type ft may end this one, as a tail
+// call has it: both return the same.
+func (c *compiler) tailable(ft *FuncType) bool {
+	if !slices.Equal(ft.Results, c.ft.Results) {
+		c.fail("tail call of a function that returns something else")
+		return false
+	}
+	return true
+}
+
+// stacked says whether a call of type ft passes some of its arguments on the
+// stack.
+func stacked(ft *FuncType) bool {
+	ints, floats := 0, 0
+	for _, t := range ft.Params {
+		if t == F32 || t == F64 {
+			floats++
+		} else {
+			ints++
+		}
+	}
+	return ints > len(argRegs) || floats > len(fargRegs)
+}
+
+// returnNow returns from the function with what is on top of the stack.
+func (c *compiler) returnNow() {
+	c.branch(uint32(len(c.labels)-1), always)
+	c.kill()
 }
 
 // result pushes what a call of type ft returned.
@@ -993,10 +1074,31 @@ func (c *compiler) pin(code *Code) {
 	c.body, c.pc = code.Body, 0
 	var loops [64]bool
 	depth, inLoops := 0, uint(0)
+	c.vec = slices.Contains(code.Locals, V128)
+	calls := false     // the function calls: it is no leaf
+	callW := uint32(0) // the calls that return, weighed as the uses of locals are
 	for c.pc < len(c.body) && c.err == nil {
 		op := c.body[c.pc]
 		c.pc++
 		switch op {
+		case 0xfd:
+			c.vec = true
+		case 0x10, 0x11, 0x12, 0x13:
+			calls = true
+			if op <= 0x11 {
+				callW += 1 << min(3*inLoops, 12)
+			}
+		case 0xfc, 0xfe:
+			// memory.init and data.drop, and the atomic notify and
+			// waits, call the runtime's functions. memory.copy and
+			// memory.fill call stubs that keep leafRegs.
+			save := c.pc
+			sub := c.u32()
+			if op == 0xfc && (sub == 8 || sub == 9) || op == 0xfe && sub <= 2 {
+				calls = true
+				callW += 1 << min(3*inLoops, 12)
+			}
+			c.pc = save
 		case 0x02, 0x03, 0x04:
 			if depth < len(loops) {
 				loops[depth] = op == 0x03
@@ -1055,19 +1157,60 @@ func (c *compiler) pin(code *Code) {
 		}
 	}
 	sort.Slice(cands, func(a, b int) bool { return cands[a].w > cands[b].w })
-	cands = cands[:min(len(cands), len(pinRegs))]
+	// A leaf, which calls nothing that would take them, has its first
+	// locals in scratch registers, which it need not keep for its caller;
+	// alloc has the others.
+	c.leaf = !calls
+	pins := pinRegs
+	if !calls {
+		pins = append(leafRegs[:len(leafRegs):len(leafRegs)], pinRegs...)
+		// Not one that a parameter arrives in: the parameters move to
+		// their homes one after the other.
+		ints := 0
+		for _, t := range c.ft.Params {
+			if t != F32 && t != F64 {
+				ints++
+			}
+		}
+		for _, r := range leafMore {
+			if !slices.Contains(argRegs[:min(ints, len(argRegs))], r) {
+				pins = append(pins, r)
+			}
+		}
+	} else {
+		// A function that calls has its first locals in pinRegs, and the
+		// ones after them in leafRegs if they are used often enough, as
+		// often as it calls (acrossCost): a call stores those registers to
+		// their slots, and loads them back after it (keepAcross).
+		more := 0
+		for k := len(pinRegs); k < len(cands) && more < len(leafRegs) && 2*uint64(cands[k].w) > uint64(callW)*acrossCost; k++ {
+			more++
+		}
+		pins = append(pinRegs[:len(pinRegs):len(pinRegs)], leafRegs[:more]...)
+	}
+	cands = cands[:min(len(cands), len(pins))]
+	c.scratch = scratchMask
+	c.saved = c.saved[:0]
+	for _, r := range pins[:len(cands)] {
+		if slices.Contains(pinRegs, r) {
+			c.saved = append(c.saved, r)
+		} else {
+			c.scratch &^= 1 << r
+		}
+	}
 
 	c.homes = c.homes[:0]
 	for i := range n {
 		c.homes = append(c.homes, home{t: typeOf(i), r: noReg, zero: init[i] == initRead})
 	}
 	for k, cd := range cands {
-		c.homes[cd.i].r = pinRegs[k]
+		c.homes[cd.i].r = pins[k]
 	}
 	// The frame: the saved registers, then the locals without one. A
 	// parameter that arrived on the stack stays where it is.
 	c.npin = len(cands)
-	c.base = 8 * int32(len(cands))
+	c.base = 8 * int32(len(c.saved))
+	c.across = c.across[:0]
 	ints, floats, onStack := 0, 0, 0
 	for i := range n {
 		h := &c.homes[i]
@@ -1088,32 +1231,77 @@ func (c *compiler) pin(code *Code) {
 			if stacked {
 				onStack++
 			}
+			if calls && !slices.Contains(pinRegs, h.r) {
+				c.across = append(c.across, i)
+			}
 		case stacked:
 			h.off = int32(16 + 8*onStack)
 			onStack++
+		case h.t == V128:
+			c.base += 16
+			h.off = -c.base
 		default:
 			c.base += 8
 			h.off = -c.base
 		}
 	}
+	// A call takes the registers of these: they have slots too, next to
+	// each other, which the call stores them to in pairs (keepAcross).
+	for _, i := range c.across {
+		c.base += 8
+		c.homes[i].off = -c.base
+	}
 }
 
-// function compiles function fn, which the module defines.
-func (c *compiler) function(fn int) {
+// keepAcross stores the registers of the locals that a call takes to their
+// slots, before the call, or loads them back after it.
+func (c *compiler) keepAcross(load bool) {
+	for k := 0; k < len(c.across); k++ {
+		h := c.homes[c.across[k]]
+		if k+1 < len(c.across) {
+			if h2 := c.homes[c.across[k+1]]; h2.off == h.off-8 && c.pairSlots(load, h2.r, h.r, h2.off) {
+				k++
+				continue
+			}
+		}
+		if load {
+			c.loadSlot(h.r, h.off, h.t)
+		} else {
+			c.storeSlot(h.r, h.off, h.t)
+		}
+	}
+}
+
+// function compiles function fn, which the module defines, and returns
+// where its callers enter it, in units of pos from where its code begins:
+// past the prologue, for a function that needs no frame.
+func (c *compiler) function(fn int) (entry int) {
+	start := c.pos()
 	code := &c.m.Codes[fn-c.m.ImportedFuncs]
 	c.fn, c.ft = fn, &c.m.Types[c.m.Funcs[fn]]
 	if len(c.ft.Results) > 1 {
 		c.fail("more than one result")
 		return
 	}
+	if slices.Contains(c.ft.Params, V128) || slices.Contains(c.ft.Results, V128) {
+		c.fail("a vector parameter or result")
+		return
+	}
 	c.pin(code)
+	if c.vec {
+		if p := c.vectorProblem(); p != "" {
+			c.fail("vectors on %s", p)
+		}
+	}
 	if c.err != nil {
 		return
 	}
 	c.body, c.pc = code.Body, 0
 	c.st, c.labels = c.st[:0], c.labels[:0]
-	c.free, c.freeF = scratchMask, fscratchMask
-	c.maxSt, c.maxOut, c.dead = 0, 0, false
+	c.free, c.freeF = c.scratch, fscratchMask
+	c.maxSt, c.maxOut, c.dead, c.slots = 0, 0, false, false
+	calls := len(c.calls)
+	_, hooked := c.hooks[fn]
 	if hook, ok := c.hooks[fn]; ok {
 		if _, _, ok := hookArg(hook, c.ft); hook.AtLeast != 0 && !ok {
 			c.fail("a hook with a condition on what is no integer parameter in a register")
@@ -1121,8 +1309,9 @@ func (c *compiler) function(fn int) {
 		}
 		c.hook(hook, c.ft)
 	}
-	saved := pinRegs[:c.npin]
+	saved := c.saved
 	frame := c.enter(saved)
+	body := c.pos()
 	// The parameters go home, the other locals start as zero.
 	ints, floats, onStack := 0, 0, 0
 	for i := range c.homes {
@@ -1133,6 +1322,9 @@ func (c *compiler) function(fn int) {
 			case !h.zero && !zeroLocals:
 			case h.r != noReg:
 				c.movImm(h.r, 0)
+			case h.t == V128:
+				c.zeroSlot(h.off)
+				c.zeroSlot(h.off + 8)
 			default:
 				c.zeroSlot(h.off)
 			}
@@ -1187,9 +1379,24 @@ func (c *compiler) function(fn int) {
 			}
 			continue
 		}
+		if c.trace {
+			c.ops = append(c.ops, mark{c.pc - 1, c.pos()})
+		}
 		c.instruction(op)
 	}
-	c.leave(frame, saved, c.base+8*int32(c.maxSt+c.maxOut))
+	if c.trace {
+		c.ops = append(c.ops, mark{-1, c.pos()})
+	}
+	// A leaf that keeps nothing for its caller and has nothing in its
+	// frame (no local, no slot, no parameter on the stack, no call, not
+	// even of a stub, which takes the link register) needs no frame:
+	// its callers enter it past the prologue, and it returns as it is.
+	if c.leaf && !hooked && len(saved) == 0 && c.base == 0 && !c.slots && c.maxOut == 0 && onStack == 0 && len(c.calls) == calls {
+		c.ret()
+		return body - start
+	}
+	c.leave(frame, saved, c.base+c.slotSize()*int32(c.maxSt)+8*int32(c.maxOut))
+	return 0
 }
 
 // otherwise is the else of an if.
@@ -1210,7 +1417,7 @@ func (c *compiler) otherwise() {
 	l.elseAt, l.kind = -1, lElse
 	c.dead = false
 	c.st = c.st[:l.height]
-	c.free, c.freeF = scratchMask, fscratchMask
+	c.free, c.freeF = c.scratch, fscratchMask
 }
 
 // instruction compiles one instruction that can be reached.
@@ -1284,19 +1491,38 @@ func (c *compiler) instruction(op byte) {
 		}
 		c.kill()
 	case op == 0x0f: // return
-		c.branch(uint32(len(c.labels)-1), always)
-		c.kill()
-	case op == 0x10: // call
+		c.returnNow()
+	case op == 0x10, op == 0x12: // call, return_call
+		tail := op == 0x12
 		fn := int(c.u32())
 		if fn >= len(c.m.Funcs) {
 			c.fail("call of an unknown function")
 			return
 		}
 		ft := &c.m.Types[c.m.Funcs[fn]]
+		if tail && !c.tailable(ft) {
+			return
+		}
 		c.args(ft)
+		if tail && !stacked(ft) {
+			c.unwind(c.saved)
+			c.calls = append(c.calls, callFix{c.jump(), fn})
+			c.kill()
+			return
+		}
+		if !tail {
+			c.keepAcross(false)
+		}
 		c.calls = append(c.calls, callFix{c.call(), fn})
+		if !tail {
+			c.keepAcross(true)
+		}
 		c.result(ft)
-	case op == 0x11: // call_indirect
+		if tail {
+			c.returnNow()
+		}
+	case op == 0x11, op == 0x13: // call_indirect, return_call_indirect
+		tail := op == 0x13
 		ti := c.u32()
 		if c.u32() != 0 || int(ti) >= len(c.m.Types) {
 			c.fail("indirect call through another table, or of an unknown type")
@@ -1308,6 +1534,9 @@ func (c *compiler) instruction(op byte) {
 			return
 		}
 		ft := &c.m.Types[ti]
+		if tail && !c.tailable(ft) {
+			return
+		}
 		x, ox := c.popReg()
 		// The slot of the index keeps the address while the arguments move.
 		at := c.slotOff(len(c.st))
@@ -1317,8 +1546,22 @@ func (c *compiler) instruction(op byte) {
 			c.release(x)
 		}
 		c.args(ft)
+		if tail && !stacked(ft) {
+			c.jumpSlot(at, c.saved)
+			c.kill()
+			return
+		}
+		if !tail {
+			c.keepAcross(false)
+		}
 		c.callSlot(at)
+		if !tail {
+			c.keepAcross(true)
+		}
 		c.result(ft)
+		if tail {
+			c.returnNow()
+		}
 	case op == 0x1a: // drop
 		if v := c.pop(); v.k == vReg {
 			c.release(v.r)
@@ -1329,7 +1572,11 @@ func (c *compiler) instruction(op byte) {
 		t := c.top().t
 		x, ox := c.popReg()
 		d := c.dst(t, x, ox, y, oy)
-		c.sel(d.r, cnd, x, y, t)
+		if t == V128 {
+			c.vsel(d.r, cnd, x, y)
+		} else {
+			c.sel(d.r, cnd, x, y, t)
+		}
 		if oc {
 			c.release(cnd)
 		}
@@ -1363,7 +1610,7 @@ func (c *compiler) instruction(op byte) {
 			c.storeSlot(v.r, h.off, h.t)
 		default:
 			r := tmpReg
-			if h.t == F32 || h.t == F64 {
+			if inF(h.t) {
 				r = tmpF
 			}
 			c.into(r, v, len(c.st))
@@ -1558,6 +1805,8 @@ func (c *compiler) instruction(op byte) {
 		default:
 			c.fail("unsupported instruction fc %d", sub)
 		}
+	case op == 0xfd:
+		c.vector(c.u32())
 	case op == 0xfe:
 		c.atomic(c.u32())
 	default:

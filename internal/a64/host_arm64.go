@@ -230,12 +230,32 @@ func (e *Code) emitStubs() {
 	a.movConst(rT0, 0)
 	a.b(exit)
 
+	native := a.pos()
+	emitNative(&a)
+	clear := a.pos()
+	emitClear(&a)
+
 	e.entry = e.install(a.w)
 	e.exitCommon = e.entry + 4*uintptr(exit)
 	e.stackLoad = e.entry + 4*uintptr(stackLoad)
 	e.stackStore = e.entry + 4*uintptr(stackStore)
 	e.landing = e.entry + 4*uintptr(landing)
+	e.native = e.entry + 4*uintptr(native)
+	e.nativeClear = e.entry + 4*uintptr(clear)
 	e.stubs = e.pos
+	if host.PerfMap {
+		end := e.entry + 4*uintptr(len(a.w))
+		host.NameCodes(func(add func(uintptr, int, string)) {
+			// The engine's own code, in the order it has it.
+			add(e.entry, int(e.exitCommon-e.entry), "arm64:engine entry")
+			add(e.exitCommon, int(e.stackStore-e.exitCommon), "arm64:engine exit")
+			add(e.stackStore, int(e.stackLoad-e.stackStore), "arm64:engine stack store")
+			add(e.stackLoad, int(e.landing-e.stackLoad), "arm64:engine stack load")
+			add(e.landing, int(e.native-e.landing), "arm64:engine landing")
+			add(e.native, int(e.nativeClear-e.native), "arm64:engine native entry")
+			add(e.nativeClear, int(end-e.nativeClear), "arm64:engine native clear")
+		})
+	}
 }
 
 // reg reads a guest register while translated code is not running.

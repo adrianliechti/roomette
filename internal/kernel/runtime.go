@@ -8,6 +8,7 @@ import (
 	"math"
 	"runtime"
 	"sort"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -198,7 +199,7 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	}
 	inst.resume, inst.task = base+uintptr(st.resume*unit), base+uintptr(st.task*unit)
 	if host.PerfMap {
-		inst.nameCode(base, base+uintptr(len(code)))
+		inst.nameCode(base, base+uintptr(len(code)), &st, unit)
 	}
 	if len(c.starts) > m.ImportedFuncs {
 		// The functions' code, after the stubs, to its end: a fault of a
@@ -206,7 +207,7 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 		inst.unwatch = host.WatchFaults(base+uintptr(c.starts[m.ImportedFuncs]*unit), base+uintptr(len(code)), base+uintptr(st.fault*unit))
 	}
 
-	inst.ctx = make([]uint64, ctxGlobals+len(m.Globals))
+	inst.ctx = make([]uint64, ctxGlobals+len(m.Globals)+2*m.ImportedFuncs)
 	inst.ctx[ctxMem] = uint64(uintptr(unsafe.Pointer(unsafe.SliceData(o.Memory))))
 	inst.ctx[ctxMemBytes] = uint64(len(o.Memory))
 	inst.ctx[ctxMemPages] = uint64(len(o.Memory) / pageSize)
@@ -254,12 +255,46 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 
 // nameCode names the code from base to end in the host's perf map: the
 // stubs and each function.
-func (inst *Instance) nameCode(base, end uintptr) {
+func (inst *Instance) nameCode(base, end uintptr, st *stubs, unit int) {
 	m := inst.Module
 	own := inst.starts[m.ImportedFuncs:]
 	host.NameCodes(func(add func(uintptr, int, string)) {
 		if len(own) > 0 {
-			add(base, int(own[0]-base), "kernel:stubs")
+			// The stubs, each up to the next: those of the imports, the
+			// runtime's own after the module's, by what they call.
+			stubs := []struct {
+				at   int
+				name string
+			}{{0, "exit to the host"}, {st.resume, "resume"}, {st.ask, "ask the host"}, {st.fault, "fault"},
+				{st.task, "task"}, {st.copy, "memory.copy"}, {st.fill, "memory.fill"}}
+			funcs := 0
+			for _, im := range m.Imports {
+				if im.Kind == KindFunc && funcs < len(st.imports) {
+					stubs = append(stubs, struct {
+						at   int
+						name string
+					}{st.imports[funcs], "import " + im.Name})
+					funcs++
+				}
+			}
+			for i, name := range [...]string{"notify", "wait32", "wait64", "memory.init", "data.drop"} {
+				if funcs+i < len(st.imports) {
+					stubs = append(stubs, struct {
+						at   int
+						name string
+					}{st.imports[funcs+i], "runtime " + name})
+				}
+			}
+			sort.Slice(stubs, func(i, j int) bool { return stubs[i].at < stubs[j].at })
+			for i, s := range stubs {
+				next := own[0]
+				if i+1 < len(stubs) {
+					next = base + uintptr(stubs[i+1].at*unit)
+				}
+				if start := base + uintptr(s.at*unit); start < next {
+					add(start, int(next-start), "kernel:stub "+s.name)
+				}
+			}
 		}
 		for i, start := range own {
 			next := end
@@ -342,6 +377,39 @@ func (inst *Instance) Global(name string) (uint64, bool) {
 		return 0, false
 	}
 	return inst.ctx[ctxGlobals+int(e.Index)], true
+}
+
+// SetNative has the compiled code call native code for the imported
+// function module.name before it asks the host, and returns whether it
+// will: the code gets the arguments in X0 to X7 and data in X8, may change
+// X0 to X17 and the vector registers, keeps the other registers and the
+// stack pointer, and returns the result in X0 and zero in X1, or anything
+// else in X1 for the host to be asked as without it. It runs on the stack
+// of the task that calls, which has room for a few hundred bytes. A code
+// of zero has the host asked again. Another goroutine may call SetNative
+// while the instance runs; the code sees the change at its next call.
+func (inst *Instance) SetNative(module, name string, code, data uintptr) bool {
+	slots := nativeSlots(inst.Module)
+	i := 0
+	for _, im := range inst.Module.Imports {
+		if im.Kind != KindFunc {
+			continue
+		}
+		if im.Module == module && im.Name == name {
+			if slots[i] < 0 {
+				return false
+			}
+			if code == 0 {
+				atomic.StoreUint64(&inst.ctx[slots[i]], 0)
+				return true
+			}
+			atomic.StoreUint64(&inst.ctx[slots[i]+1], uint64(data))
+			atomic.StoreUint64(&inst.ctx[slots[i]], uint64(code))
+			return true
+		}
+		i++
+	}
+	return false
 }
 
 // NewTask makes a task.

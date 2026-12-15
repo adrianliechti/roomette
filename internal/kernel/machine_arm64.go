@@ -40,7 +40,14 @@ const (
 )
 
 var (
-	pinRegs  = []reg{19, 20, 21, 22, 23, 24, 25}
+	pinRegs = []reg{19, 20, 21, 22, 23, 24, 25}
+	// leafRegs are scratch registers that a function that calls nothing
+	// may have its locals in instead.
+	leafRegs = []reg{8, 9, 10, 11, 12, 13, 14, 15}
+	// leafMore are those that a leaf takes after leafRegs and pinRegs,
+	// for more locals still: what the code has left for its operands are
+	// four, and the temporaries.
+	leafMore = []reg{4, 5, 6, 7}
 	argRegs  = []reg{0, 1, 2, 3, 4, 5, 6, 7}
 	fargRegs = []reg{32, 33, 34, 35, 36, 37, 38, 39}
 )
@@ -81,7 +88,14 @@ type machine struct {
 	// Where the code branches to trapAt and calls hookAt: linkStubs
 	// writes how far those are, once the code is where it stays (join).
 	traps, hooks []int
+	// natives is where in the context each imported function has its
+	// native code, if it may have some (nativeSlots).
+	natives []int32
 }
+
+// nativeImports says that an import's stub calls its native code if the
+// host gave it some (Instance.SetNative).
+const nativeImports = true
 
 // grow makes room for the code of n bytes of function bodies. The room is
 // memory that nothing has written to: the code is the first to touch it.
@@ -129,7 +143,7 @@ func (m *machine) movRR(d, s reg) {
 	switch {
 	case d == s:
 	case d.isF() && s.isF():
-		m.emit(0x1e604000 | f(s)<<5 | f(d)) // fmov d, d
+		m.orrV(d, s) // the whole register: it may hold a vector
 	case d.isF():
 		m.emit(0x9e670000 | uint32(s)<<5 | f(d)) // fmov d, x
 	case s.isF():
@@ -203,9 +217,22 @@ func (m *machine) frame(load bool, r reg, off int32) {
 	}
 }
 
-func (m *machine) loadSlot(d reg, off int32, _ ValType)  { m.frame(true, d, off) }
-func (m *machine) storeSlot(s reg, off int32, _ ValType) { m.frame(false, s, off) }
-func (m *machine) zeroSlot(off int32)                    { m.frame(false, 31, off) }
+func (m *machine) loadSlot(d reg, off int32, t ValType) {
+	if t == V128 {
+		m.frameQ(true, d, off)
+	} else {
+		m.frame(true, d, off)
+	}
+}
+
+func (m *machine) storeSlot(s reg, off int32, t ValType) {
+	if t == V128 {
+		m.frameQ(false, s, off)
+	} else {
+		m.frame(false, s, off)
+	}
+}
+func (m *machine) zeroSlot(off int32) { m.frame(false, 31, off) }
 
 // storeOut writes an argument that is passed on the stack.
 func (m *machine) storeOut(r reg, off int32, _ ValType) {
@@ -674,20 +701,45 @@ func (m *machine) enter(saved []reg) int {
 	m.ctx(true, tmpReg, ctxLimit, I64)
 	m.emit(0xeb3063ff) // cmp sp, x16
 	m.trapIf(ccLO, trapStack)
-	for i, r := range saved {
-		m.frame(false, r, -8*int32(i+1))
-	}
+	m.keep(false, saved)
 	return at
 }
+
+// keep stores the registers that the function keeps for its caller below
+// the frame pointer, or loads them back: two at a time.
+func (m *machine) keep(load bool, saved []reg) {
+	i := 0
+	for ; i+1 < len(saved); i += 2 {
+		m.emit(stp(load, false, saved[i+1], saved[i], 29, -8*int32(i+2)))
+	}
+	if i < len(saved) {
+		m.frame(load, saved[i], -8*int32(i+1))
+	}
+}
+
+// pairSlots stores the registers lo and hi to the slots at off and off+8
+// from the frame pointer, or loads them, at once if it can.
+func (m *machine) pairSlots(load bool, lo, hi reg, off int32) bool {
+	if lo.isF() || hi.isF() || off < -512 || off > 504 || off%8 != 0 {
+		return false
+	}
+	m.emit(stp(load, false, lo, hi, 29, off))
+	return true
+}
+
+// ret is the end of a function that has no frame.
+func (m *machine) ret() { m.emit(0xd65f03c0) }
 
 // leave writes the frame size and emits the end of the function.
 func (m *machine) leave(at int, saved []reg, size int32) {
 	size = (size + 15) &^ 15
 	m.w[at] |= uint32(size) & 0xfff << 10
-	m.w[at+1] |= uint32(size) >> 12 << 10
-	for i, r := range saved {
-		m.frame(true, r, -8*int32(i+1))
+	if size>>12 == 0 {
+		m.w[at+1] = 0xd503201f // nop
+	} else {
+		m.w[at+1] |= uint32(size) >> 12 << 10
 	}
+	m.keep(true, saved)
 	m.epilogue()
 }
 
@@ -695,6 +747,26 @@ func (m *machine) epilogue() {
 	m.emit(0x910003bf) // mov sp, x29
 	m.emit(0xa8c17bfd) // ldp x29, x30, [sp], #16
 	m.emit(0xd65f03c0) // ret
+}
+
+// unwind takes the function's frame away as leave does, but for the ret:
+// what comes next goes on in another function, which returns to this one's
+// caller (a tail call).
+func (m *machine) unwind(saved []reg) {
+	m.keep(true, saved)
+	m.emit(0x910003bf) // mov sp, x29
+	m.emit(0xa8c17bfd) // ldp x29, x30, [sp], #16
+}
+
+// jump emits the branch of a tail call, which link makes go to its target.
+func (m *machine) jump() int { m.emit(0x14000000); return m.pos() - 1 }
+
+// jumpSlot is the tail call of the function whose address is in the frame
+// at off (indirect).
+func (m *machine) jumpSlot(off int32, saved []reg) {
+	m.frame(true, tmpReg, off)
+	m.unwind(saved)
+	m.emit(0xd61f0200) // br x16
 }
 
 // hook emits the question to the host that comes before a function.
@@ -737,6 +809,37 @@ func (m *machine) hook(h Hook, ft *FuncType) {
 	}
 }
 
+// native calls the native code of an import, whose two words are at index
+// slot of the context, if the host gave it some (Instance.SetNative), and
+// goes on to the host if not, or if the code says so. The code gets the
+// arguments in X0 to X7 and its second word in X8; it may change X0 to X17
+// and the vector registers, keeps the others and the stack pointer, and
+// returns the result in X0 and in X1 zero, or not zero for the host to be
+// asked instead. The stub keeps the arguments on the stack for that, with
+// a frame of its own for the frame pointers' chain.
+func (m *machine) native(slot int32) {
+	m.ctx(true, tmpReg, slot, I64)
+	skip := m.pos()
+	m.emit(0xb4000000 | uint32(tmpReg)) // cbz x16, the host
+	m.ctx(true, 8, slot+1, I64)
+	m.emit(0xa9bb7bfd) // stp x29, x30, [sp, #-80]!
+	m.emit(0x910003fd) // mov x29, sp
+	for k := int32(0); k < 8; k += 2 {
+		m.emit(stp(false, false, reg(k), reg(k+1), 31, 16+8*k))
+	}
+	m.emit(0xd63f0000 | uint32(tmpReg)<<5) // blr x16
+	back := m.pos()
+	m.emit(0xb5000001) // cbnz x1, back
+	m.emit(0xa8c57bfd) // ldp x29, x30, [sp], #80
+	m.emit(0xd65f03c0) // ret
+	m.w[back] |= uint32(m.pos()-back) << 5
+	for k := int32(0); k < 8; k += 2 {
+		m.emit(stp(true, false, reg(k), reg(k+1), 31, 16+8*k))
+	}
+	m.emit(0xa8c57bfd) // ldp x29, x30, [sp], #80
+	m.w[skip] |= uint32(m.pos()-skip) << 5
+}
+
 // The routines that compiled code and the host share.
 
 func stp(load bool, float bool, r1, r2, base reg, off int32) uint32 {
@@ -761,6 +864,7 @@ var copyForward bool
 // stubs says where each of them begins.
 type stubs struct {
 	resume  int   // the host enters here
+	ask     int   // the code asks the host (an import, a hook or a trap)
 	task    int   // a new task starts here
 	copy    int   // memory.copy
 	fill    int   // memory.fill
@@ -808,6 +912,7 @@ func (m *machine) preamble(imports int) (s stubs) {
 	// The host is asked with the arguments in the context: X16 says which
 	// import or hook, X17 which of the two.
 	ask := m.pos()
+	s.ask = ask
 	for i := int32(0); i < 8; i += 2 {
 		m.emit(stp(false, false, reg(i), reg(i+1), rCtx, 8*(ctxArgs+i)))
 		m.emit(stp(false, true, reg(32+i), reg(33+i), rCtx, 8*(ctxArgs+8+i)))
@@ -823,6 +928,9 @@ func (m *machine) preamble(imports int) (s stubs) {
 	m.emit(0x14000000 | uint32(ask-m.pos())&0x3ffffff)
 	for i := range imports {
 		s.imports = append(s.imports, m.pos())
+		if i < len(m.natives) && m.natives[i] >= 0 {
+			m.native(m.natives[i])
+		}
 		m.emit(0xd2800010 | uint32(i)<<5) // mov x16, #i
 		m.emit(0x14000000 | uint32(importAt-m.pos())&0x3ffffff)
 	}

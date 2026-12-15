@@ -1467,7 +1467,7 @@ func (t *translator) body(insts []tinst, from int, mem []byte, joined bool) (end
 			// after it that ahead counts.
 			var steps int
 			steps, end = e.ahead(mem, next)
-			t.exit(exitDesc{kind: xStep, pc: int64(next), k: t.n, steps: steps})
+			t.exit(exitDesc{kind: xStep, pc: int64(next), k: t.n, steps: steps, syscall: isSyscall(mem, next)})
 		} else if _, ok := e.decodeOne(mem[min(next, 1<<12):], next); !ok && next < 1<<12 {
 			// One that the next page has the end of.
 			end = 1 << 12

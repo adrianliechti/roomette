@@ -7,6 +7,8 @@ type Stats struct {
 	Blocks, Insts, Bytes uint64 // translated
 	Untranslated         uint64 // blocks whose first instruction is the interpreter's
 	Enters               uint64
+	Syscalls             uint64 // SYSCALLs that the engine ran, at a block's exit (exitDesc.syscall)
+	Native               uint64 // runs of the kernel's compiled code's that needed no Go (CPU.Native)
 	Misses, Fills        uint64
 	Links, Unlinks       uint64
 	Resets, Drops        uint64

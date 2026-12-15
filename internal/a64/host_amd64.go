@@ -81,6 +81,10 @@ func (e *Code) emitStubs() {
 	e.entry = e.install(a.b)
 	e.exitCommon = e.entry + uintptr(exit)
 	e.stubs = e.pos
+	if host.PerfMap {
+		host.NameCode(e.entry, exit, "arm64:engine entry")
+		host.NameCode(e.exitCommon, len(a.b)-exit, "arm64:engine exit")
+	}
 }
 
 // pinHome is where struct kw_regs has a guest register that translated code

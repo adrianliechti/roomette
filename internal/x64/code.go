@@ -62,6 +62,9 @@ type Code struct {
 	// calls has none for it, through exit 0 (xJump), with the guest's
 	// address in hA (translator.guestRet).
 	landing uintptr
+	// An AArch64 host: the way in for the kernel's compiled code
+	// (CPU.Native).
+	native uintptr
 
 	// An x86-64 host where faults of translated code can be handled: the
 	// budget is in the host's stack pointer, a fault of the look at the

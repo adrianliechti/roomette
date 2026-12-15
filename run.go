@@ -203,9 +203,23 @@ const idleAfter = 2 * time.Second
 // keeps the tables, and one that was idle looks up what it runs again, as
 // after a switch to an address space that it had not kept.
 func (v *vcpu) idle() {
+	if t := v.tier; t.others != nil && t.g.Asked.Load() && t.g.TryLock() {
+		// What the CPU was asked while the kernel's code held its lock,
+		// which gives it up without a look (a64.Engine.Native): the CPU
+		// would see to it before it ran the guest's code again.
+		t.serve()
+		t.release()
+	}
+	entered := v.entered
+	if v.tier.fast != nil {
+		entered += v.tier.fast.Stats.Native
+	}
+	if s := v.tier.x86.Translated(); s != nil {
+		entered += s.Native
+	}
 	switch {
-	case v.entered != v.seen:
-		v.seen, v.quiet, v.trimmed = v.entered, time.Now(), false
+	case entered != v.seen:
+		v.seen, v.quiet, v.trimmed = entered, time.Now(), false
 	case !v.trimmed && time.Since(v.quiet) >= idleAfter:
 		v.trimmed = true
 		v.tier.trim()
@@ -525,6 +539,64 @@ func Run(parent context.Context, c Config) error {
 		cons.begin()
 		go debug.FreeOSMemory()
 	})
+	// The kernel calls nothing of the host's around the user code that a
+	// CPU runs: its code runs translated code itself, as far as the next
+	// system call, where the jump cache has where to begin, and asks the
+	// host for the rest (a64.Engine.Native, and x64.CPU.Native once the
+	// first x86-64 program has run). A CPU of several takes its lock (g)
+	// for it in machine code. The kernel's clear of the exclusive monitor
+	// before each return to user code is machine code too
+	// (a64.Engine.NativeClear), which takes no lock. Not where the host
+	// times or traces the CPU's imports, or mirrors the CPU, nor where the
+	// CPUs take turns.
+	var nativeMu sync.Mutex
+	nativeStopped := false // under nativeMu: the context is done
+	var nativeCPUs []*vcpu // under nativeMu
+	nativeFor := func(v *vcpu) {
+		if trace != nil || spent != nil || mt != nil || serial {
+			return
+		}
+		tier, inst := v.tier, v.inst
+		tier.native = func(on bool) {
+			nativeMu.Lock()
+			defer nativeMu.Unlock()
+			var code, data, clear, cdata uintptr
+			if on && !nativeStopped {
+				code, data = tier.fast.Native()
+			}
+			if tier.fast != nil && !nativeStopped {
+				clear, cdata = tier.fast.NativeClear()
+			}
+			inst.SetNative("roomette", "cpu_run", code, data)
+			inst.SetNative("roomette", "cpu_clear", clear, cdata)
+		}
+		if !serialX64 {
+			tier.nativeX64 = func() bool {
+				nativeMu.Lock()
+				defer nativeMu.Unlock()
+				if code, data := tier.x86.Native(); code != 0 && !nativeStopped {
+					inst.SetNative("roomette", "cpu_x64_run", code, data)
+					return true
+				}
+				return nativeStopped
+			}
+		}
+		nativeMu.Lock()
+		nativeCPUs = append(nativeCPUs, v)
+		nativeMu.Unlock()
+		tier.native(tier.fast != nil && tier.fullISA)
+	}
+	stopNative := context.AfterFunc(ctx, func() {
+		nativeMu.Lock()
+		nativeStopped = true
+		cpus := slices.Clone(nativeCPUs)
+		nativeMu.Unlock()
+		for _, v := range cpus {
+			v.tier.native(false)
+			v.inst.SetNative("roomette", "cpu_x64_run", 0, 0)
+		}
+	})
+	defer stopNative()
 	newCPU := func(id int) (*vcpu, error) {
 		tier, err := newTier(mem, m.monotonic, others)
 		if err != nil {
@@ -550,6 +622,11 @@ func Run(parent context.Context, c Config) error {
 	// if the CPUs take turns.
 	guest := func(v *vcpu, cpu uint64, x86 bool, run func() uint64) uint64 {
 		if ctx.Err() != nil {
+			if g := &v.tier.g; g.Held {
+				// Not for a CPU that waits to run alone to wait on.
+				g.Held = false
+				g.Unlock()
+			}
 			runtime.Goexit()
 		}
 		v.userCode()
@@ -579,7 +656,13 @@ func Run(parent context.Context, c Config) error {
 			defer func() { <-turn }()
 		}
 		for {
-			v.tier.enter(cpu)
+			if g := &v.tier.g; g.Held {
+				// The kernel's code left the lock held, with an exit
+				// of translated code for run to take.
+				g.Held = false
+			} else {
+				v.tier.enter(cpu)
+			}
 			event := run()
 			v.tier.leave()
 			// An interrupt that was only another CPU's, to have this one
@@ -627,6 +710,7 @@ func Run(parent context.Context, c Config) error {
 			return noMemory
 		}
 		v.inst.WhenIdle(idleAfter, v.idle)
+		nativeFor(v)
 		task := v.inst.NewTask()
 		if err := task.Go(entry, idle); err != nil {
 			v.tier.close()
@@ -887,6 +971,7 @@ func Run(parent context.Context, c Config) error {
 	defer inst.Close()
 	first.inst = inst
 	inst.WhenIdle(idleAfter, first.idle)
+	nativeFor(first)
 	start, ok1 := inst.Func("_start")
 	fork, ok2 := inst.Func("ret_from_fork")
 	irq, ok3 := inst.Global("wasm_host_irqs")

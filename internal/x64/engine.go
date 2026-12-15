@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -171,10 +172,13 @@ type exitDesc struct {
 	stub   uintptr // xChain: where the branch goes while it leads to no block
 	resume uintptr // xMiss: the instruction's code
 	steps  int     // xStep: instructions for the interpreter
-	link   uint32  // xLink: the slot
-	size   uint8   // xMiss: of the access
-	write  bool
-	align  bool
+	// xStep: the instruction at pc is a SYSCALL, which the engine runs
+	// itself (run).
+	syscall bool
+	link    uint32 // xLink: the slot
+	size    uint8  // xMiss: of the access
+	write   bool
+	align   bool
 	// On an AArch64 host: the host's carry flag is the guest's as it is,
 	// not inverted as it is kept between blocks.
 	carry bool
@@ -234,6 +238,13 @@ type engine struct {
 	*Code
 	views map[uintptr]*view
 	seen  uint64 // Code.resets when the views and the tables were emptied
+	// pending says that the kernel's code ran translated code (CPU.Native)
+	// and left the exit that it took to run, with the guest's state in the
+	// slots as the exit left it.
+	pending bool
+	// gate is the CPU's lock on a CPU of several (CPU.SetGate), which
+	// CPU.Native takes in machine code.
+	gate *host.Gate
 	// linking says that the block that translate makes may jump
 	// straight to the other blocks of its page.
 	linking bool
@@ -1272,6 +1283,20 @@ func (e *engine) ahead(mem []byte, off int) (n, end int) {
 	return n, end
 }
 
+// native is CPU.Native.
+func (e *engine) native() (code, data uintptr) {
+	if e.Code == nil || e.Code.native == 0 || e.timed || e.c.shared && e.gate == nil {
+		return 0, 0
+	}
+	return e.Code.native, uintptr(unsafe.Pointer(e))
+}
+
+// isSyscall reports whether a page has a SYSCALL at off: 0F 05, without a
+// prefix, which is what a block's exit before it finds (exitDesc.syscall).
+func isSyscall(mem []byte, off int) bool {
+	return off+2 <= len(mem) && mem[off] == 0x0f && mem[off+1] == 0x05
+}
+
 // translate makes the block that starts at pc, in page pg: from what the
 // page had when it was last looked at, which is what the block is compared
 // with later, and not from what it has now. Another CPU of the guest may be
@@ -1496,20 +1521,27 @@ func (e *engine) run(left *uint64, irq *uint32) (steps uint64) {
 	c, st := e.c, e.st
 	r := c.r
 	given := e.give(*left)
-	st.slot[slotBudget] = given
-	st.slot[slotRegs] = uint64(uintptr(unsafe.Pointer(r)))
-	st.slot[slotIRQ] = uint64(uintptr(unsafe.Pointer(&st.slot[slotNone])))
-	if irq != nil {
-		st.slot[slotIRQ] = uint64(uintptr(unsafe.Pointer(irq)))
+	// The exit that translated code which the kernel's code ran took
+	// (CPU.Native) is the first, with the state set up as here.
+	took := e.pending
+	e.pending = false
+	if !took {
+		st.slot[slotBudget] = given
+		st.slot[slotRegs] = uint64(uintptr(unsafe.Pointer(r)))
+		st.slot[slotIRQ] = uint64(uintptr(unsafe.Pointer(&st.slot[slotNone])))
+		if irq != nil {
+			st.slot[slotIRQ] = uint64(uintptr(unsafe.Pointer(irq)))
+		}
+		st.slot[slotFS], st.slot[slotGS] = r.fsBase, r.gsBase
+		e.load(r)
 	}
-	st.slot[slotFS], st.slot[slotGS] = r.fsBase, r.gsBase
-	e.load(r)
 	pc := r.rip
 	var last *exitDesc
 	rst := uintptr(unsafe.Pointer(&st.slot[0]))
 	steps = 1
 	holding, held := false, uint64(0) // the budget without the interrupt
 	linking := uint32(0)              // xLink: the slot to fill, plus one
+	call := false                     // the exit was to a SYSCALL (exitDesc.syscall)
 	hold := func() {
 		if !holding && irq != nil && *irq != 0 {
 			holding, held = true, st.slot[slotBudget]
@@ -1524,7 +1556,9 @@ func (e *engine) run(left *uint64, irq *uint32) (steps uint64) {
 run:
 	for {
 		var entry uintptr
-		if j := &st.jc[jcIndex(pc)]; j.host != 0 && -j.neg == pc {
+		if took {
+			// The exit's.
+		} else if j := &st.jc[jcIndex(pc)]; j.host != 0 && -j.neg == pc {
 			entry = uintptr(j.host)
 			if linking != 0 {
 				e.setLink(linking-1, entry)
@@ -1546,12 +1580,18 @@ run:
 			}
 			entry = b.entry
 		}
-		linking = 0
-		st.slot[slotA] = pc
+		if !took {
+			linking = 0
+			st.slot[slotA] = pc
+		}
 		for {
-			st.slot[slotResume] = uint64(entry)
-			e.stats.Enters++
-			enter(e.entry, rst)
+			if took {
+				took = false
+			} else {
+				st.slot[slotResume] = uint64(entry)
+				e.stats.Enters++
+				enter(e.entry, rst)
+			}
 			var d *exitDesc
 			if int32(st.slot[slotInfo]) == faultInfo {
 				d = e.budgetFault()
@@ -1580,6 +1620,9 @@ run:
 					e.stats.Why[2]++
 					st.slot[slotBudget] += d.refund
 					steps = uint64(max(d.steps, 1))
+					// A SYSCALL, as the interpreter would run it
+					// next, but for an interrupt that came first.
+					call = d.syscall && st.slot[slotBudget] != 0 && (irq == nil || atomic.LoadUint32(irq) == 0)
 					break run
 				}
 				break
@@ -1611,6 +1654,15 @@ run:
 	}
 	r.rip = pc
 	e.save(r, last)
+	if call {
+		// What step does for it (execute.go).
+		st.slot[slotBudget]--
+		r.rip += 2
+		r.gpr[1], r.gpr[11] = r.rip, r.flags
+		c.event, c.detail = syscall, 0
+		e.stats.Syscalls++
+		steps = 0
+	}
 	spent := given - st.slot[slotBudget]
 	*left -= spent
 	c.count += spent

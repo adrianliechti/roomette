@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Tue, 15 Dec 2026 23:50:00 +0100
+Subject: [PATCH] wasm: per-CPU operations without the interrupt flag
+
+The port took asm-generic's this_cpu_*() operations, which save the
+interrupt flag, clear it, do the operation and restore the flag, with the
+check for pending interrupts that an enable makes (asm/irqflags.h): about
+ten instructions around a load and a store. A CPU of the port takes an
+interrupt only at a poll point, never between two instructions, and a
+task leaves its CPU only in schedule() (ARCH_NO_PREEMPT), so an operation
+that calls nothing cannot be split, and the flag protects nothing there.
+The memory cgroup does several such operations for each page that it
+charges, puts on an LRU list, maps or frees (its statistics and their
+rstat tree), and so do the page allocator, SLUB and the VM events.
+
+The operations are the raw_cpu_*() ones now, with their operands
+evaluated before the variable is read, so that a call in an operand, which
+may reach a poll point, does not come between the read and the write.
+
+With this_cpu_try_cmpxchg() as cheap as that, the architecture has
+HAVE_CMPXCHG_LOCAL: vmstat's counters of zones and nodes and the
+percpu_counter's batches (the RSS counters of an mm, among others) update
+the CPU's part with it instead of with interrupts disabled around it.
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -44,6 +44,8 @@ config WASM
+ 	select VMALLOC_FLAT
+ 	select HAVE_ARCH_MMAP_RND_BITS
+ 	select LOCK_MM_AND_FIND_VMA
++	# this_cpu_try_cmpxchg() calls nothing (asm/percpu.h).
++	select HAVE_CMPXCHG_LOCAL
+ 	select GENERIC_SMP_IDLE_THREAD if SMP
+ 	select ARCH_USE_QUEUED_RWLOCKS if SMP
+ 	select ARCH_TASKS_STAY_ON_CPU if SMP
+diff --git a/arch/wasm/include/asm/percpu.h b/arch/wasm/include/asm/percpu.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/percpu.h
+@@ -0,0 +1,111 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_PERCPU_H
++#define _ASM_WASM_PERCPU_H
++
++/*
++ * A CPU takes an interrupt only at a poll point (an interrupt enable that
++ * finds one pending, cpu_relax(), the end of a user slice: asm/irqflags.h),
++ * never between two instructions, and a task leaves its CPU only in
++ * schedule() (ARCH_NO_PREEMPT). An operation on this CPU's variable that
++ * calls nothing is therefore one that neither an interrupt nor another task
++ * can come into, as one instruction is elsewhere. The this_cpu_*()
++ * operations are the raw_cpu_*() ones here, without the save and restore of
++ * the interrupt flag that asm-generic/percpu.h puts around each, which with
++ * its check for pending interrupts was ten instructions about a load and a
++ * store. Their operands are evaluated first, so that a call in one, which
++ * may reach a poll point, comes before the variable is read and not between
++ * its read and its write.
++ */
++#define __kw_cpu_read(pcp)	READ_ONCE(*raw_cpu_ptr(&(pcp)))
++
++#define __kw_cpu_write(pcp, val)					\
++do {									\
++	__auto_type __kw_val = (val);					\
++	WRITE_ONCE(*raw_cpu_ptr(&(pcp)), __kw_val);			\
++} while (0)
++
++#define __kw_cpu_to_op(pcp, val, op)					\
++do {									\
++	__auto_type __kw_val = (val);					\
++	raw_cpu_generic_to_op(pcp, __kw_val, op);			\
++} while (0)
++
++#define __kw_cpu_add_return(pcp, val)					\
++({									\
++	__auto_type __kw_val = (val);					\
++	raw_cpu_generic_add_return(pcp, __kw_val);			\
++})
++
++#define __kw_cpu_xchg(pcp, nval)					\
++({									\
++	__auto_type __kw_nval = (nval);					\
++	raw_cpu_generic_xchg(pcp, __kw_nval);				\
++})
++
++#define __kw_cpu_try_cmpxchg(pcp, ovalp, nval)				\
++({									\
++	__auto_type __kw_ovalp = (ovalp);				\
++	__auto_type __kw_nval = (nval);					\
++	raw_cpu_generic_try_cmpxchg(pcp, __kw_ovalp, __kw_nval);	\
++})
++
++#define __kw_cpu_cmpxchg(pcp, oval, nval)				\
++({									\
++	__auto_type __kw_oval = (oval);					\
++	__auto_type __kw_nval = (nval);					\
++	raw_cpu_generic_cmpxchg(pcp, __kw_oval, __kw_nval);		\
++})
++
++#define this_cpu_read_1(pcp)		__kw_cpu_read(pcp)
++#define this_cpu_read_2(pcp)		__kw_cpu_read(pcp)
++#define this_cpu_read_4(pcp)		__kw_cpu_read(pcp)
++#define this_cpu_read_8(pcp)		__kw_cpu_read(pcp)
++
++#define this_cpu_write_1(pcp, val)	__kw_cpu_write(pcp, val)
++#define this_cpu_write_2(pcp, val)	__kw_cpu_write(pcp, val)
++#define this_cpu_write_4(pcp, val)	__kw_cpu_write(pcp, val)
++#define this_cpu_write_8(pcp, val)	__kw_cpu_write(pcp, val)
++
++#define this_cpu_add_1(pcp, val)	__kw_cpu_to_op(pcp, val, +=)
++#define this_cpu_add_2(pcp, val)	__kw_cpu_to_op(pcp, val, +=)
++#define this_cpu_add_4(pcp, val)	__kw_cpu_to_op(pcp, val, +=)
++#define this_cpu_add_8(pcp, val)	__kw_cpu_to_op(pcp, val, +=)
++
++#define this_cpu_and_1(pcp, val)	__kw_cpu_to_op(pcp, val, &=)
++#define this_cpu_and_2(pcp, val)	__kw_cpu_to_op(pcp, val, &=)
++#define this_cpu_and_4(pcp, val)	__kw_cpu_to_op(pcp, val, &=)
++#define this_cpu_and_8(pcp, val)	__kw_cpu_to_op(pcp, val, &=)
++
++#define this_cpu_or_1(pcp, val)		__kw_cpu_to_op(pcp, val, |=)
++#define this_cpu_or_2(pcp, val)		__kw_cpu_to_op(pcp, val, |=)
++#define this_cpu_or_4(pcp, val)		__kw_cpu_to_op(pcp, val, |=)
++#define this_cpu_or_8(pcp, val)		__kw_cpu_to_op(pcp, val, |=)
++
++#define this_cpu_add_return_1(pcp, val)	__kw_cpu_add_return(pcp, val)
++#define this_cpu_add_return_2(pcp, val)	__kw_cpu_add_return(pcp, val)
++#define this_cpu_add_return_4(pcp, val)	__kw_cpu_add_return(pcp, val)
++#define this_cpu_add_return_8(pcp, val)	__kw_cpu_add_return(pcp, val)
++
++#define this_cpu_xchg_1(pcp, nval)	__kw_cpu_xchg(pcp, nval)
++#define this_cpu_xchg_2(pcp, nval)	__kw_cpu_xchg(pcp, nval)
++#define this_cpu_xchg_4(pcp, nval)	__kw_cpu_xchg(pcp, nval)
++#define this_cpu_xchg_8(pcp, nval)	__kw_cpu_xchg(pcp, nval)
++
++#define this_cpu_try_cmpxchg_1(pcp, ovalp, nval)	__kw_cpu_try_cmpxchg(pcp, ovalp, nval)
++#define this_cpu_try_cmpxchg_2(pcp, ovalp, nval)	__kw_cpu_try_cmpxchg(pcp, ovalp, nval)
++#define this_cpu_try_cmpxchg_4(pcp, ovalp, nval)	__kw_cpu_try_cmpxchg(pcp, ovalp, nval)
++#define this_cpu_try_cmpxchg_8(pcp, ovalp, nval)	__kw_cpu_try_cmpxchg(pcp, ovalp, nval)
++#define this_cpu_try_cmpxchg64(pcp, ovalp, nval)	__kw_cpu_try_cmpxchg(pcp, ovalp, nval)
++#define this_cpu_try_cmpxchg128(pcp, ovalp, nval)	__kw_cpu_try_cmpxchg(pcp, ovalp, nval)
++
++#define this_cpu_cmpxchg_1(pcp, oval, nval)	__kw_cpu_cmpxchg(pcp, oval, nval)
++#define this_cpu_cmpxchg_2(pcp, oval, nval)	__kw_cpu_cmpxchg(pcp, oval, nval)
++#define this_cpu_cmpxchg_4(pcp, oval, nval)	__kw_cpu_cmpxchg(pcp, oval, nval)
++#define this_cpu_cmpxchg_8(pcp, oval, nval)	__kw_cpu_cmpxchg(pcp, oval, nval)
++#define this_cpu_cmpxchg64(pcp, oval, nval)	__kw_cpu_cmpxchg(pcp, oval, nval)
++#define this_cpu_cmpxchg128(pcp, oval, nval)	__kw_cpu_cmpxchg(pcp, oval, nval)
++
++#include <asm-generic/percpu.h>
++
++#endif /* _ASM_WASM_PERCPU_H */
