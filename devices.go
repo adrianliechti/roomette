@@ -5,6 +5,7 @@ package roomette
 import (
 	"fmt"
 
+	"github.com/adrianliechti/roomette/internal/kernel"
 	"github.com/adrianliechti/roomette/internal/virtio"
 )
 
@@ -55,14 +56,9 @@ func virtioDevices(c Config, disks []*disk, cons *console, bal *balloon) ([]virt
 // goroutine that is none of the kernel's interrupts the CPU of a number for
 // them; without it the first CPU finds out where it calls the host.
 func (m *machine) startVirtio(devices []virtio.Device, interrupt func(cpu int)) {
-	m.vioWake = make(chan struct{}, 1)
+	m.bell = kernel.NewBell()
 	if interrupt == nil {
-		interrupt = func(int) {
-			select {
-			case m.vioWake <- struct{}{}:
-			default:
-			}
-		}
+		interrupt = func(int) { m.bell.Ring() }
 	}
 	// The kernel's handler asks each device for its interrupt status,
 	// which is where a device does what it woke a CPU for.

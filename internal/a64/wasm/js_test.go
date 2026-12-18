@@ -736,6 +736,47 @@ func TestWasmRandomFloat(t *testing.T) {
 	t.Logf("%d instructions, %d of them translated", wtTotal-total, wtTotal-total-(wtInterpreted-interpreted))
 }
 
+// TestWasmFPCRChecked runs blocks whose floating point needs FPCR's default,
+// which a block checks once before its first such instruction: an MSR of
+// FPCR between two of them has the second checked again, and a block that
+// starts with another FPCR leaves at its first.
+func TestWasmFPCRChecked(t *testing.T) {
+	const (
+		faddD0  = 0x1e622820 // fadd d0, d1, d2
+		faddD3  = 0x1e622823 // fadd d3, d1, d2
+		faddS4  = 0x1e2728c4 // fadd s4, s6, s7
+		fcmpD12 = 0x1e622020 // fcmp d1, d2
+		msrX5   = 0xd51b4405 // msr fpcr, x5
+		faddLp  = 0x1e622842 // fadd d2, d2, d2
+		subs    = 0xf1000400 // subs x0, x0, #1
+	)
+	for _, tc := range []struct {
+		name       string
+		words      []uint32
+		fpcr, x5   uint32
+		iterations uint64
+	}{
+		{"msr to round up", []uint32{faddD0, msrX5, faddD3}, 0, 1 << 22, 0},
+		{"msr to flush", []uint32{faddD0, msrX5, faddS4, fcmpD12}, 0, a64.FpcrFZ, 0},
+		{"msr to the default", []uint32{faddD0, msrX5, faddD3}, 2 << 22, 0, 0},
+		{"round down from the start", []uint32{faddD0, faddD3, faddS4}, 2 << 22, 0, 0},
+		{"msr in a loop", []uint32{faddD0, msrX5, faddD3, subs, 0x54ffff81}, 0, 1 << 22, 3}, // b.ne to the start
+	} {
+		m := newWMachine(mmu.R | mmu.X)
+		m.code(wtCode, append(tc.words, 0xd4000001))
+		m.setReg(0, tc.iterations)
+		m.setReg(5, uint64(tc.x5))
+		// A sum that rounds, and denormal singles for FZ.
+		le.PutUint64(m.RAM[wtRegs+a64.RegV+16:], math.Float64bits(1))
+		le.PutUint64(m.RAM[wtRegs+a64.RegV+32:], math.Float64bits(0x1p-60))
+		le.PutUint32(m.RAM[wtRegs+a64.RegV+96:], math.Float32bits(0x1p-140))
+		le.PutUint32(m.RAM[wtRegs+a64.RegV+112:], math.Float32bits(0x1p-145))
+		le.PutUint32(m.RAM[wtRegs+a64.RegFPCR:], tc.fpcr)
+		le.PutUint64(m.RAM[wtRegs+a64.RegPC:], wtCode)
+		compare(t, tc.name, m.RAM, wtBudget)
+	}
+}
+
 // TestWasmFusedMultiplyAdd runs FMADD and its kin, of vectors too, on
 // sums that nearly cancel: c is minus the rounded product a*b, moved a few
 // units in the last place, where the fused sum shows what the product
@@ -1239,6 +1280,42 @@ func BenchmarkWasmTightLoop(b *testing.B) {
 			}
 		}
 	})
+}
+
+// BenchmarkWasmFloat runs a loop of eight scalar additions and
+// multiplications of doubles, which keep their numbers normal and raise
+// Inexact, as most programs' arithmetic does.
+func BenchmarkWasmFloat(b *testing.B) {
+	loop := []uint32{
+		0x1e612800, // fadd d0, d0, d1
+		0x1e630842, // fmul d2, d2, d3
+		0x1e652884, // fadd d4, d4, d5
+		0x1e6708c6, // fmul d6, d6, d7
+		0x1e612800, 0x1e630842, 0x1e652884, 0x1e6708c6,
+		0xf1000400, // subs x0, x0, #1
+		0x54fffee1, // b.ne to the start
+	}
+	m := newWMachine(mmu.R | mmu.X)
+	m.code(wtCode, append(loop, 0xd4000001))
+	for v, x := range []float64{1, 0x1p-40, 1, 1 + 0x1p-30, 3, 0x1p-41, 1, 1 - 0x1p-31} {
+		le.PutUint64(m.RAM[wtRegs+a64.RegV+16*v:], math.Float64bits(x))
+	}
+	g := newJSGuest(b, m.RAM)
+	const rounds = 10000
+	run := func() {
+		g.Put(wtRegs, rounds)
+		g.Put(wtRegs+a64.RegPC, wtCode)
+		g.Put(wtCPU+a64.CPUBudget, wtBudget)
+		if ev := g.CPURun(); ev != a64.EvSyscall {
+			b.Fatalf("event %d", ev)
+		}
+	}
+	run()
+	b.ResetTimer()
+	for range b.N {
+		run()
+	}
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*rounds), "ns/loop")
 }
 
 // TestWasmValidAnyWord has WebAssembly validate what the translator makes

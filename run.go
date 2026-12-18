@@ -1000,11 +1000,11 @@ func Run(parent context.Context, c Config) error {
 	} else {
 		m.interruptFirst = func(bits uint32) {
 			m.held.Or(bits)
-			select {
-			case m.vioWake <- struct{}{}:
-			default:
-			}
+			m.bell.Ring()
 		}
+		// The idle loop of the one CPU sleeps at the bell (poll).
+		stop := context.AfterFunc(ctx, m.bell.Ring)
+		defer stop()
 	}
 	if earlyIRQs != 0 {
 		m.interruptFirst(earlyIRQs)
