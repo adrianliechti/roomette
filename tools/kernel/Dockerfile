@@ -1,13 +1,13 @@
 FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS node
 FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS tools
 ENV DEBIAN_FRONTEND=noninteractive
-ARG LLVM_DEB=1:23.1.8~++20261201074025+07d1eed783f3-1~exp1~20261201194036.104
+# The newest LLVM 23 that apt.llvm.org has: it keeps no older builds.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg && \
     curl -fsSLo /tmp/llvm.key https://apt.llvm.org/llvm-snapshot.gpg.key && \
     gpg --dearmor -o /usr/share/keyrings/llvm.gpg /tmp/llvm.key && \
     echo 'deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' > /etc/apt/sources.list.d/llvm.list && \
     apt-get update && apt-get install -y --no-install-recommends \
-        clang-23="$LLVM_DEB" llvm-23-dev="$LLVM_DEB" libzstd-dev zlib1g-dev build-essential \
+        clang-23 llvm-23-dev libzstd-dev zlib1g-dev build-essential \
         cmake ninja-build flex bison bc m4 e2fsprogs=1.47.0-2.4~exp1ubuntu4.1 file git python3 xz-utils zstd
 ENV PATH="/usr/lib/llvm-23/bin:$PATH"
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
@@ -19,12 +19,14 @@ RUN git init -q /linux && git -C /linux fetch --depth=1 https://git.kernel.org/p
     git -C /linux checkout -q --detach FETCH_HEAD && test "$(git -C /linux rev-parse HEAD)" = "$LINUX_REV"
 
 FROM tools AS llvm-source
-# release/23.x at 23.1.8, the commit that apt.llvm.org builds clang-23 from. Only lld is patched.
-ARG LLVM_REV=07d1eed783f3672af9c2d126a13339cad0fe0273
-RUN git init -q /llvm && git -C /llvm remote add origin https://github.com/llvm/llvm-project.git && \
+# lld's sources of the commit of release/23.x that the installed clang-23 was built from, which its
+# version names (1:23.1.8~++<date>+<commit>-1~exp1~...), for the libraries of llvm-23-dev. Only lld is patched.
+RUN rev=$(dpkg-query -W -f='${Version}' clang-23 | sed -n 's/.*+\([0-9a-f]\{7,40\}\)-.*/\1/p') && test -n "$rev" && \
+    git init -q /llvm && git -C /llvm remote add origin https://github.com/llvm/llvm-project.git && \
     git -C /llvm sparse-checkout set lld cmake libunwind/include && \
-    git -C /llvm fetch --depth=1 --filter=blob:none origin "$LLVM_REV" && git -C /llvm checkout -q --detach FETCH_HEAD && \
-    test "$(git -C /llvm rev-parse HEAD)" = "$LLVM_REV" && rm -rf /llvm/.git
+    git -C /llvm fetch --depth=200 --filter=blob:none origin release/23.x && \
+    git -C /llvm checkout -q --detach "$(git -C /llvm rev-parse --verify "$rev^{commit}")" && \
+    echo "lld from llvm-project $(git -C /llvm rev-parse HEAD)" && rm -rf /llvm/.git
 
 FROM tools AS guest-tools
 COPY fetch-tools.sh /tmp/
