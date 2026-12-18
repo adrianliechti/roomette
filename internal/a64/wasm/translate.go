@@ -78,6 +78,12 @@ type wtr struct {
 
 	half bool // the numbers of the instruction are of half precision (half.go)
 
+	// fpcrClear has the bits of FPCR that an instruction before found
+	// clear, in code that every later one runs after (fbeginWith): a
+	// block's code is a trace that its side exits leave and that a loop
+	// enters again at its start, and only an MSR changes FPCR in it.
+	fpcrClear int32
+
 	feat w.Features // what the host's WebAssembly does beyond the rest
 	// exactFMA has fused multiply-adds made by arithmetic alone, where the
 	// host's are taken already (fmlaFused).
@@ -108,7 +114,7 @@ func newWtr(page []byte, off uint64, isa uint64, fill uint32, feat w.Features) *
 	t := wtrs.Get().(*wtr)
 	t.Arch, t.Flags = wArch, t
 	t.Reset()
-	t.fk, t.fw, t.fdirty, t.half = 0, 0, false, false
+	t.fk, t.fw, t.fdirty, t.half, t.fpcrClear = 0, 0, false, false, 0
 	t.page, t.off, t.i, t.fill, t.isa, t.feat, t.exactFMA = page, off, 0, fill, isa, feat, false
 	t.addr, t.follow, t.end = append(t.addr[:0], int64(off)), -1, 0
 	t.sv, t.pmloc = sveState{}, t.pmloc[:0]
@@ -133,17 +139,18 @@ func (t *wtr) free() {
 // what it began of one that it then could not translate.
 type wsnap struct {
 	w.Snap
-	fk     uint8
-	fw     uint32
-	fdirty bool
-	sv     sveState
+	fk        uint8
+	fw        uint32
+	fdirty    bool
+	sv        sveState
+	fpcrClear int32
 }
 
-func (t *wtr) save() wsnap { return wsnap{t.Save(), t.fk, t.fw, t.fdirty, t.sv} }
+func (t *wtr) save() wsnap { return wsnap{t.Save(), t.fk, t.fw, t.fdirty, t.sv, t.fpcrClear} }
 
 func (t *wtr) restore(s wsnap) {
 	t.Restore(s.Snap)
-	t.fk, t.fw, t.fdirty, t.sv = s.fk, s.fw, s.fdirty, s.sv
+	t.fk, t.fw, t.fdirty, t.sv, t.fpcrClear = s.fk, s.fw, s.fdirty, s.sv, s.fpcrClear
 }
 
 func regOff(n int) uint32 {
@@ -1669,6 +1676,9 @@ func (t *wtr) system(inst uint32) bool {
 				c.I32Const(int32(mask))
 				c.Op(w.I32And)
 				c.Mem(w.I32Store, 0, 2, at)
+				if at == a64.RegFPCR {
+					t.fpcrClear = 0
+				}
 			}
 			return true
 		case a64.RegNZCVSys:

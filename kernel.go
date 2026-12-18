@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/adrianliechti/roomette/internal/kernel"
 	"github.com/adrianliechti/roomette/internal/virtio"
 	"github.com/adrianliechti/roomette/vsock"
 )
@@ -224,9 +225,9 @@ type machine struct {
 	spin bool
 	// The virtio devices, and what wakes the idle loop for them where the
 	// kernel's memory is the kernel goroutine's alone.
-	vio     *virtio.Bus
-	vioWake chan struct{}
-	irq     uint64 // where the kernel keeps the interrupts that the host raised
+	vio  *virtio.Bus
+	bell *kernel.Bell
+	irq  uint64 // where the kernel keeps the interrupts that the host raised
 	// interruptFirst raises interrupts on the first CPU from any goroutine
 	// (irqClock). With one CPU the kernel's atomic accesses are plain
 	// ones, and the CPU raises them itself where it calls the host: held

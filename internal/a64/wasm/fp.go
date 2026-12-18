@@ -66,7 +66,9 @@ func (t *wtr) ftmp(k wfp) uint32 { return t.TmpF(k.Dbl) }
 func (t *wtr) fbegin() { t.fbeginWith(0) }
 
 // fbeginWith is fbegin, of which the bits extra of FPCR have to be clear
-// too.
+// too. A block checks each bit once, before the first instruction that
+// needs it clear (fpcrClear): a check that fails leaves at that
+// instruction, as it would at a later one.
 func (t *wtr) fbeginWith(extra int32) {
 	c := &t.C
 	t.ResetTmp()
@@ -74,11 +76,19 @@ func (t *wtr) fbeginWith(extra int32) {
 	if t.half {
 		mask |= a64.FpcrFZ16
 	}
+	if mask&^t.fpcrClear == 0 {
+		return
+	}
 	c.LocalGet(lRegs)
 	c.Mem(w.I32Load, 0, 2, a64.RegFPCR)
 	c.I32Const(mask)
 	c.Op(w.I32And)
 	t.bail()
+	// Not from within the instruction's own branches, which a later
+	// instruction does not run after.
+	if c.Depth() == t.depth0 {
+		t.fpcrClear |= mask
+	}
 }
 
 // bail pops an i32 and leaves the block for the interpreter to run the

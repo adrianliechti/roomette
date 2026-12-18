@@ -90,27 +90,36 @@ func (m *machine) poll(ctx context.Context, cpu listener, several bool, trim fun
 			}
 		} else {
 			trim()
-			t := time.NewTimer(shortest)
-			defer t.Stop()
-			var again <-chan time.Time
-			if shortest > idleAfter {
-				ti := time.NewTicker(idleAfter)
-				defer ti.Stop()
-				again = ti.C
+			// Until a device rings the bell, or Run's end does, or until
+			// the timer, to the microsecond where the bell has a futex: the
+			// guest's short sleeps end on time (kernel.Bell). And trim
+			// every idleAfter meanwhile.
+			forever := shortest >= 1<<62
+			var deadline time.Time
+			if !forever {
+				deadline = time.Now().Add(shortest)
 			}
 			woken := false
 			sleep := func() {
 				for {
-					select {
-					case <-ctx.Done():
+					d := idleAfter
+					if !forever {
+						left := time.Until(deadline)
+						if left <= 0 {
+							return
+						}
+						d = min(d, left)
+					}
+					rang := m.bell.Wait(d)
+					if ctx.Err() != nil {
 						runtime.Goexit()
-					case <-m.vioWake:
+					}
+					if rang {
 						woken = true
 						return
-					case <-again:
+					}
+					if forever || time.Until(deadline) > 0 {
 						trim()
-					case <-t.C:
-						return
 					}
 				}
 			}
