@@ -3059,7 +3059,7 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups, m
 				t.mov(true, hA, l.va)
 			}
 			t.exit(exitDesc{kind: xMiss, pc: int64(l.off), resume: t.hotBase + uintptr(4*l.resume), k: l.k,
-				size: l.size, write: l.write, align: l.align})
+				size: uint16(l.size), write: l.write, align: l.align})
 		case lateGroup:
 			if len(t.at) == 0 {
 				// The rest of the block from the first leader on,
@@ -3106,7 +3106,7 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups, m
 			t.to(t.cbnz(true, hB), l.join)
 			out := t.pos()
 			t.exit(exitDesc{kind: xMiss, pc: int64(l.off), resume: t.hotBase + uintptr(4*l.resume), k: l.k,
-				size: l.size, write: l.write})
+				size: uint16(l.size), write: l.write})
 			switch {
 			case l.at2 < 0:
 			case l.va == hA:

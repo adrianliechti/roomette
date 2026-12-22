@@ -30,12 +30,13 @@ type late struct {
 	target int64 // lateTaken, lateChain: where to, from the start of the page
 	off    int   // else: the instruction
 	resume int   // lateMiss: where the instruction's code starts
-	first  int   // lateRun, lateGroup: the first instruction; lateRun: how many it has,
+	first  int   // lateRun: the first instruction, how many it has,
 	count  int   // and where the block's path goes on after it
 	cont   int
-	size   uint8
+	size   uint16
 	write  bool
 	align  bool
+	apart  bool // lateGroup: a member writes, and the leader does not
 	// lateMiss: hA holds the address less the tag plus size-1, and RCX is
 	// in hC (or, with rcxSlot, in slotRCX): lookup. Else hA holds the
 	// address less the tag.
@@ -43,7 +44,6 @@ type late struct {
 	wrapped         bool // RAX holds the flags, and hC holds RAX
 	linked          bool // lateChain, lateSelf: the jump already goes to the target's block
 	mapped          bool // translator.mapped
-	plain           bool // translator.plain
 	// Where the guest's flags are on the way here: translator.valid and
 	// translator.whole.
 	valid uint8
@@ -80,18 +80,11 @@ type translator struct {
 	held  bool
 	late  []late
 	exits []int
-	// The groups of the block (groups.go), and the group of each
-	// instruction's access. plain says that the code being made is the
-	// copy without them, and at has where each of its instructions
-	// starts.
+	// The groups of the block (groups.go), the group of each
+	// instruction's access, and where in its group's reach the access is.
 	groups []group
 	in     []int8
-	to     []int32 // where in its group's reach each access is
-	plain  bool
-	at     []int
-	// Where the guest's flags are at each instruction of the copy
-	// (valid, whole).
-	atFlags []flagsAt
+	to     []int32
 	// Which of the host's flags are the guest's, and whether slotKeep
 	// has all the guest's: it has those that the host's do not.
 	valid uint8
@@ -119,12 +112,6 @@ type translator struct {
 	// is coldBase less coldAt while the stubs are made.
 	hotBase, coldBase uintptr
 	coldAt            int
-}
-
-// flagsAt is translator.valid and translator.whole.
-type flagsAt struct {
-	valid uint8
-	whole bool
 }
 
 // addr returns the host address of offset off of b.
@@ -211,19 +198,6 @@ func (t *translator) restore() {
 	t.valid = fAll
 }
 
-// leave puts the guest's flags where code that was made for them at f has
-// them.
-func (t *translator) leave(f flagsAt) {
-	if t.valid == f.valid && (t.whole || !f.whole) {
-		return
-	}
-	t.restore()
-	if f.valid != fAll {
-		t.whole = false
-		t.keep()
-	}
-}
-
 // wrote follows what instruction ti, translated, did to the host's flags.
 func (t *translator) wrote(ti *tinst) {
 	if kills := ti.info.kills; kills != 0 && t.valid != fAll {
@@ -245,16 +219,13 @@ func (t *translator) addLate(l late) {
 	if t.planning {
 		return
 	}
-	l.valid, l.whole, l.mapped, l.plain = t.valid, t.whole, t.mapped, t.plain
+	l.valid, l.whole, l.mapped = t.valid, t.whole, t.mapped
 	t.late = append(t.late, l)
 }
 
 // member returns the group that the access of the instruction being
 // translated is in, if it is in one.
 func (t *translator) member() *group {
-	if t.plain {
-		return nil
-	}
 	if g := t.in[t.n]; g >= 0 {
 		return &t.groups[g]
 	}
@@ -278,7 +249,7 @@ func (t *translator) grouped(ti *tinst, g *group) opnd {
 		}
 		t.check(ti, int(g.high-g.low), g.write, false)
 		l := &t.late[len(t.late)-1]
-		l.kind, l.first = lateGroup, t.n
+		l.kind, l.apart = lateGroup, g.write && !groupAccess(ti).write
 		t.movTo(true, slot(slotGroup+g.slot), hA)
 	} else {
 		t.mov(true, hA, slot(slotGroup+g.slot))
@@ -427,7 +398,7 @@ func (t *translator) check(ti *tinst, size int, write, align bool) {
 		miss = t.jcc(ccAE)
 	}
 	t.addLate(late{kind: lateMiss, at: miss, k: t.n, off: ti.off, resume: t.resume,
-		size: uint8(size), write: write, align: align, wrapped: wrap || t.held})
+		size: uint16(size), write: write, align: align, wrapped: wrap || t.held})
 	t.alu(aluAdd, true, hA, xmi(hSt, hB, 3, hostOff))
 	if wrap {
 		t.unwrap()
@@ -484,7 +455,7 @@ func (t *translator) lookup(ti *tinst, size int, write bool) {
 		t.mov(true, hRCX, xr(hC))
 	}
 	t.addLate(late{kind: lateMiss, at: miss, k: t.n, off: ti.off, resume: t.resume,
-		size: uint8(size), write: write, lookup: true, rcxSlot: inSlot, wrapped: t.held})
+		size: uint16(size), write: write, lookup: true, rcxSlot: inSlot, wrapped: t.held})
 	t.mov(true, hB, xmi(hSt, hB, 3, hostOff))
 	t.lea(true, hA, xmi(hA, hB, 0, int32(1-size)))
 }
@@ -1099,8 +1070,7 @@ func (t *translator) stack(all []tinst, at int) (n int, end bool) {
 	insts := all[at:]
 	first := &insts[0]
 	t.resume = len(t.b)
-	// A group's leader starts a run, in the copy without groups too, and
-	// all of a run is in one group or none.
+	// All of a run is in one group or none.
 	same := func(n int) bool { return t.in[at+n] == t.in[at] }
 	switch {
 	case pushes(first):
@@ -1529,20 +1499,17 @@ func liveness(insts []tinst) {
 // the instruction.
 func (ti *tinst) translatable() bool { return ti.info.kind != kNone }
 
-// body translates the instructions of a block from insts[from] on, and
+// body translates the instructions of a block, and
 // what follows the last of them. It returns where the bytes end that the
 // block was made from, and if an instruction has no translation after
 // all, says so and leaves its number in n.
-func (t *translator) body(insts []tinst, from int, mem []byte, joined bool) (end int, ok bool) {
+func (t *translator) body(insts []tinst, mem []byte, joined bool) (end int, ok bool) {
 	e := t.e
-	t.n = from
+	t.n = 0
 	ended := false
-	for i := from; i < len(insts) && !ended; {
+	for i := 0; i < len(insts) && !ended; {
 		if i == t.z.first && t.z.on() && !t.mapped {
 			t.mapIn(hB)
-		}
-		if t.plain {
-			t.at[i], t.atFlags[i] = len(t.b), flagsAt{t.valid, t.whole}
 		}
 		if n, end := t.stack(insts, i); n > 0 {
 			i, ended = i+n, end
@@ -1614,7 +1581,7 @@ func (e *engine) place(t *translator) uintptr {
 // of the code or the stubs' (translator.coldAt). It reports false if an
 // instruction of the block has no translation after all.
 func (t *translator) stub(l late, insts []tinst, mem []byte, joined bool) bool {
-	t.valid, t.whole, t.mapped, t.plain = l.valid, l.whole, l.mapped, l.plain
+	t.valid, t.whole, t.mapped = l.valid, l.whole, l.mapped
 	if !l.linked {
 		t.relTo(l.at, len(t.b))
 	}
@@ -1662,25 +1629,35 @@ func (t *translator) stub(l late, insts []tinst, mem []byte, joined bool) bool {
 			t.relTo(t.jmp(), l.cont)
 		}
 	case lateGroup:
-		t.fromLookup(&l, false)
+		// The engine fills the page in, and the leader looks again. A
+		// group whose bytes are in two pages has the block go on in one
+		// that starts at the leader and has no groups, and so does one
+		// that is written to after a leader which only reads: whether it
+		// gets there is not known. The jump goes there from then on.
+		t.fromLookup(&l, true)
+		if !l.lookup {
+			t.alu(aluSub, true, hA, xmi(hSt, hB, 3, tagOff(l.write)))
+		}
 		if l.wrapped {
 			t.unwrap()
 		}
-		if len(t.at) == 0 {
-			// The rest of the block from the first leader on,
-			// with each access looking for itself.
-			n := t.n
-			t.at = slices.Grow(t.at, len(insts))[:len(insts)]
-			t.atFlags = slices.Grow(t.atFlags[:0], len(insts))[:len(insts)]
-			t.plain = true
-			if _, ok := t.body(insts, l.first, mem, joined); !ok {
-				return false
-			}
-			t.plain, t.n = false, n
-			break
+		t.restore()
+		if l.mapped {
+			t.unmap()
+			t.mapped = false
 		}
-		t.leave(t.atFlags[l.first])
-		t.relTo(t.jmp(), t.at[l.first])
+		refund := t.n - l.k
+		t.refund(refund)
+		at := t.chain()
+		stub := t.base + uintptr(len(t.b))
+		t.relTo(at, len(t.b))
+		id := t.exit(exitDesc{kind: xGroup, pc: int64(l.off), site: t.addr(at) - 1, stub: stub, k: t.n,
+			resume: t.addr(l.resume), steps: refund, size: l.size, write: l.write, apart: l.apart})
+		if l.mapped {
+			t.e.exits.at(uint64(id)).resume = t.base + uintptr(len(t.b))
+			t.mapIn(hB)
+			t.relTo(t.jmp(), l.resume)
+		}
 	case lateStep:
 		if l.wrapped {
 			t.unwrap()
@@ -1713,16 +1690,24 @@ func (t *translator) stub(l late, insts []tinst, mem []byte, joined bool) bool {
 		t.probe()
 	case lateTaken:
 		// The flags are the guest's here.
-		if refund := t.n - l.k; refund != 0 && t.e.faulting {
-			t.lea(true, hRSP, xm(hRSP, int32(refund)))
-		} else if refund != 0 {
-			t.mov(true, hB, slot(slotBudget))
-			t.lea(true, hB, xm(hB, int32(refund)))
-			t.movTo(true, slot(slotBudget), hB)
-		}
+		t.refund(t.n - l.k)
 		t.jump(l.target)
 	}
 	return true
+}
+
+// refund gives n instructions back that the block was charged for, and
+// changes no flag. It uses hB.
+func (t *translator) refund(n int) {
+	switch {
+	case n == 0:
+	case t.e.faulting:
+		t.lea(true, hRSP, xm(hRSP, int32(n)))
+	default:
+		t.mov(true, hB, slot(slotBudget))
+		t.lea(true, hB, xm(hB, int32(n)))
+		t.movTo(true, slot(slotBudget), hB)
+	}
 }
 
 // emit translates the instructions of a block. If one of them fails, the
@@ -1746,14 +1731,19 @@ func (e *engine) emitBlock(b *block, insts []tinst, mem []byte, joined bool) (*t
 		return t, false
 	}
 	*t = translator{e: e, valid: fAll, base: e.codeBase + uintptr(e.pos), pg: pg, late: t.late[:0], exits: t.exits[:0],
-		groups: t.groups, in: slices.Grow(t.in[:0], len(insts))[:len(insts)], at: t.at[:0],
-		to: slices.Grow(t.to[:0], len(insts))[:len(insts)], atFlags: t.atFlags,
+		groups: t.groups[:0], in: slices.Grow(t.in[:0], len(insts))[:len(insts)], to: slices.Grow(t.to[:0], len(insts))[:len(insts)],
 		z: zplan{state: t.z.state[:0]}, consts: t.consts, start: int(b.off), split: t.split}
 	t.b = e.bytes[:0]
 	t.hotBase, t.coldBase = t.base, e.codeBase+uintptr(e.cold)
-	t.groups = planGroups(len(insts), func(i int) *x.Inst { return &insts[i].inst },
-		func(i int) int { return insts[i].off + insts[i].inst.Len },
-		func(i int) access { return groupAccess(&insts[i]) }, t.in, t.to, t.groups)
+	if b.plain {
+		for i := range t.in {
+			t.in[i] = -1
+		}
+	} else {
+		t.groups = planGroups(len(insts), func(i int) *x.Inst { return &insts[i].inst },
+			func(i int) int { return insts[i].off + insts[i].inst.Len },
+			func(i int) access { return groupAccess(&insts[i]) }, t.in, t.to, t.groups)
+	}
 	mark := e.exits.n
 	links, slots := len(pg.links), e.linkCount
 	fail := func() (*translator, bool) {
@@ -1823,7 +1813,7 @@ func (e *engine) emitBlock(b *block, insts []tinst, mem []byte, joined bool) (*t
 		}
 	}
 
-	end, ok := t.body(insts, 0, mem, joined)
+	end, ok := t.body(insts, mem, joined)
 	if !ok {
 		return fail()
 	}

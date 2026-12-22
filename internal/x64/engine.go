@@ -93,6 +93,20 @@ type block struct {
 	// dropped says that the block is no longer one of its page's: what
 	// it was made from changed, or the code started again.
 	dropped bool
+	// plain says that none of the block's accesses are in groups: it is
+	// where a block goes on whose group is in two pages (xGroup), and
+	// nothing else leads to it.
+	plain bool
+}
+
+// place is where the block is among its page's.
+func (b *block) place() int { return placeOf(b.off, b.plain) }
+
+func placeOf(off uint16, plain bool) int {
+	if plain {
+		return int(off) + 1<<12
+	}
+	return int(off)
 }
 
 // A page is a physical page that blocks were made from, with the contents it
@@ -139,19 +153,21 @@ func (v *view) note(vpn uint64) {
 	v.seen = append(v.seen, vpn)
 }
 
-func (pg *page) at(off uint16) int {
-	i, _ := slices.BinarySearchFunc(pg.blocks, off, func(b *block, off uint16) int { return int(b.off) - int(off) })
+func (pg *page) at(place int) int {
+	i, _ := slices.BinarySearchFunc(pg.blocks, place, func(b *block, place int) int { return b.place() - place })
 	return i
 }
 
-func (pg *page) block(off uint16) *block {
-	if i := pg.at(off); i < len(pg.blocks) && pg.blocks[i].off == off {
+func (pg *page) blockAt(place int) *block {
+	if i := pg.at(place); i < len(pg.blocks) && pg.blocks[i].place() == place {
 		return pg.blocks[i]
 	}
 	return nil
 }
 
-func (pg *page) insert(b *block) { pg.blocks = slices.Insert(pg.blocks, pg.at(b.off), b) }
+func (pg *page) block(off uint16) *block { return pg.blockAt(placeOf(off, false)) }
+
+func (pg *page) insert(b *block) { pg.blocks = slices.Insert(pg.blocks, pg.at(b.place()), b) }
 
 func key(mem []byte) uintptr { return uintptr(unsafe.Pointer(&mem[0])) }
 
@@ -161,6 +177,7 @@ const (
 	xMiss          // a load or store reached an address that is not in the table
 	xBudget        // the budget does not cover the block at pc
 	xStep          // the instruction at pc is the interpreter's
+	xGroup         // the bytes of a group (groups.go) are not in the table
 	xLink          // continue at the pc in slotA, and fill the link slot in slotAux (linkOff)
 )
 
@@ -173,13 +190,14 @@ type exitDesc struct {
 	site   uintptr // xChain: the branch to redirect
 	stub   uintptr // xChain: where the branch goes while it leads to no block
 	resume uintptr // xMiss: the instruction's code
-	steps  int     // xStep: instructions for the interpreter
+	steps  int     // xStep: instructions for the interpreter; xGroup: of the block given back
 	// xStep: the instruction at pc is a SYSCALL, which the engine runs
 	// itself (run).
 	syscall bool
-	size    uint8 // xMiss: of the access
+	size    uint16 // xMiss: of the access; xGroup: of all of them
 	write   bool
 	align   bool
+	apart   bool // xGroup: one that is not the first writes
 	// On an AArch64 host: the host's carry flag is the guest's as it is,
 	// not inverted as it is kept between blocks.
 	carry bool
@@ -246,6 +264,8 @@ type engine struct {
 	// gate is the CPU's lock on a CPU of several (CPU.SetGate), which
 	// CPU.Native takes in machine code.
 	gate *host.Gate
+	// plain says that the block to find is one without groups.
+	plain bool
 	// linking says that the block that translate makes may jump
 	// straight to the other blocks of its page.
 	linking bool
@@ -976,7 +996,8 @@ func (e *engine) findIn(pc uint64, v *view, fresh, keep bool) (b *block, once bo
 	// page is looked at before a new one is made: the kernel may have put
 	// the code there, and says so only where it changed code.
 	// If only other bytes than those of its blocks changed, that is all.
-	b = pg.block(uint16(pc & 0xfff))
+	place := placeOf(uint16(pc&0xfff), e.plain)
+	b = pg.blockAt(place)
 	next := pc&^0xfff + 1<<12
 	if fresh || v.loose || v.gen != pg.gen || b == nil && !bytes.Equal(pg.mem, pg.was) && !e.refresh(pg) || b != nil && !e.tailHolds(b, next) {
 		e.stats.Compares++
@@ -1004,7 +1025,7 @@ func (e *engine) findIn(pc uint64, v *view, fresh, keep bool) (b *block, once bo
 		e.xput(vpn, pg.mem)
 		v.note(vpn)
 		e.lead(v, pc)
-		b = pg.block(uint16(pc & 0xfff))
+		b = pg.blockAt(place)
 	} else if v.led != e.jcGen {
 		// The jump cache was emptied since, and the executable pages
 		// were not (a switch to an address space that the engine kept).
@@ -1126,7 +1147,7 @@ func (e *engine) put(blocks []*block, at uint64) {
 	next := at + 1<<12
 	for _, b := range blocks {
 		pc := at | uint64(b.off)
-		if j := &e.st.jc[jcIndex(pc)]; b.entry != 0 && j.host == 0 && e.tailHolds(b, next) {
+		if j := &e.st.jc[jcIndex(pc)]; b.entry != 0 && !b.plain && j.host == 0 && e.tailHolds(b, next) {
 			e.jump(pc, b.entry)
 		}
 	}
@@ -1137,9 +1158,9 @@ func (e *engine) put(blocks []*block, at uint64) {
 // what the guest has there now. Its caller holds the code's lock.
 func (e *engine) findLoose(pc uint64, v *view) *block {
 	pg := v.pg
-	off := uint16(pc & 0xfff)
+	place := placeOf(uint16(pc&0xfff), e.plain)
 	for range 2 {
-		b := pg.block(off)
+		b := pg.blockAt(place)
 		if b == nil {
 			if !bytes.Equal(pg.mem, pg.was) {
 				e.revalidate(v)
@@ -1159,7 +1180,7 @@ func (e *engine) findLoose(pc uint64, v *view) *block {
 			return b
 		}
 		// The page after is another, or has other bytes: the block goes.
-		pg.blocks = slices.Delete(pg.blocks, pg.at(off), pg.at(off)+1)
+		pg.blocks = slices.Delete(pg.blocks, pg.at(place), pg.at(place)+1)
 		b.dropped = true
 		pg.tails--
 		pg.gen++
@@ -1312,7 +1333,7 @@ func isSyscall(mem []byte, off int) bool {
 func (e *engine) translate(pc uint64, pg *page) *block {
 	mem := pg.was
 	off := int(pc & 0xfff)
-	b := &block{off: uint16(off), page: pg}
+	b := &block{off: uint16(off), page: pg, plain: e.plain}
 	pg.insert(b)
 
 	insts, joined := e.decodeBlock(mem, off, pc&^0xfff+1<<12, pg)
@@ -1348,8 +1369,10 @@ func (e *engine) translate(pc uint64, pg *page) *block {
 func (e *engine) link(id uint64) {
 	d := e.exits.at(id)
 	site, resets := d.site, e.seen
+	e.plain = d.kind == xGroup
 	b, once := e.find(e.pcOf(d))
-	if b == nil || b.entry == 0 || once {
+	e.plain = false
+	if b == nil || b.entry == 0 || once || b.plain && b.tail != nil {
 		return
 	}
 	// Another engine may have dropped the block since, or started the
@@ -1387,6 +1410,22 @@ func (e *engine) probe(id uint64, d *exitDesc) uintptr {
 	e.exits.publish()
 	e.probes[id] = at
 	return at
+}
+
+// fillGroup is fill for the accesses of a group, whose address is in slotA:
+// the first of them reads or writes the page as the exit says.
+func (e *engine) fillGroup(d *exitDesc) uintptr {
+	if e.spansPages(d) || e.fillPage(e.st.slot[slotA], d.write) == nil {
+		return 0
+	}
+	return d.resume
+}
+
+// spansPages reports whether the bytes at the address in slotA that exit d
+// is about are in two pages.
+func (e *engine) spansPages(d *exitDesc) bool {
+	va := e.st.slot[slotA]
+	return va>>12 != (va+uint64(d.size)-1)>>12
 }
 
 // pcOf is the guest pc of exit d, which the code that is running took.
@@ -1547,6 +1586,7 @@ func (e *engine) run(left *uint64, irq *uint32) (steps uint64) {
 	steps = 1
 	holding, held := false, uint64(0) // the budget without the interrupt
 	linking := uint32(0)              // xLink: the slot to fill, plus one
+	plain := false                    // xGroup: the block to go on in has no groups
 	call := false                     // the exit was to a SYSCALL (exitDesc.syscall)
 	hold := func() {
 		if !holding && irq != nil && *irq != 0 {
@@ -1564,14 +1604,16 @@ run:
 		var entry uintptr
 		if took {
 			// The exit's.
-		} else if j := &st.jc[jcIndex(pc)]; j.host != 0 && -j.neg == pc {
+		} else if j := &st.jc[jcIndex(pc)]; !plain && j.host != 0 && -j.neg == pc {
 			entry = uintptr(j.host)
 			if linking != 0 {
 				e.setLink(linking-1, entry)
 			}
 		} else {
 			resets := e.seen
+			e.plain = plain
 			b, once := e.find(pc)
+			e.plain = false
 			if resets != e.seen {
 				linking = 0 // of the code before
 			}
@@ -1582,7 +1624,7 @@ run:
 				}
 				break run
 			}
-			if !once {
+			if !once && !plain {
 				e.jump(pc, b.entry)
 				if linking != 0 {
 					e.setLink(linking-1, b.entry)
@@ -1591,7 +1633,7 @@ run:
 			entry = b.entry
 		}
 		if !took {
-			linking = 0
+			linking, plain = 0, false
 			st.slot[slotA] = pc
 		}
 		for {
@@ -1610,6 +1652,14 @@ run:
 			}
 			e.keptFlags(d)
 			last = d
+			if d.kind == xGroup && !d.apart {
+				if entry = e.fillGroup(d); entry != 0 {
+					st.slot[slotBudget] -= uint64(d.steps)
+					e.stats.Fills++
+					hold()
+					continue
+				}
+			}
 			if d.kind != xMiss {
 				switch pc = e.pcOf(d); d.kind {
 				case xJump:
@@ -1619,6 +1669,16 @@ run:
 				case xChain:
 					e.link(st.slot[slotInfo])
 					hold()
+				case xGroup:
+					if !d.apart && !e.spansPages(d) {
+						// Its first access faults, or is the
+						// interpreter's.
+						e.stats.Why[3]++
+						break run
+					}
+					e.link(st.slot[slotInfo])
+					hold()
+					plain = true
 				case xBudget:
 					e.stats.Why[1]++
 					steps = st.slot[slotBudget]

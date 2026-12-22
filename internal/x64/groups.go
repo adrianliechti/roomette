@@ -1,6 +1,10 @@
 package x64
 
-import x "golang.org/x/arch/x86/x86asm"
+import (
+	"math/bits"
+
+	x "golang.org/x/arch/x86/x86asm"
+)
 
 // Most of what translated code does besides the guest's own work is to
 // look an address up in the table of pages, once for every access. Code
@@ -176,10 +180,8 @@ func (f *follow) run(i *x.Inst) {
 			return
 		}
 	}
-	for g := range ofPage {
-		if clobbers(i, g) {
-			f.lose(g)
-		}
+	for m := clobbers(i); m != 0; m &= m - 1 {
+		f.lose(bits.TrailingZeros16(m))
 	}
 }
 
@@ -342,32 +344,37 @@ func groupable(i *x.Inst) (base int, disp int64, ok bool) {
 	return int(m.Base - x.RAX), m.Disp, true
 }
 
-// clobbers reports whether instruction i may change general register g.
-func clobbers(i *x.Inst, g int) bool {
-	named := func(a x.Arg) bool {
-		r, ok := a.(x.Reg)
-		if !ok {
-			return false
+// clobbers returns the general registers that instruction i may change, a
+// bit for each.
+func clobbers(i *x.Inst) uint16 {
+	named := func(a x.Arg) uint16 {
+		if r, ok := a.(x.Reg); ok {
+			if n, _, _ := RegInfo(r); n >= 0 {
+				return 1 << n
+			}
 		}
-		n, _, _ := RegInfo(r)
-		return n == g
+		return 0
 	}
-	const ax, dx = 0, 2
+	const (
+		ax  = 1 << 0
+		dx  = 1 << 2
+		all = 1<<16 - 1
+	)
 	switch i.Op {
 	case x.MUL, x.DIV, x.IDIV:
-		return g == ax || g == dx
+		return ax | dx
 	case x.IMUL:
 		if i.Args[1] == nil {
-			return g == ax || g == dx
+			return ax | dx
 		}
 	case x.CWD, x.CDQ, x.CQO:
-		return g == dx
+		return dx
 	case x.CBW, x.CWDE, x.CDQE, x.LAHF:
-		return g == ax
+		return ax
 	case x.XCHG, x.XADD, OpMULX:
-		return named(i.Args[0]) || named(i.Args[1])
+		return named(i.Args[0]) | named(i.Args[1])
 	case x.CMPXCHG:
-		return g == ax || named(i.Args[0])
+		return ax | named(i.Args[0])
 	case x.MOVSB, x.MOVSW, x.MOVSD, x.MOVSQ, x.STOSB, x.STOSW, x.STOSD, x.STOSQ,
 		x.LODSB, x.LODSW, x.LODSD, x.LODSQ, x.CMPSB, x.CMPSW, x.CMPSD, x.CMPSQ,
 		x.SCASB, x.SCASW, x.SCASD, x.SCASQ, x.INSB, x.INSW, x.INSD, x.OUTSB, x.OUTSW, x.OUTSD,
@@ -375,7 +382,7 @@ func clobbers(i *x.Inst, g int) bool {
 		x.SYSCALL, x.SYSRET, x.CMPXCHG8B, x.CMPXCHG16B,
 		x.PUSH, x.POP, x.PUSHF, x.PUSHFQ, x.POPF, x.POPFQ, x.CALL, x.RET, x.ENTER, x.LEAVE,
 		x.IRET, x.IRETD, x.IRETQ, x.PCMPESTRI, x.PCMPISTRI, x.VPCMPESTRI, x.VPCMPISTRI, x.FNSTSW, x.IN, x.RDRAND:
-		return true
+		return all
 	}
 	return named(i.Args[0])
 }
