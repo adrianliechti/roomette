@@ -200,7 +200,8 @@ func (c *Code) reset() {
 			b.dropped = true
 		}
 		pg.blocks, pg.far, pg.links, pg.heads, pg.tails = nil, nil, nil, nil, 0
-		pg.gen++
+		pg.index.Reset()
+		pg.gen.Add(1)
 	}
 	c.layout()
 	c.sites = c.sites[:0]

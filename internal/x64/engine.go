@@ -129,11 +129,14 @@ type page struct {
 	// far has those that something besides the branches of the page's own
 	// code led to, which a jump cache is to have: calls, returns, and
 	// jumps from other pages.
-	far   []farBlock
+	far []farBlock
+	// index finds those of far that do not end in the page after, without
+	// the code's lock (engine.quick).
+	index host.Index[block]
 	links []uint64 // the exits whose branches go straight to a block of the page
 	// gen counts the times that blocks of the page were dropped: an
 	// engine that found them before has to look again.
-	gen uint64
+	gen atomic.Uint64
 
 	tails int     // its blocks that end in the page after
 	heads []*page // the pages with a block that ends in this one
@@ -183,7 +186,26 @@ func (pg *page) block(off uint16) *block { return pg.blockAt(placeOf(off, false)
 
 // sift takes the blocks that were dropped out of far.
 func (pg *page) sift() {
+	n := len(pg.far)
 	pg.far = slices.DeleteFunc(pg.far, func(f farBlock) bool { return f.b.dropped })
+	if len(pg.far) == n {
+		return
+	}
+	pg.index.Reset()
+	for i := range pg.far {
+		if f := &pg.far[i]; !f.tail {
+			pg.index.Put(f.off, f.b)
+		}
+	}
+}
+
+// lists adds a block to far.
+func (pg *page) lists(b *block) {
+	b.far = true
+	pg.far = append(pg.far, farBlock{b.entry, b, b.off, b.tail != nil})
+	if b.tail == nil {
+		pg.index.Put(b.off, b)
+	}
 }
 
 func (pg *page) insert(b *block) { pg.blocks = slices.Insert(pg.blocks, pg.at(b.place()), b) }
@@ -603,7 +625,7 @@ func (e *engine) notePage(mem []byte) *view {
 	v.pg = e.pageOf(mem)
 	// Nothing leads to the blocks from here yet, and the mapping is
 	// fresh: find compares them before they run.
-	v.gen = v.pg.gen
+	v.gen = v.pg.gen.Load()
 	e.unlock()
 	e.views[key(mem)] = v
 	return v
@@ -787,10 +809,10 @@ func (e *engine) checkTails(v *view, next uint64) (kept bool) {
 		clear(pg.blocks[len(blocks):])
 		pg.blocks = blocks
 		pg.sift()
-		pg.gen++
+		pg.gen.Add(1)
 		e.unlink(pg)
 		e.unseen(v)
-		v.gen = pg.gen
+		v.gen = pg.gen.Load()
 	}
 	if after == nil || pg.tails == 0 {
 		return true
@@ -836,7 +858,7 @@ func (e *engine) revalidate(v *view) {
 		}
 	}
 	if len(kept) != len(pg.blocks) {
-		pg.gen++
+		pg.gen.Add(1)
 		pg.sift()
 	}
 	clear(pg.blocks[len(kept):])
@@ -849,7 +871,7 @@ func (e *engine) revalidate(v *view) {
 	}
 	pg.was, e.snap = now, pg.was
 	e.unseen(v)
-	v.gen = pg.gen
+	v.gen = pg.gen.Load()
 	e.behead(pg)
 }
 
@@ -878,7 +900,7 @@ func (e *engine) changed(mem []byte) bool {
 	}
 	e.lock()
 	pg := v.pg
-	same := v.gen == pg.gen && (bytes.Equal(pg.mem, pg.was) || e.refresh(pg))
+	same := v.gen == pg.gen.Load() && (bytes.Equal(pg.mem, pg.was) || e.refresh(pg))
 	e.unlock()
 	if !same {
 		e.loosen(v)
@@ -1003,19 +1025,40 @@ func (e *engine) find(pc uint64) (b *block, once bool) {
 	if v == nil {
 		v = e.notePage(mem)
 	}
+	if e.several && !fresh {
+		if b := e.quick(pc, v); b != nil {
+			return b, false
+		}
+	}
 	// Whether the view may be tight again, if it is loose: what the
 	// owner says of that it may ask the other CPUs, who take the lock.
 	keep := !v.loose || e.keep(mem)
 	e.lock()
 	b, once = e.findIn(pc, v, fresh, keep)
 	if b != nil && !b.far && !e.near && !b.plain && b.entry != 0 {
-		b.far = true
-		b.page.far = append(b.page.far, farBlock{b.entry, b, b.off, b.tail != nil})
+		b.page.lists(b)
 	}
 	e.unlock()
 	e.led()
 	e.follow()
 	return b, once
+}
+
+// quick is find without the code's lock, which the engines of a guest whose
+// programs start take turns for: another one may have it for as long as it
+// makes a block. It returns a block of the page's far, if this engine may
+// run it as it is, or nil if find has to look. Another engine may drop the
+// block meanwhile, as it may once find has given up the lock: this one
+// hears of the store too.
+func (e *engine) quick(pc uint64, v *view) *block {
+	if e.near || e.plain || v.loose || v.led != e.jcGen || v.gen != v.pg.gen.Load() {
+		return nil
+	}
+	b := v.pg.index.Get(uint16(pc & 0xfff))
+	if b != nil {
+		v.note(pc >> 12)
+	}
+	return b
 }
 
 // findIn is find in the view v of the page of pc, under the code's lock.
@@ -1028,7 +1071,7 @@ func (e *engine) findIn(pc uint64, v *view, fresh, keep bool) (b *block, once bo
 	place := placeOf(uint16(pc&0xfff), e.plain)
 	b = pg.blockAt(place)
 	next := pc&^0xfff + 1<<12
-	if fresh || v.loose || v.gen != pg.gen || b == nil && !bytes.Equal(pg.mem, pg.was) && !e.refresh(pg) || b != nil && !e.tailHolds(b, next) {
+	if fresh || v.loose || v.gen != pg.gen.Load() || b == nil && !bytes.Equal(pg.mem, pg.was) && !e.refresh(pg) || b != nil && !e.tailHolds(b, next) {
 		e.stats.Compares++
 		if v.loose && !keep {
 			return e.findLoose(pc, v), true
@@ -1039,9 +1082,9 @@ func (e *engine) findIn(pc uint64, v *view, fresh, keep bool) (b *block, once bo
 		if !bytes.Equal(pg.mem, pg.was) {
 			e.revalidate(v)
 		}
-		if v.gen != pg.gen {
+		if v.gen != pg.gen.Load() {
 			e.unseen(v)
-			v.gen = pg.gen
+			v.gen = pg.gen.Load()
 		}
 		if v.loose {
 			e.tighten(v)
@@ -1213,11 +1256,11 @@ func (e *engine) findLoose(pc uint64, v *view) *block {
 		b.dropped = true
 		pg.sift()
 		pg.tails--
-		pg.gen++
+		pg.gen.Add(1)
 		e.stats.Drops++
 		e.unlink(pg)
 		e.unseen(v)
-		v.gen = pg.gen
+		v.gen = pg.gen.Load()
 	}
 	return nil
 }
@@ -1367,6 +1410,12 @@ func (e *engine) translate(pc uint64, pg *page) *block {
 	pg.insert(b)
 
 	insts, joined := e.decodeBlock(mem, off, pc&^0xfff+1<<12, pg)
+	if n := len(insts) - 1; b.plain && n > 0 && insts[n].tail != nil {
+		// Nothing jumps straight to a block that ends in the next page,
+		// nor does a jump cache have one without groups: the engine
+		// would have to lead to it each time (link).
+		insts = insts[:n]
+	}
 	for {
 		if len(insts) == 0 {
 			e.stats.Untranslated++

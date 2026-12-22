@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -202,11 +203,13 @@ type page struct {
 	// far has those that something besides the branches of the page's own
 	// code led to, which a jump cache is to have: calls, returns, and
 	// jumps from other pages.
-	far   []farBlock
+	far []farBlock
+	// index finds those of far without the code's lock (Engine.quick).
+	index host.Index[block]
 	links []uint64 // the exits whose branches go straight to a block of the page
 	// gen counts the times that blocks of the page were dropped: an
 	// engine that found them before has to look again.
-	gen uint64
+	gen atomic.Uint64
 }
 
 // A view is what an engine knows of a page that has code.
@@ -706,7 +709,7 @@ func (e *Engine) notePage(ppn uint64) *view {
 	}
 	// Nothing leads to the blocks from here yet, and the mapping is
 	// fresh: find compares them before they run.
-	v.gen = pg.gen
+	v.gen = pg.gen.Load()
 	e.unlock()
 	v.pg = pg
 	e.views[ppn] = v
@@ -822,7 +825,7 @@ func (e *Engine) Changed(page []byte) bool {
 	e.lock()
 	pg := v.pg
 	now := e.PageBytes(pg.ppn)
-	same := v.gen == pg.gen && (bytes.Equal(now, pg.was) || e.refresh(pg, now))
+	same := v.gen == pg.gen.Load() && (bytes.Equal(now, pg.was) || e.refresh(pg, now))
 	e.unlock()
 	if !same {
 		e.loosen(v)
@@ -961,13 +964,17 @@ func (e *Engine) revalidate(v *view, now []byte) {
 	}
 	if len(kept) != len(pg.blocks) {
 		pg.far = slices.DeleteFunc(pg.far, func(f farBlock) bool { return f.b.dropped })
-		pg.gen++
+		pg.index.Reset()
+		for i := range pg.far {
+			pg.index.Put(pg.far[i].off, pg.far[i].b)
+		}
+		pg.gen.Add(1)
 	}
 	clear(pg.blocks[len(kept):])
 	pg.blocks = kept
 	pg.was, e.snap = now, pg.was
 	e.unseen(v)
-	v.gen = pg.gen
+	v.gen = pg.gen.Load()
 }
 
 // icache is IC IVAU of va: the guest says that there is new code at va,
@@ -1042,6 +1049,11 @@ func (e *Engine) find(pc uint64) (b *block, once bool) {
 	if v == nil {
 		v = e.notePage(ppn)
 	}
+	if e.several && !fresh {
+		if b := e.quick(pc, v); b != nil {
+			return b, false
+		}
+	}
 	// Whether the view may be tight again, if it is loose: what the
 	// owner says of that it may ask the other CPUs, who take the lock.
 	keep := !v.loose || e.keep(ppn)
@@ -1050,10 +1062,28 @@ func (e *Engine) find(pc uint64) (b *block, once bool) {
 	if b != nil && !b.far && !e.near && b.entry != 0 {
 		b.far = true
 		b.page.far = append(b.page.far, farBlock{b.entry, b, uint16(pc & 0xfff)})
+		b.page.index.Put(uint16(pc&0xfff), b)
 	}
 	e.unlock()
 	e.led()
 	return b, once
+}
+
+// quick is find without the code's lock, which the engines of a guest whose
+// programs start take turns for: another one may have it for as long as it
+// makes a block. It returns a block of the page's far, if this engine may
+// run it as it is, or nil if find has to look. Another engine may drop the
+// block meanwhile, as it may once find has given up the lock: this one
+// hears of the store too.
+func (e *Engine) quick(pc uint64, v *view) *block {
+	if e.near || v.loose || v.led != e.jcGen || v.gen != v.pg.gen.Load() {
+		return nil
+	}
+	b := v.pg.index.Get(uint16(pc & 0xfff))
+	if b != nil {
+		v.note(pc >> 12)
+	}
+	return b
 }
 
 // findIn is find in the view v of the page of pc, under the code's lock.
@@ -1066,7 +1096,7 @@ func (e *Engine) findIn(pc uint64, v *view, fresh, keep bool) (b *block, once bo
 	// If only other bytes than those of its blocks changed, that is all.
 	now := e.PageBytes(ppn)
 	b = pg.block(pc & 0xfff)
-	if fresh || v.loose || v.gen != pg.gen || b == nil && !bytes.Equal(now, pg.was) && !e.refresh(pg, now) {
+	if fresh || v.loose || v.gen != pg.gen.Load() || b == nil && !bytes.Equal(now, pg.was) && !e.refresh(pg, now) {
 		e.Stats.Sums++
 		if v.loose && !keep {
 			return e.findLoose(pc, v), true
@@ -1077,9 +1107,9 @@ func (e *Engine) findIn(pc uint64, v *view, fresh, keep bool) (b *block, once bo
 		if !bytes.Equal(now, pg.was) {
 			e.revalidate(v, now)
 		}
-		if v.gen != pg.gen {
+		if v.gen != pg.gen.Load() {
 			e.unseen(v)
-			v.gen = pg.gen
+			v.gen = pg.gen.Load()
 		}
 		if v.loose {
 			e.tighten(v)
