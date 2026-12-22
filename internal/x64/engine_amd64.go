@@ -89,6 +89,7 @@ const (
 	slotUpperSet = slotUpper + 6
 	nSlots       = slotUpper + 4 + 4
 	slotNone     = nSlots - 1 // always zero
+	slotLink     = slotAux    // the number of the link slot that asm.resolver fills
 
 	tlbOff = nSlots * 8
 	jcOff  = tlbOff + tlbSize*32
@@ -200,11 +201,8 @@ func (e *Code) emitStubs() {
 		a.movImm(false, slot(slotInfo), faultInfo)
 		faulted = a.jmp()
 	}
-	// Where a jump through a link slot that is not filled yet goes, with
-	// its exit in hB (translator.jump).
 	resolver := len(a.b)
-	a.movTo(false, slot(slotInfo), hB)
-	resolved := a.jmp()
+	resolved := a.resolver()
 	enter := len(a.b)
 	a.mov(true, hSt, xr(hRDI))
 	if e.faulting {
@@ -350,6 +348,39 @@ func (e *Code) emitStubs() {
 	e.stubs = e.pos
 }
 
+// resolver makes the code that a jump through a link slot goes to while the
+// slot is not filled, with the slot's number in hB and the guest's pc in hA
+// (translator.jump). Where the jump cache has the block, it fills the slot
+// and goes on there; else it leaves through linkExit, by the jump at the
+// offset that it returns, and the engine fills the slot (engine.run). A
+// program that compiles code while it runs has its slots emptied again and
+// again (engine.unlinkSlots), and the way through the engine is a hundred
+// times as long as this one. It changes no flag: the guest's are on their
+// way to the block.
+func (a *asm) resolver() (out int) {
+	links := int32(linkOff)
+	a.movTo(true, slot(slotLink), hB)
+	a.mov(true, hC, xr(hRCX))
+	a.jcFind()
+	hit := a.jrcxz()
+	a.mov(true, hRCX, xr(hC))
+	a.movImm(false, slot(slotInfo), linkExit)
+	out = a.jmp()
+	a.bind8(hit)
+	a.mov(true, hB, xmi(hSt, hB, 0, jcOff+8))
+	a.mov(true, hRCX, slot(slotLink))
+	a.movTo(true, xmi(hSt, hRCX, 3, links), hB)
+	// The slot is one more to empty (linkTable).
+	a.mov(true, hB, xm(hSt, links+linkFilled))
+	a.movTo(false, xmi(hSt, hB, 2, links+linkList), hRCX)
+	a.lea(true, hB, xm(hB, 1))
+	a.movTo(true, xm(hSt, links+linkFilled), hB)
+	a.mov(true, hB, xr(hRCX))
+	a.mov(true, hRCX, xr(hC))
+	a.jmpMem(xmi(hSt, hB, 3, links))
+	return out
+}
+
 // watch has a fault of translated code go on at the start of the code
 // (emitStubs), where the host lets it. The budget is then in the host's
 // stack pointer, which translated code has no other use for: a block is
@@ -361,20 +392,27 @@ func (c *Code) watch() {
 	c.faulting = c.unwatch != nil
 }
 
-// jcIndex is the place in the jump cache of the block at pc: its low bits,
-// which one PDEP of translated code takes (translator.jcFind). The AArch64
-// host's adds the bits above them, which takes more instructions here than
-// the places that it saves are worth.
-func jcIndex(pc uint64) uint64 { return pc & (jcSize - 1) }
+// jcIndex is the place in the jump cache of the block at pc: its low bits
+// but for the last jcSkip, which a rotation and one PDEP of translated code
+// take (asm.jcFind). The AArch64 host's adds the bits above them, which
+// takes more instructions here than the places that it saves are worth.
+func jcIndex(pc uint64) uint64 { return pc >> jcSkip & (jcSize - 1) }
+
+// jcSkip is how many of a pc's low bits have no say in its place in the
+// jump cache: blocks that start within 1<<jcSkip bytes of each other share
+// one, which few do that anything but a branch of their own page goes to.
+// The code of a page then has its places in 16 KiB of the jump cache, a
+// quarter of what it takes with the bits: the processor has the cache's
+// lines and pages at hand for four times the code.
+const jcSkip = 2
 
 // mapState is the memory of the state of an address space, and all of it,
 // with the link slots right after the state.
-func mapState(size int, resolver uintptr) (mem, all []byte, err error) {
-	all, err = host.MapTable(int(linkOff) + linkSlots*8)
+func mapState(size int) (mem, all []byte, err error) {
+	all, err = host.MapTable(int(linkOff + unsafe.Sizeof(linkTable{})))
 	if err != nil {
 		return nil, nil, err
 	}
-	fillLinks(all[linkOff:], resolver)
 	return all[:size:linkOff], all, nil
 }
 

@@ -498,18 +498,19 @@ func (e *engine) probeStub(d *exitDesc) uintptr {
 
 // jcFind puts the place of the jump cache's entry for the pc in hA in hB,
 // and in RCX what is zero if the entry is the pc's.
-func (t *translator) jcFind() {
+func (a *asm) jcFind() {
+	a.rorx(hB, hA, jcSkip)
 	if hostSlowPDEP {
 		// The low bits to the top, and from there round to where PDEP
 		// puts them.
-		t.movImm32(hRCX, 64-jcBits)
-		t.shiftx(1, hB, hA, hRCX) // SHLX
-		t.rorx(hB, hB, 64-jcBits-4)
+		a.movImm32(hRCX, 64-jcBits)
+		a.shiftx(1, hB, hB, hRCX) // SHLX
+		a.rorx(hB, hB, 64-jcBits-4)
 	} else {
-		t.vexIns(2, 3, true, hA, hB, slot(slotJcMask), 0xf5) // PDEP hB, hA, [mask]
+		a.vexIns(2, 3, true, hB, hB, slot(slotJcMask), 0xf5) // PDEP hB, hB, [mask]
 	}
-	t.mov(true, hRCX, xmi(hSt, hB, 0, jcOff))
-	t.lea(true, hRCX, xmi(hRCX, hA, 0, 0))
+	a.mov(true, hRCX, xmi(hSt, hB, 0, jcOff))
+	a.lea(true, hRCX, xmi(hRCX, hA, 0, 0))
 }
 
 // jump continues at a guest pc that is known now: target is from the start
@@ -533,18 +534,15 @@ func (t *translator) jump(target int64) {
 		// Another page may be mapped differently by the time this runs,
 		// so the cache of the current mappings decides.
 		t.pcConst(hA, target)
-		if t.e.linking && t.e.linkCount < linkSlots {
+		if t.e.linking {
 			// Or the address space's link slot of the jump, filled
-			// in when it first runs (linkOff).
-			i := t.e.linkCount
-			t.e.linkCount++
-			d := exitDesc{kind: xLink, k: t.n, link: i}
-			d.kept, d.valid = t.valid != fAll, t.valid
-			id := t.e.exits.add(d)
-			t.exits = append(t.exits, id)
-			t.movImm32(hB, uint32(id))
-			t.jmpMem(xm(hSt, int32(linkOff)+8*int32(i)))
-			return
+			// in when it first runs (linkOff). The block is over: its
+			// flags are the guest's, and nothing is to refund.
+			if i, ok := t.e.newLink(); ok {
+				t.movImm32(hB, i)
+				t.jmpMem(xm(hSt, int32(linkOff)+8*int32(i)))
+				return
+			}
 		}
 		t.probe()
 		return
@@ -1649,10 +1647,10 @@ func (e *engine) emitBlock(b *block, insts []tinst, mem []byte, joined bool) (*t
 	t.groups = planGroups(len(insts), func(i int) *x.Inst { return &insts[i].inst },
 		func(i int) access { return groupAccess(&insts[i]) }, t.in, t.groups)
 	mark := e.exits.n
-	links := len(pg.links)
+	links, slots := len(pg.links), e.linkCount
 	fail := func() (*translator, bool) {
 		// Nothing of this attempt stays.
-		e.exits.n = mark
+		e.exits.n, e.linkCount = mark, slots
 		pg.links = pg.links[:links]
 		e.bytes = t.b[:0]
 		return t, false

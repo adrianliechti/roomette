@@ -5,6 +5,7 @@ package x64
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"unsafe"
@@ -74,10 +75,13 @@ type Code struct {
 	unwatch  func()
 	sites    []budgetSite
 	// On an x86-64 host, where a jump to a block of another page goes
-	// while its link slot is not filled (linkSlots), and how many such
-	// jumps there are.
+	// while its link slot is not filled (linkSlots), how many such jumps
+	// there are, how many of the slots go there in the tables that an
+	// engine runs with (tables.readyLinks), and the engines that do.
 	linkResolver uintptr
 	linkCount    uint32
+	linkReady    uint32
+	engines      []*engine
 
 	pages map[uintptr]*page
 	exits exitTable
@@ -146,9 +150,34 @@ func (c *Code) ready() bool {
 	c.layout()
 	c.pages = map[uintptr]*page{}
 	c.probes = map[uint64]uintptr{}
-	c.exits.add(exitDesc{kind: xJump}) // landing's
-	c.exits.publish()
+	c.ownExits()
 	return true
+}
+
+// ownExits adds the exits that are not a block's: number 0 is landing's, and
+// linkExit linkResolver's.
+func (c *Code) ownExits() {
+	c.exits.add(exitDesc{kind: xJump})
+	c.exits.add(exitDesc{kind: xLink})
+	c.exits.publish()
+}
+
+const linkExit = 1
+
+// newLink takes the link slot of one more jump, unless all are taken. Its
+// caller holds the lock.
+func (c *Code) newLink() (uint32, bool) {
+	if c.linkCount == c.linkReady {
+		if c.linkReady == linkSlots {
+			return 0, false
+		}
+		c.linkReady += linkChunk
+		for _, e := range c.engines {
+			e.tables.readyLinks(c.linkReady)
+		}
+	}
+	c.linkCount++
+	return c.linkCount - 1, true
 }
 
 // reset forgets every block. With several translators no CPU runs the code.
@@ -168,8 +197,7 @@ func (c *Code) reset() {
 	c.pages = map[uintptr]*page{}
 	c.probes = map[uint64]uintptr{}
 	c.exits.n = 0
-	c.exits.add(exitDesc{kind: xJump}) // landing's
-	c.exits.publish()
+	c.ownExits()
 	c.resets++
 	c.full.Store(false)
 }
@@ -300,9 +328,10 @@ const (
 )
 
 // close is for a translator that no longer uses the code.
-func (c *Code) close() {
+func (c *Code) close(e *engine) {
 	c.lock()
 	c.users--
+	c.engines = slices.DeleteFunc(c.engines, func(o *engine) bool { return o == e })
 	last := c.users == 0 && c.mapped
 	c.unlock()
 	if last {

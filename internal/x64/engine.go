@@ -159,7 +159,7 @@ const (
 	xMiss          // a load or store reached an address that is not in the table
 	xBudget        // the budget does not cover the block at pc
 	xStep          // the instruction at pc is the interpreter's
-	xLink          // continue at the pc in slotA, and fill the link slot of the jump (linkOff)
+	xLink          // continue at the pc in slotA, and fill the link slot in slotAux (linkOff)
 )
 
 type exitDesc struct {
@@ -175,8 +175,7 @@ type exitDesc struct {
 	// xStep: the instruction at pc is a SYSCALL, which the engine runs
 	// itself (run).
 	syscall bool
-	link    uint32 // xLink: the slot
-	size    uint8  // xMiss: of the access
+	size    uint8 // xMiss: of the access
 	write   bool
 	align   bool
 	// On an AArch64 host: the host's carry flag is the guest's as it is,
@@ -317,6 +316,10 @@ func (e *engine) ready() bool {
 		return false
 	}
 	e.tables = newTables(e.landing, e.linkResolver)
+	e.lock()
+	e.engines = append(e.engines, e)
+	e.readyLinks(e.linkReady)
+	e.unlock()
 	for i := range e.kept {
 		e.kept[i].pgd = noPage
 	}
@@ -332,7 +335,7 @@ func (e *engine) ready() bool {
 
 func (e *engine) close() {
 	if e.Code != nil {
-		e.Code.close()
+		e.Code.close(e)
 	}
 	if e.budget != nil {
 		host.Release(e.budget)
@@ -877,10 +880,10 @@ func (e *engine) unmap(vpn uint64) {
 		e.leading = e.leading[:0]
 	}
 	// Each of the page's places for an instruction has one entry of the
-	// jump cache.
-	for off := range uint64(1 << 12) {
+	// jump cache, which 1<<jcSkip of them share.
+	for off := uint64(0); off < 1<<12; off += 1 << jcSkip {
 		i := jcIndex(vpn<<12 | off)
-		if j := &e.st.jc[i]; j.host != 0 && -j.neg == vpn<<12|off {
+		if j := &e.st.jc[i]; j.host != 0 && -j.neg>>12 == vpn {
 			*j = jcEntry{neg: emptyNeg(i)}
 		}
 	}
@@ -1564,7 +1567,11 @@ run:
 				e.setLink(linking-1, entry)
 			}
 		} else {
+			resets := e.seen
 			b, once := e.find(pc)
+			if resets != e.seen {
+				linking = 0 // of the code before
+			}
 			if b == nil || b.entry == 0 {
 				e.stats.Why[0]++
 				if b != nil && b.steps > 1 {
@@ -1605,7 +1612,7 @@ run:
 				case xJump:
 					pc = st.slot[slotA]
 				case xLink:
-					pc, linking = st.slot[slotA], d.link+1
+					pc, linking = st.slot[slotA], uint32(st.slot[slotLink])+1
 				case xChain:
 					e.link(st.slot[slotInfo])
 					hold()

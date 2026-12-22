@@ -146,9 +146,9 @@ func TestEngineTurnsDoNotTidy(t *testing.T) {
 			m.pages[pgd][i] = make([]byte, 4096)
 		}
 		for i := range 300 {
-			copy(m.pages[pgd][0][2*i:], []byte{0x75, 0x00}) // jne .+2: each ends a block
+			copy(m.pages[pgd][0][4*i:], []byte{0x75, 0x00, 0x66, 0x90}) // jne .+2; nop: each has a place in the jump cache
 		}
-		m.pages[pgd][0][600] = 0xf4 // hlt
+		m.pages[pgd][0][1200] = 0xf4 // hlt
 	}
 	c.mem = m
 	c.EnableNative()

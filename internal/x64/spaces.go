@@ -36,11 +36,12 @@ type tables struct {
 	// ringLanding is Code.landing, for the ring of calls of a state
 	// that trim empties.
 	ringLanding uintptr
-	// The link slots that are filled (linkSlots), and where they go
-	// otherwise; all is what mapState mapped, the state with its slots.
-	linked   []uint32
-	resolver uintptr
-	all      []byte
+	// Where the link slots go that are not filled, and how many of them
+	// do (readyLinks); all is what mapState mapped, the state with its
+	// slots.
+	resolver   uintptr
+	linksReady uint32
+	all        []byte
 }
 
 // newTables returns empty tables. The state is large, and most of it is
@@ -49,10 +50,10 @@ type tables struct {
 // for what is never touched, and none at all once trim has given it back.
 func newTables(landing uintptr, resolver uintptr) *tables {
 	t := &tables{ringLanding: landing, resolver: resolver}
-	if mem, all, err := mapState(int(unsafe.Sizeof(state{})), resolver); err == nil {
+	if mem, all, err := mapState(int(unsafe.Sizeof(state{}))); err == nil {
 		t.st, t.mem, t.all = (*state)(unsafe.Pointer(&mem[0])), mem, all
 	} else {
-		t.st = (*state)(unsafe.Pointer(&heapState(resolver)[0]))
+		t.st = (*state)(unsafe.Pointer(&heapState(resolver != 0)[0]))
 	}
 	t.st.begin()
 	t.st.unring(landing)
@@ -92,9 +93,9 @@ func (t *tables) trim() {
 	t.tailedUsed = t.tailedUsed[:0]
 	t.jcUsed.reset()
 	t.tlbUsed.reset()
-	t.unlink()
+	t.linksReady = 0 // of slots that are all zero
 	slot := t.st.slot
-	host.EmptyTable(t.mem)
+	host.EmptyTable(t.all)
 	t.st.slot = slot
 	t.st.begin()
 	t.st.unring(t.ringLanding)
@@ -123,6 +124,9 @@ func (e *engine) trim() {
 			t.trim()
 		}
 	}
+	e.lock()
+	e.tables.readyLinks(e.linkReady)
+	e.unlock()
 }
 
 // free gives the memory of every table back for good.
@@ -217,7 +221,10 @@ func (e *engine) switchTo(t *tables) {
 		e.st.disown()
 		t.st.slot = e.st.slot
 		t.st.own()
+		e.lock()
 		e.tables = t
+		t.readyLinks(e.linkReady)
+		e.unlock()
 	}
 }
 
@@ -248,56 +255,78 @@ func (e *engine) forgetAll() {
 // linkOff is how far the link slots of each address space are from its
 // state, on an x86-64 host: right after it. A jump to a block of another
 // page goes to where its slot says, one of the address space's own, as it
-// maps the page: at first to the resolver (Code.linkResolver), which has
-// the engine fill it in (xLink). What empties the jump cache empties the
-// slots (unlink). They take the place of a look in the jump cache, which
-// saves the flags and RCX on an x86-64 host; on an AArch64 host the look
-// costs as little, and there are none.
+// maps the page: at first to the resolver (Code.linkResolver), which fills
+// it in from the jump cache, or has the engine do it (xLink). What empties
+// the jump cache empties the slots (unlink). They take the place of a look
+// in the jump cache, which takes RCX and a line of its own of the
+// processor's cache on an x86-64 host; on an AArch64 host the look costs as
+// little, and there are none.
 var linkOff = (unsafe.Sizeof(state{}) + 4095) &^ 4095
 
 // linkSlots is how many jumps to other pages the code may have link slots
-// for: those after them go by way of the jump cache.
-const linkSlots = 1 << 16
+// for: those after them go by way of the jump cache. A full code of
+// codeSize has fewer. linkChunk is how many of them an engine readies at a
+// time.
+const (
+	linkSlots = 1 << 20
+	linkChunk = 1 << 13
+)
 
-// fillLinks has the link slots in b go to the resolver: where the host
-// can, they all share one page that has it, until one is written to.
-func fillLinks(b []byte, resolver uintptr) {
-	if host.MapFilled(uintptr(unsafe.Pointer(&b[0])), linkSlots*8, uint64(resolver)) == nil {
-		return
-	}
-	l := (*[linkSlots]uint64)(unsafe.Pointer(&b[0]))
-	for i := range l {
-		l[i] = uint64(resolver)
-	}
+// A linkTable is the link slots of an address space, with the numbers of
+// those that are filled, which unlink empties. Only the first ones, up to
+// tables.linksReady, go anywhere.
+type linkTable struct {
+	slot   [linkSlots]uint64
+	filled uint64
+	list   [linkSlots]uint32
 }
+
+const (
+	linkFilled = int32(unsafe.Offsetof(linkTable{}.filled))
+	linkList   = int32(unsafe.Offsetof(linkTable{}.list))
+)
 
 // heapState is mapState for where the host has no memory of its own to
-// give: of the Go heap, which never moves. Only code with a resolver has
-// link slots.
-func heapState(resolver uintptr) []byte {
-	if resolver == 0 {
+// give: of the Go heap, which never moves.
+func heapState(links bool) []byte {
+	if !links {
 		return make([]byte, unsafe.Sizeof(state{}))
 	}
-	b := make([]byte, int(linkOff)+linkSlots*8)
-	fillLinks(b[linkOff:], resolver)
-	return b
+	return make([]byte, linkOff+unsafe.Sizeof(linkTable{}))
 }
 
-// linkTable is the link slots of the tables' state.
-func (t *tables) linkTable() *[linkSlots]uint64 {
-	return (*[linkSlots]uint64)(unsafe.Add(unsafe.Pointer(t.st), linkOff))
+// links is the link slots of the tables' state, or nil if the code has none.
+func (t *tables) links() *linkTable {
+	if t.resolver == 0 {
+		return nil
+	}
+	return (*linkTable)(unsafe.Add(unsafe.Pointer(t.st), linkOff))
+}
+
+// readyLinks has the first n link slots go to the resolver, but for those
+// that do or are filled. Another CPU may run with the tables: no code that
+// uses the new ones is there yet. Its caller holds the code's lock.
+func (t *tables) readyLinks(n uint32) {
+	if t.resolver == 0 || t.linksReady >= n {
+		return
+	}
+	l := t.links().slot[t.linksReady:n]
+	for i := range l {
+		l[i] = uint64(t.resolver)
+	}
+	t.linksReady = n
 }
 
 // unlink has every link slot that is filled go to the resolver again.
 func (t *tables) unlink() {
-	if len(t.linked) == 0 {
+	l := t.links()
+	if l == nil || l.filled == 0 {
 		return
 	}
-	l := t.linkTable()
-	for _, i := range t.linked {
-		l[i] = uint64(t.resolver)
+	for _, i := range l.list[:l.filled] {
+		l.slot[i] = uint64(t.resolver)
 	}
-	t.linked = t.linked[:0]
+	l.filled = 0
 }
 
 func (e *engine) unlinkSlots() {
@@ -308,10 +337,10 @@ func (e *engine) unlinkSlots() {
 
 // setLink fills link slot i of the address space that runs with entry.
 func (e *engine) setLink(i uint32, entry uintptr) {
-	t := e.tables
-	l := t.linkTable()
-	if l[i] == uint64(t.resolver) {
-		t.linked = append(t.linked, i)
+	l := e.links()
+	if l.slot[i] == uint64(e.tables.resolver) {
+		l.list[l.filled] = i
+		l.filled++
 	}
-	l[i] = uint64(entry)
+	l.slot[i] = uint64(entry)
 }

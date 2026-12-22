@@ -83,7 +83,8 @@ const (
 	// slotRing has the address of the last call in the ring of calls
 	// (translator.guestCall).
 	slotRing = 40
-	nSlots   = 44 // the table after the slots at a multiple of its entries
+	nSlots   = 44       // the table after the slots at a multiple of its entries
+	slotLink = slotNone // no link slots here (linkOff)
 
 	tlbOff = nSlots * 8
 )
@@ -293,11 +294,14 @@ func (e *engine) budgetFault() *exitDesc  { panic("x64: a fault of translated co
 // program's is from what it compiled while it ran, shares few places.
 func jcIndex(pc uint64) uint64 { return (pc + bits.RotateLeft64(pc, 64-jcBits)) & (jcSize - 1) }
 
+// jcSkip is how many of a pc's low bits have no say in its place.
+const jcSkip = 0
+
 // mapState is the memory of the state of an address space, and all of it.
 // An x86-64 host has link slots after the state, where a jump to another
 // page costs less than a look in the jump cache; here it costs the same,
 // and translated code has none.
-func mapState(size int, _ uintptr) (mem, all []byte, err error) {
+func mapState(size int) (mem, all []byte, err error) {
 	mem, err = host.MapTable(size)
 	return mem, mem, err
 }
