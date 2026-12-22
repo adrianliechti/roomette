@@ -23,6 +23,13 @@ func TestDirXattrs(t *testing.T) {
 	if err := unix.Setxattr(filepath.Join(path, "f"), xattrUser+"probe", []byte("1"), 0); err != nil {
 		t.Skipf("the host's file system has no user attributes: %v", err)
 	}
+	wantNames := []string{"security.capability", "user.mime_type", "user.probe"}
+	// Some macOS hosts tag new files with provenance. The share must
+	// expose that host attribute alongside the ones this test creates.
+	if _, err := unix.Getxattr(filepath.Join(path, "f"), "com.apple.provenance", nil); err == nil {
+		wantNames = append(wantNames, "user.com.apple.provenance")
+		slices.Sort(wantNames)
+	}
 	if err := d.SetXattr("f", "user.mime_type", []byte("text/plain"), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -52,8 +59,8 @@ func TestDirXattrs(t *testing.T) {
 	}
 	names, err := d.Xattrs("f")
 	slices.Sort(names)
-	if want := []string{"security.capability", "user.mime_type", "user.probe"}; err != nil || !slices.Equal(names, want) {
-		t.Errorf("names %q, %v", names, err)
+	if err != nil || !slices.Equal(names, wantNames) {
+		t.Errorf("names %q, %v, want %q", names, err, wantNames)
 	}
 	if err := d.RemoveXattr("f", "security.capability"); err != nil {
 		t.Error(err)

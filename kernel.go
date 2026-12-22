@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/adrianliechti/roomette/accel"
 	"github.com/adrianliechti/roomette/internal/kernel"
 	"github.com/adrianliechti/roomette/internal/virtio"
 	"github.com/adrianliechti/roomette/vsock"
@@ -107,6 +108,12 @@ type Config struct {
 	// processors keep less of it, with ordered accesses and barriers
 	// (ROOMETTE_X64_ORDER).
 	CPUs int
+	// Accelerator optionally runs user code for the host's architecture
+	// directly. Other architectures still use Roomette's translators.
+	// The default is nil, with no host accelerator required or probed.
+	// This experimental option currently requires one CPU. Run reports
+	// an error if the requested backend cannot start.
+	Accelerator accel.Backend
 }
 
 // An ExitError is Run's error for a guest that ended, but not by powering

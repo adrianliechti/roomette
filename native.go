@@ -15,181 +15,127 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/adrianliechti/roomette/accel"
 	"github.com/adrianliechti/roomette/internal/a64"
 	"github.com/adrianliechti/roomette/internal/host"
 	"github.com/adrianliechti/roomette/internal/x64"
 )
 
-// Both execution paths use the register frame and event record owned by Linux.
-type native struct {
-	ram     []byte
-	fast    *a64.Engine
-	ref     *a64.Interpreter
-	x86     *x64.CPU
-	fullISA bool
-	// native has the kernel's code run the translated code itself, or no
-	// longer, if the host lets it (a64.Engine.Native).
-	native func(on bool)
-	// nativeX64 is the same for the translator of x86-64 guests, which has
-	// a way in once it ran (x64.CPU.Native): runX64 calls it until it
-	// reports that it is done.
-	nativeX64 func() bool
-	steps     uint64
-	timed     bool
-	guest     time.Duration
-	began     time.Time
+// userCPU runs Linux tasks for both guest architectures. The interpreters,
+// translators and optional accelerator share Linux's register frames.
+type userCPU struct {
+	ram               []byte
+	arm64             *a64.Interpreter
+	arm64JIT          *a64.Engine
+	amd64             *x64.CPU
+	direct            *directCPU
+	canTranslateARM64 bool
 
-	// For a guest with several CPUs, whose translators have to hear of
-	// each other (siblings).
-	others *siblings
-	id     int
-	// g is held by whoever calls the CPU's translators: the CPU while it
-	// runs guest code, the kernel's calls for it, and another CPU that
-	// answers for it what it was asked while it does neither. The
-	// kernel's code takes it too, where it runs the translators' code
-	// itself (a64.Engine.Native, x64.CPU.Native). Its Asked says that asks
-	// is not empty.
-	g     host.Gate
-	irq   atomic.Uint64 // where the kernel keeps the CPU's interrupts
-	inbox sync.Mutex
+	// The compiled kernel can call a translator directly. ARM64 links
+	// when its feature set allows translation. AMD64 links lazily once
+	// the translator has run the first x86-64 program.
+	linkARM64   func(on bool)
+	linkAMD64   func() bool
+	interpreted uint64
+	timed       bool
+	userTime    time.Duration
+	started     time.Time
+
+	// Multiple CPUs coordinate their translated code through the group.
+	group *cpuGroup
+	id    int
+	// The gate protects this CPU's translators. Compiled kernel code also
+	// holds it when calling a translator directly. A peer can take the
+	// gate of an idle CPU to process requests on its behalf.
+	gate      host.Gate
+	irqOffset atomic.Uint64 // offset of the kernel's pending interrupt word
+	inbox     sync.Mutex
 	// +checklocks:inbox
-	asks    []ask
-	spare   []ask // room for asks, which whoever holds g has
-	urged   [64]urged
-	patient [64]patience
-	// The pages whose word has a bit of this CPU's that the CPU takes
-	// away itself: the pages that its translators got an entry to store
-	// through, by translator, and those that its interpreters are storing
-	// into.
-	opened  [2]map[uint32]struct{}
-	touched []uint32
-	// What each page of touched had before the interpreter stored into
-	// it, if another CPU runs code from the page as it is, and pages to
-	// keep the next ones in.
+	requests      []pageRequest
+	spareRequests []pageRequest // reusable buffer owned by the gate holder
+
+	retryBackoff  [64]writeBackoff
+	storeHistory  [64]storeHistory
+	writablePages [2]map[uint32]struct{} // per-translator write permissions
+	// Interpreted stores record the affected pages and take a snapshot
+	// when another CPU has translated code from that page.
+	touched         []uint32
 	before, spare4k [][]byte
-	// What the CPU asked of the others: to store through their
-	// translators again, to look at their code again, to look at what
-	// changed in a page, how often that had one leave the guest's code,
-	// and how often it had them all wait.
-	shuts, looks, changes, kicks, alones uint64
+
+	revocations, invalidations, codeChecks, kicks, exclusiveRuns uint64
 }
 
 func nativeAvailable() bool { return a64.Available() }
 
-// siblings are the CPUs of one guest, each with translators of its own,
-// which run the guest's code at the same time. A translator keeps code from
-// a page of the guest's memory for as long as it hears of every store into
-// the page, and translated code stores into pages without anyone's hearing
-// of it. So each page has a word that says what the CPUs do with it:
+// cpuGroup keeps translated code coherent across the CPUs of one guest.
+// Each page has four sets of CPU bits. A CPU can reuse code without a byte
+// comparison while the page has no untracked writers. Each translator can
+// cache write access, and interpreters mark stores until the instruction
+// finishes. CPUs publish their own bits before checking for conflicts so
+// at least one of two racing CPUs sees the other.
 //
-//   - tight: the CPU runs code that it made from the page without a look
-//     at what the page has now.
-//   - open: the CPU's translated code has an entry to store into the page
-//     through, and nobody hears of those stores.
-//   - storing: one of the CPU's interpreters runs an instruction that
-//     stores into the page.
+// A store to a page used as code normally runs through the interpreter.
+// It compares the changed 64-byte chunks with the chunks containing code.
+// Only a potential overlap requires other CPUs to check their blocks. If
+// stores keep arriving, the writer can cache write access. Readers then
+// compare blocks with RAM before executing them until write access is
+// revoked. A block in progress can finish with its original instructions.
 //
-// No CPU waits for another. A CPU sets its own bit and then looks at the
-// others', so that of two CPUs which set one each at least one sees the
-// other's:
-//
-//   - A CPU that is about to store into a page which others are tight on
-//     leaves the store to its interpreter, which looks at what the store
-//     changed, and tells them afterwards if that is bytes which some CPU
-//     made a block from (post). Each looks, before it starts another
-//     block, whether a block of its own is of bytes that changed: if none
-//     is, it stays tight. So a thread that writes new code beside code
-//     that other CPUs run costs them nothing, and itself a store that is
-//     not translated code's, as in QEMU.
-//   - After many such stores into a page in a row the CPU takes an entry
-//     to store through after all: the others are told to look at their
-//     code before they run it again, and are no longer tight. That is also
-//     what becomes of a page whose code changed under a CPU, and of one
-//     that was code once and is data now.
-//   - A CPU that would be tight, and finds one that stores unheard, is not
-//     tight: it compares each block with the page before each time that it
-//     runs the block, and has the other store through its translator
-//     again, so that it may be tight the next time.
-//
-// A block that a CPU is in when another stores is finished as it was, as
-// on a processor, and so may be one that a CPU starts while the other's
-// instruction that stores is not over.
-//
-// What a CPU is asked, it does before it starts another block of the
-// guest's code: an ask raises an interrupt that the kernel ignores, which
-// translated code looks for at the start of each block and leaves for. A
-// CPU that runs no guest code has the asking CPU do it in its place. Either
-// way one goroutine at a time is in a CPU's translators: who holds the
-// CPU's lock, which a CPU holds from where it enters the guest's code to
-// where it leaves it. Nothing changes what a translator knows while it is
-// in the middle of something.
-type siblings struct {
-	base  uintptr // where the host has the guest's memory
+// A request interrupts a running peer at a block boundary. For an idle
+// peer, the requesting CPU can acquire its gate and update it immediately.
+type cpuGroup struct {
+	base  uintptr
 	ram   []byte
-	cpus  atomic.Pointer[[]*native] // all of them
-	pages []atomic.Uint64           // by page of the guest's memory
-	// code says of which 64 bytes of a page some CPU made a block: one
-	// that stores into the page tells the others only if it changed
-	// some of those. A bit that is set stays.
-	code []atomic.Uint64
-	// words is what pages and code are in: memory of the host's that
-	// costs nothing until it is written, which most of it never is, and
-	// that is none of the Go heap's, whose collector would take it for
-	// memory in use.
-	words []byte
-	done  <-chan struct{} // closed when the guest ends
-	// lone is held by the CPU that runs alone (alone), and by one that
-	// joins; alone says that one waits to.
-	lone  sync.Mutex
-	alone atomic.Int32
-	// fast and x86 are the code of the CPUs' translators of AArch64 code
-	// and of x86-64 code, which all of them run (a64.Code, x64.Code),
-	// unless ROOMETTE_NATIVE_SHARE is 0.
-	fast *a64.Code
-	x86  *x64.Code
+	cpus  atomic.Pointer[[]*userCPU]
+	pages []atomic.Uint64 // per-page CPU bits
+	code  []atomic.Uint64 // one bit per 64-byte chunk ever translated
+	words []byte          // demand-paged backing for pages and code outside the Go heap
+
+	// A CPU holds exclusiveMu while joining the group or running alone.
+	// The compiled kernel checks exclusiveWaiters before entering user code.
+	exclusiveMu      sync.Mutex
+	exclusiveWaiters atomic.Int32
+	// CPUs share translated code by default (ROOMETTE_NATIVE_SHARE).
+	arm64Code *a64.Code
+	amd64Code *x64.Code
 }
 
-// The bits of a page's word: 16 of each kind, one for each CPU.
+// Each set occupies 16 bits, one per CPU.
 const (
-	tightBits = 0  // the CPU runs its code from the page as it is
-	fastBits  = 16 // the CPU's translated AArch64 code stores into the page
-	x86Bits   = 32 // its translated x86-64 code does
-	refBits   = 48 // one of its interpreters is storing into the page
+	cachedCodeBits       = 0  // can run cached blocks without comparing with RAM
+	arm64WriteBits       = 16 // translated ARM64 code can write without notification
+	amd64WriteBits       = 32 // translated AMD64 code can write without notification
+	interpreterWriteBits = 48 // an interpreter is writing to the page
 )
 
-// The entries of native.opened.
+// Index into userCPU.writablePages.
 const (
-	openFast = iota
-	openX86
+	openARM64 = iota
+	openAMD64
 )
 
-// kick is the interrupt that has a CPU leave the guest's code for what it
-// was asked: one that CPUs of the kernel send each other to wake up, and
-// that means nothing else to the kernel (IPI_KICK).
+// IPI_KICK leaves translated code so the CPU can service its inbox.
 const kick = 1 << 27
 
-// An ask is what one CPU wants of another for a page.
-type ask struct {
+// A pageRequest asks a peer to update its translations for one page.
+type pageRequest struct {
 	page uint32
-	what uint8
+	kind uint8
 }
 
 const (
-	askLook    = iota // nothing leads to the page's code until the page is looked at
-	askShut           // no entry to store through
-	askChanged        // the same as askLook, if a block is of bytes that changed
+	revalidateCode   = iota // check the page before reusing its blocks
+	revokeWrites            // drop cached write permissions
+	checkCodeChanges        // revalidate only if translated bytes changed
 )
 
-// How many stores into a page in a row a CPU leaves to its interpreter for
-// the CPUs that run the page's code, before it takes an entry to store
-// into the page through: of stores that the others had to look at for, and
-// of all.
+// Limit how long a writer defers stores to the interpreter for readers.
 const (
-	patientAsks   = 256
-	patientStores = 1024
+	maxCodeChecks        = 256
+	maxInterpretedStores = 1024
 )
 
-func newSiblings(ram []byte, done <-chan struct{}) (*siblings, error) {
+func newCPUGroup(ram []byte) (*cpuGroup, error) {
 	pages := len(ram) >> 12
 	words, err := host.Reserve(uint64(16*pages+1<<16-1) &^ (1<<16 - 1))
 	if err == nil {
@@ -201,416 +147,378 @@ func newSiblings(ram []byte, done <-chan struct{}) (*siblings, error) {
 		return nil, fmt.Errorf("guest CPUs: %w", err)
 	}
 	word := func(i int) *atomic.Uint64 { return (*atomic.Uint64)(unsafe.Pointer(&words[8*i])) }
-	s := &siblings{base: uintptr(unsafe.Pointer(&ram[0])), ram: ram, words: words, done: done,
-		pages: unsafe.Slice(word(0), pages), code: unsafe.Slice(word(pages), pages)}
-	s.cpus.Store(&[]*native{})
+	s := &cpuGroup{
+		base:  uintptr(unsafe.Pointer(&ram[0])),
+		ram:   ram,
+		words: words,
+		pages: unsafe.Slice(word(0), pages),
+		code:  unsafe.Slice(word(pages), pages),
+	}
+	s.cpus.Store(&[]*userCPU{})
 	return s, nil
 }
 
-// close gives back what newSiblings took, once no CPU runs any more.
-func (s *siblings) close() { host.Release(s.words) }
+// close releases the shared page metadata after all CPUs have stopped.
+func (s *cpuGroup) close() { host.Release(s.words) }
 
-func (s *siblings) index(page []byte) uint32 {
+func (s *cpuGroup) index(page []byte) uint32 {
 	return uint32((uintptr(unsafe.Pointer(&page[0])) - s.base) >> 12)
 }
 
-func (s *siblings) page(i uint32) []byte { return s.ram[uint64(i)<<12:][:1<<12] }
+func (s *cpuGroup) page(i uint32) []byte { return s.ram[uint64(i)<<12:][:1<<12] }
 
-// join makes n one of the CPUs.
-func (s *siblings) join(n *native) {
-	if n.fast == nil {
-		return // no translators, and so none anywhere
+// join installs the callbacks that keep this CPU in sync with its peers.
+func (s *cpuGroup) join(n *userCPU) {
+	if n.arm64JIT == nil {
+		return // interpreter-only CPUs take turns
 	}
-	s.lone.Lock()
-	defer s.lone.Unlock()
+	s.exclusiveMu.Lock()
+	defer s.exclusiveMu.Unlock()
 	cpus := *s.cpus.Load()
-	n.others, n.id = s, len(cpus)
-	n.g.Alone = &s.alone
-	n.fast.SetGate(&n.g)
-	n.x86.SetGate(&n.g)
-	n.fast.Watch(func(page []byte) bool {
-		n.x86.Shut(page)
-		return n.keeping(page, x86Bits)
-	}, n.said, func() { n.closed(openFast, fastBits) })
-	n.x86.Watch(func(page []byte) bool {
-		n.fast.Stored(page)
-		return n.storing(page, openX86, x86Bits)
+	n.group, n.id = s, len(cpus)
+	n.gate.Alone = &s.exclusiveWaiters
+	n.arm64JIT.SetGate(&n.gate)
+	n.amd64.SetGate(&n.gate)
+	n.arm64JIT.Watch(func(page []byte) bool {
+		n.amd64.Shut(page)
+		return n.canReuseCode(page, amd64WriteBits)
+	}, n.notifyCodeChange, func() { n.clearWrites(openARM64, arm64WriteBits) })
+	n.amd64.Watch(func(page []byte) bool {
+		n.arm64JIT.Stored(page)
+		return n.interceptStore(page, openAMD64, amd64WriteBits)
 	}, func(page []byte) bool {
-		n.fast.Shut(page)
-		return n.keeping(page, fastBits)
-	}, func() { n.closed(openX86, x86Bits) }, n.settle)
-	// The interpreters of both guests store through one memory, which
-	// tells the AArch64 translator itself.
-	n.ref.SetForeign(func(page []byte) bool {
-		n.x86.Stored(page)
-		n.touching(page)
+		n.arm64JIT.Shut(page)
+		return n.canReuseCode(page, arm64WriteBits)
+	}, func() { n.clearWrites(openAMD64, amd64WriteBits) }, n.finishStores)
+	// The interpreters share memory. Stores already notify the ARM64
+	// translator, so also notify AMD64 and track writes for peers.
+	n.arm64.SetForeign(func(page []byte) bool {
+		n.amd64.Stored(page)
+		n.beforeStore(page)
 		return false
 	})
-	n.ref.Settled(n.settle)
-	n.fast.SetForeign(func(page []byte) bool {
-		return n.x86.Stored(page) || n.storing(page, openFast, fastBits)
+	n.arm64.Settled(n.finishStores)
+	n.arm64JIT.SetForeign(func(page []byte) bool {
+		return n.amd64.Stored(page) || n.interceptStore(page, openARM64, arm64WriteBits)
 	})
-	n.fast.Covers(n.covered)
-	n.x86.Covers(n.covered)
-	// The CPUs' translated code that stores into a page unheard takes
-	// the branches that one CPU made to go straight to another block of
-	// the page, if they run the same code: there are none while it does,
-	// nor while an interpreter stores into the page.
-	open := func(page []byte) bool {
+	n.arm64JIT.Covers(n.markCode)
+	n.amd64.Covers(n.markCode)
+	// A shared branch can skip the next block's validity check. Prevent
+	// linking while another CPU may write to that page.
+	hasPeerWriter := func(page []byte) bool {
 		word := s.pages[s.index(page)].Load()
-		return n.besides(word, fastBits)|n.besides(word, x86Bits)|n.besides(word, refBits) != 0
+		return n.peerMask(word, arm64WriteBits)|n.peerMask(word, amd64WriteBits)|n.peerMask(word, interpreterWriteBits) != 0
 	}
-	n.fast.Linkable(open)
-	n.x86.Linkable(open)
-	n.ref.Space().OnAlone(n.alone)
+	n.arm64JIT.Linkable(hasPeerWriter)
+	n.amd64.Linkable(hasPeerWriter)
+	n.arm64.Space().OnAlone(n.runExclusive)
 	cpus = append(slices.Clone(cpus), n)
 	s.cpus.Store(&cpus)
 }
 
-// enter begins a stretch of the guest's code on the CPU whose state is at
-// cpu, or a call of the kernel for the CPU's translators (cpu is 0 then).
-//
-// It takes the CPU's lock if there are other CPUs, and leave gives it up,
-// which checklocks cannot follow.
+// enter acquires the CPU gate and handles pending requests before running
+// a task or calling a translator from Linux. A zero offset denotes a call
+// without a task. The matching leave releases the gate.
 //
 // +checklocksignore
-func (n *native) enter(cpu uint64) {
-	s := n.others
+func (n *userCPU) enter(cpu uint64) {
+	s := n.group
 	if s == nil {
 		return
 	}
-	if cpu != 0 && n.irq.Load() == 0 {
-		n.irq.Store(n.irqWord(cpu))
+	if cpu != 0 && n.irqOffset.Load() == 0 {
+		n.irqOffset.Store(n.irqWord(cpu))
 	}
-	// A CPU that waits to run alone has the others out of the guest's
-	// code sooner if none begins.
-	if s.alone.Load() != 0 {
-		s.lone.Lock()
-		s.lone.Unlock()
+	// Give pending exclusive operations a chance to acquire all gates.
+	if s.exclusiveWaiters.Load() != 0 {
+		s.exclusiveMu.Lock()
+		s.exclusiveMu.Unlock()
 	}
-	n.g.Lock()
-	n.serve()
+	n.gate.Lock()
+	n.drainRequests()
 }
 
 // leave ends what enter began.
-func (n *native) leave() {
-	if n.others == nil {
+func (n *userCPU) leave() {
+	if n.group == nil {
 		return
 	}
-	n.settle()
+	n.finishStores()
 	n.release()
 }
 
-// release gives the CPU's lock up. Whoever holds it does what the CPU was
-// asked meanwhile, and so does whoever finds, having given it up, that
-// nobody else has taken it since: an ask that found the lock held is not
-// left over.
-//
-// It gives the lock up and may take it again (TryLock), which checklocks
-// cannot follow.
+// release handles requests queued just before unlocking. If another CPU
+// wins the gate, it takes responsibility for those requests.
 //
 // +checklocksignore
-func (n *native) release() {
+func (n *userCPU) release() {
 	for {
-		n.g.Unlock()
-		if !n.g.Asked.Load() || !n.g.TryLock() {
+		n.gate.Unlock()
+		if !n.gate.Asked.Load() || !n.gate.TryLock() {
 			return
 		}
-		n.serve()
+		n.drainRequests()
 	}
 }
 
-// serve does what the CPU was asked. Its caller holds the CPU's lock.
-func (n *native) serve() {
-	for n.g.Asked.Load() {
+// drainRequests processes the inbox while the caller holds the CPU gate.
+func (n *userCPU) drainRequests() {
+	for n.gate.Asked.Load() {
 		n.inbox.Lock()
-		asks := n.asks
-		n.asks = n.spare[:0]
-		n.g.Asked.Store(false)
+		requests := n.requests
+		n.requests = n.spareRequests[:0]
+		n.gate.Asked.Store(false)
 		n.inbox.Unlock()
-		for _, a := range asks {
-			n.do(a)
+		for _, request := range requests {
+			n.applyRequest(request)
 		}
-		n.spare = asks[:0]
+		n.spareRequests = requests[:0]
 	}
 }
 
-// do is serve for one ask.
-func (n *native) do(a ask) {
-	s := n.others
-	page, word := s.page(a.page), &s.pages[a.page]
-	switch a.what {
-	case askShut:
-		n.fast.Shut(page)
-		n.x86.Shut(page)
-		word.And(^(1<<(fastBits+n.id) | 1<<(x86Bits+n.id)))
-	case askChanged:
-		// Tight for as long as one of the translators is.
-		if fast, x86 := n.fast.Changed(page), n.x86.Changed(page); fast || x86 {
+// applyRequest updates both translators before clearing this CPU's bits.
+func (n *userCPU) applyRequest(request pageRequest) {
+	s := n.group
+	page, word := s.page(request.page), &s.pages[request.page]
+	switch request.kind {
+	case revokeWrites:
+		n.arm64JIT.Shut(page)
+		n.amd64.Shut(page)
+		word.And(^(1<<(arm64WriteBits+n.id) | 1<<(amd64WriteBits+n.id)))
+	case checkCodeChanges:
+		// Both translators must finish checking before we clear the bit.
+		if arm64, amd64 := n.arm64JIT.Changed(page), n.amd64.Changed(page); arm64 || amd64 {
 			break
 		}
 		fallthrough
-	case askLook:
-		n.fast.Stored(page)
-		n.x86.Stored(page)
-		word.And(^(1 << (tightBits + n.id)))
+	case revalidateCode:
+		n.arm64JIT.Stored(page)
+		n.amd64.Stored(page)
+		word.And(^(1 << (cachedCodeBits + n.id)))
 	}
 }
 
-// post has each CPU of a set take back what it does with a page: its
-// entries to store through, or its code as it is, or that only if the code
-// is of what changed. A CPU that is in the guest's code does so before it
-// starts another block, and one that is not has done so when post returns:
-// post reports whether that is all of them.
-func (n *native) post(set uint64, page uint32, what uint8) (done bool) {
-	a := ask{page: page, what: what}
-	done = true
-	for _, o := range *n.others.cpus.Load() {
-		if o == n || set&(1<<o.id) == 0 {
+// requestPeers applies the request to idle CPUs and queues it for running
+// CPUs. It returns true if every target completed the request immediately.
+func (n *userCPU) requestPeers(targets uint64, page uint32, kind uint8) bool {
+	request := pageRequest{page: page, kind: kind}
+	done := true
+	for _, peer := range *n.group.cpus.Load() {
+		if peer == n || targets&(1<<peer.id) == 0 {
 			continue
 		}
-		if o.g.TryLock() {
-			// It runs no code of the guest's: it need not go on
-			// running the page's as it is, and looks when it does.
-			if a.what == askChanged {
-				a.what = askLook
+		if peer.gate.TryLock() {
+			// An idle CPU can defer the comparison until it next runs.
+			immediate := request
+			if immediate.kind == checkCodeChanges {
+				immediate.kind = revalidateCode
 			}
-			o.do(a)
-			a.what = what
-			o.serve()
-			o.release()
+			peer.applyRequest(immediate)
+			peer.drainRequests()
+			peer.release()
 			continue
 		}
-		o.inbox.Lock()
-		if last := len(o.asks) - 1; last < 0 || o.asks[last] != a {
-			o.asks = append(o.asks, a)
+		peer.inbox.Lock()
+		if last := len(peer.requests) - 1; last < 0 || peer.requests[last] != request {
+			peer.requests = append(peer.requests, request)
 		}
-		o.g.Asked.Store(true)
-		o.inbox.Unlock()
-		// Whoever holds the lock sees the ask before it lets go, or the
-		// CPU does before it runs the guest's code again (enter); a
-		// CPU that runs it now leaves it for the interrupt.
-		if o.g.TryLock() {
-			o.serve()
-			o.release()
+		peer.gate.Asked.Store(true)
+		peer.inbox.Unlock()
+		// Close the race with a peer releasing its gate. If the peer
+		// is still running, interrupt it at the next block boundary.
+		if peer.gate.TryLock() {
+			peer.drainRequests()
+			peer.release()
 			continue
 		}
-		o.kick()
+		peer.kick()
 		n.kicks++
 		done = false
 	}
 	return done
 }
 
-// kick has the CPU leave the guest's code soon, if it runs any.
-func (n *native) kick() {
-	if word := n.irq.Load(); word != 0 && word%4 == 0 && word <= uint64(len(n.ram))-4 {
+// kick requests a prompt return from translated code.
+func (n *userCPU) kick() {
+	if word := n.irqOffset.Load(); word != 0 && word%4 == 0 && word <= uint64(len(n.ram))-4 {
 		if at := (*uint32)(unsafe.Pointer(&n.ram[word])); atomic.LoadUint32(at)&kick == 0 {
 			atomic.OrUint32(at, kick)
 		}
 	}
 }
 
-// besides is the bits of one kind in a page's word, but for the CPU's own.
-func (n *native) besides(word uint64, kind int) uint64 {
+// peerMask extracts a set of CPUs, excluding this one.
+func (n *userCPU) peerMask(word uint64, kind int) uint64 {
 	return word >> kind & (1<<MaxCPUs - 1) &^ (1 << n.id)
 }
 
-// storing is for a page that one of the CPU's translators is about to give
-// its code an entry to store through. It reports whether the store is the
-// interpreter's to make instead, for the CPUs that run code from the page
-// as they found it. If not, those look at their code again before they run
-// more of it.
-func (n *native) storing(page []byte, list, kind int) (leave bool) {
-	s := n.others
+// interceptStore returns true to interpret a store to a code page.
+// Otherwise it records cached write access and tells readers to revalidate.
+func (n *userCPU) interceptStore(page []byte, list, kind int) bool {
+	s := n.group
 	i := s.index(page)
 	word, mine := &s.pages[i], uint64(1)<<(kind+n.id)
 	old := word.Load()
 	if old&mine != 0 {
-		return false // as before: no CPU is tight that sees the bit
+		return false // write access is already recorded
 	}
-	if n.besides(old, tightBits) != 0 && n.wait(i) {
+	if n.peerMask(old, cachedCodeBits) != 0 && n.shouldInterpretStore(i) {
 		return true
 	}
-	if n.opened[list] == nil {
-		n.opened[list] = map[uint32]struct{}{}
+	if n.writablePages[list] == nil {
+		n.writablePages[list] = map[uint32]struct{}{}
 	}
-	n.opened[list][i] = struct{}{}
+	n.writablePages[list][i] = struct{}{}
 	old = word.Or(mine)
 	if s.code[i].Load() != 0 {
-		// A page that no block was begun in has no branches straight
-		// to one: a translator marks the bytes of a block (covered)
-		// before it looks at this word (Linkable), and this CPU looks at
-		// the marks after it set its bit in the word.
-		n.fast.Opened(page)
-		n.x86.Opened(page)
+		// Translators publish code coverage before checking for writers.
+		// Check coverage after publishing write access, then unlink any
+		// branches that could bypass a comparison.
+		n.arm64JIT.Opened(page)
+		n.amd64.Opened(page)
 	}
-	if tight := n.besides(old, tightBits); tight != 0 {
-		n.looks++
-		n.post(tight, i, askLook)
+	if readers := n.peerMask(old, cachedCodeBits); readers != 0 {
+		n.invalidations++
+		n.requestPeers(readers, i, revalidateCode)
 	}
 	return false
 }
 
-// patience is a page that the CPU leaves stores into to its interpreter.
-type patience struct {
-	page uint32
-	n    uint16        // how many in a row
-	asks uint16        // and how many of them the other CPUs had to look at for
-	last time.Duration // when the last one was, since the CPU began
+// storeHistory tracks recent interpreted stores and their effect on peers.
+type storeHistory struct {
+	page   uint32
+	stores uint16
+	checks uint16
+	last   time.Duration // time since this CPU started
 }
 
-// wait reports whether the CPU leaves another store into a page to its
-// interpreter, for the CPUs that run the page's code: not after too many
-// in a row. A program that keeps storing into such a page does so through
-// an entry then, and the others compare their code with the page each time
-// before they run it.
-func (n *native) wait(page uint32) bool {
-	e := &n.patient[page%uint32(len(n.patient))]
-	now := time.Since(n.began)
-	if e.page != page || now-e.last > time.Millisecond {
-		*e = patience{page: page}
+// shouldInterpretStore allows transient writes to leave cached code intact.
+// Sustained writes switch to cached write access and code revalidation.
+func (n *userCPU) shouldInterpretStore(page uint32) bool {
+	history := &n.storeHistory[page%uint32(len(n.storeHistory))]
+	now := time.Since(n.started)
+	if history.page != page || now-history.last > time.Millisecond {
+		*history = storeHistory{page: page}
 	}
-	e.last = now
-	if e.n == patientStores || e.asks >= patientAsks {
-		*e = patience{page: page}
+	history.last = now
+	if history.stores == maxInterpretedStores || history.checks >= maxCodeChecks {
+		*history = storeHistory{page: page}
 		return false
 	}
-	e.n++
+	history.stores++
 	return true
 }
 
-// keeping is for a page that one of the CPU's translators would keep code
-// from as it is. It reports whether it may: no other CPU stores into the
-// page unheard then, and neither does this CPU's other translator, whose
-// bits are of the kind that is given. If one does, it is asked to store
-// through its translator again, and the code is compared with the page
-// each time before it runs.
-func (n *native) keeping(page []byte, other int) bool {
-	s := n.others
+// canReuseCode claims a page for execution without repeated byte checks.
+// A conflicting writer can revoke its cached write access and let us retry.
+func (n *userCPU) canReuseCode(page []byte, otherWriteBits int) bool {
+	s := n.group
 	i := s.index(page)
-	word, mine := &s.pages[i], uint64(1)<<(tightBits+n.id)
-	if own := uint64(1) << (other + n.id); word.Load()&own != 0 {
+	word, mine := &s.pages[i], uint64(1)<<(cachedCodeBits+n.id)
+	if own := uint64(1) << (otherWriteBits + n.id); word.Load()&own != 0 {
 		word.And(^own)
 	}
-	for again := false; ; again = true {
-		// A look first: the word of a page that several CPUs would
-		// keep, and none may, is not theirs to write in turn.
+	for retried := false; ; retried = true {
+		// Avoid contended atomic writes if another CPU is already writing.
 		old := word.Load()
-		open := n.besides(old, fastBits) | n.besides(old, x86Bits)
-		if open|n.besides(old, refBits) == 0 {
+		writers := n.peerMask(old, arm64WriteBits) | n.peerMask(old, amd64WriteBits)
+		if writers|n.peerMask(old, interpreterWriteBits) == 0 {
 			old = word.Or(mine)
-			open = n.besides(old, fastBits) | n.besides(old, x86Bits)
-			if open|n.besides(old, refBits) == 0 {
+			writers = n.peerMask(old, arm64WriteBits) | n.peerMask(old, amd64WriteBits)
+			if writers|n.peerMask(old, interpreterWriteBits) == 0 {
 				return true
 			}
-			// The bit may be that of the CPU's other translator,
-			// which stays tight.
+			// Preserve a bit held by this CPU's other translator.
 			if old&mine == 0 {
 				word.And(^mine)
 			}
 		}
-		// An interpreter is done after its instruction. A translator
-		// is asked, and if none of them is in the guest's code, that
-		// was all.
-		if open == 0 || again || !n.urge(i) {
+		// Interpreters clear their own bits at the end of an instruction.
+		// Ask translated writers to revoke write access at most once here.
+		if writers == 0 || retried || !n.shouldRevokeWrites(i) {
 			return false
 		}
-		n.shuts++
-		if !n.post(open, i, askShut) {
+		n.revocations++
+		if !n.requestPeers(writers, i, revokeWrites) {
 			return false
 		}
 	}
 }
 
-// urged is a page that the CPU asked others not to store into unheard.
-type urged struct {
-	page uint32
-	n    uint8         // how often of late
-	skip uint32        // how often it is not to ask before it asks again
-	last time.Duration // when it last asked, since the CPU began
+// writeBackoff limits revocation requests for frequently written pages.
+type writeBackoff struct {
+	page     uint32
+	attempts uint8
+	skip     uint32 // remaining checks before the next request
+	last     time.Duration
 }
 
-// urge reports whether the CPUs that store into a page unheard are to be
-// asked now to store through their translators. One that goes on storing
-// has an entry again at once, and whoever runs code from the page looks at
-// all of it again each time: so a CPU asks less and less often for a page
-// that it keeps asking for, and runs the page's code as it finds it in
-// between.
-func (n *native) urge(page uint32) bool {
-	e := &n.urged[page%uint32(len(n.urged))]
-	if e.page == page && e.skip > 0 {
-		e.skip--
+// shouldRevokeWrites backs off exponentially while a page stays busy.
+func (n *userCPU) shouldRevokeWrites(page uint32) bool {
+	backoff := &n.retryBackoff[page%uint32(len(n.retryBackoff))]
+	if backoff.page == page && backoff.skip > 0 {
+		backoff.skip--
 		return false
 	}
-	now := time.Since(n.began)
-	if e.page != page || now-e.last > time.Millisecond {
-		*e = urged{page: page}
+	now := time.Since(n.started)
+	if backoff.page != page || now-backoff.last > time.Millisecond {
+		*backoff = writeBackoff{page: page}
 	}
-	e.last = now
-	if e.n < 10 {
-		e.n++
+	backoff.last = now
+	if backoff.attempts < 10 {
+		backoff.attempts++
 	}
-	e.skip = 1<<e.n - 2
+	backoff.skip = 1<<backoff.attempts - 2
 	return true
 }
 
-// covered is for the bytes of a page that one of the CPU's translators
-// made a block from.
-func (n *native) covered(page []byte, from, to int) {
-	s := n.others
-	if mask := pieces(from, to); s.code[s.index(page)].Load()&mask != mask {
+// markCode records which chunks of a page contain translated instructions.
+func (n *userCPU) markCode(page []byte, from, to int) {
+	s := n.group
+	if mask := chunkMask(from, to); s.code[s.index(page)].Load()&mask != mask {
 		s.code[s.index(page)].Or(mask)
 	}
 }
 
-// pieces is the bits of siblings.code for the bytes from from to to of a
-// page.
-func pieces(from, to int) uint64 {
+// chunkMask selects the 64-byte chunks intersecting [from, to).
+func chunkMask(from, to int) uint64 {
 	if to <= from {
 		return 0
 	}
 	return ^uint64(0) << (from >> 6) & (^uint64(0) >> (63 - (to-1)>>6))
 }
 
-// said is for a place in a page where the guest says there is new code, on
-// this CPU: the others whose code may be there look at what changed, and
-// so does the translator of the other guest.
-func (n *native) said(page []byte, off uint64) {
-	s := n.others
-	n.x86.Stored(page)
+// notifyCodeChange handles a guest instruction-cache invalidation.
+func (n *userCPU) notifyCodeChange(page []byte, off uint64) {
+	s := n.group
+	n.amd64.Stored(page)
 	i := s.index(page)
-	if tight := n.besides(s.pages[i].Load(), tightBits); tight != 0 && s.code[i].Load()&(1<<(off>>6)) != 0 {
-		n.changes++
-		n.post(tight, i, askChanged)
+	if readers := n.peerMask(s.pages[i].Load(), cachedCodeBits); readers != 0 && s.code[i].Load()&(1<<(off>>6)) != 0 {
+		n.codeChecks++
+		n.requestPeers(readers, i, checkCodeChanges)
 	}
 }
 
-// closed is for a translator that has no entry left to store through.
-func (n *native) closed(list, kind int) {
-	s := n.others
+// clearWrites drops the write bits for one translator's cached pages.
+func (n *userCPU) clearWrites(list, kind int) {
+	s := n.group
 	mine := ^(uint64(1) << (kind + n.id))
-	for i := range n.opened[list] {
+	for i := range n.writablePages[list] {
 		s.pages[i].And(mine)
 	}
-	clear(n.opened[list])
+	clear(n.writablePages[list])
 }
 
-// touching is for a page that one of the CPU's interpreters is about to
-// store into: no CPU takes the page for what it is until the instruction is
-// over (settle).
-func (n *native) touching(page []byte) {
-	s := n.others
+// beforeStore publishes an interpreter write and snapshots shared code.
+func (n *userCPU) beforeStore(page []byte) {
+	s := n.group
 	i := s.index(page)
-	word, mine := &s.pages[i], uint64(1)<<(refBits+n.id)
+	word, mine := &s.pages[i], uint64(1)<<(interpreterWriteBits+n.id)
 	if word.Load()&mine != 0 {
 		return
 	}
-	// What the page has now, if another CPU runs code from it as it
-	// is: what the instruction changes says whether that CPU has to
-	// look.
 	var before []byte
-	if n.besides(word.Or(mine), tightBits) != 0 {
+	if n.peerMask(word.Or(mine), cachedCodeBits) != 0 {
 		if last := len(n.spare4k) - 1; last >= 0 {
 			before, n.spare4k = n.spare4k[last], n.spare4k[:last]
 		} else {
@@ -621,25 +529,23 @@ func (n *native) touching(page []byte) {
 	n.touched, n.before = append(n.touched, i), append(n.before, before)
 }
 
-// settle is for the end of an instruction that one of the CPU's
-// interpreters ran: what it stored is there, and the CPUs that run code
-// from a page which it stored into look at what changed, if that is bytes
-// which a block was made from.
-func (n *native) settle() {
+// finishStores clears interpreter write bits after an instruction and
+// asks peers to check blocks that might overlap the changed bytes.
+func (n *userCPU) finishStores() {
 	if len(n.touched) == 0 {
 		return
 	}
-	s := n.others
-	mine := uint64(1) << (refBits + n.id)
+	s := n.group
+	mine := uint64(1) << (interpreterWriteBits + n.id)
 	for k, i := range n.touched {
 		before := n.before[k]
-		tight := n.besides(s.pages[i].And(^mine), tightBits)
-		if tight != 0 && (before == nil || s.code[i].Load()&changed(before, s.page(i)) != 0) {
-			n.changes++
-			if e := &n.patient[i%uint32(len(n.patient))]; e.page == i {
-				e.asks++
+		readers := n.peerMask(s.pages[i].And(^mine), cachedCodeBits)
+		if readers != 0 && (before == nil || s.code[i].Load()&changedChunks(before, s.page(i)) != 0) {
+			n.codeChecks++
+			if history := &n.storeHistory[i%uint32(len(n.storeHistory))]; history.page == i {
+				history.checks++
 			}
-			n.post(tight, i, askChanged)
+			n.requestPeers(readers, i, checkCodeChanges)
 		}
 		if before != nil {
 			n.spare4k = append(n.spare4k, before)
@@ -648,9 +554,8 @@ func (n *native) settle() {
 	n.touched, n.before = n.touched[:0], n.before[:0]
 }
 
-// changed is the bits of siblings.code for the bytes that two pages differ
-// in.
-func changed(a, b []byte) (mask uint64) {
+// changedChunks returns a bit for every 64-byte chunk that changed.
+func changedChunks(a, b []byte) (mask uint64) {
 	if bytes.Equal(a, b) {
 		return 0
 	}
@@ -662,207 +567,193 @@ func changed(a, b []byte) (mask uint64) {
 	return mask
 }
 
-// alone runs f while no other CPU runs the guest's code: for an
-// instruction that is to be atomic and that the host has none for.
-func (n *native) alone(f func()) {
-	s := n.others
+// runExclusive holds all CPU gates while running f, for example to
+// emulate an atomic access the host cannot perform in one instruction.
+func (n *userCPU) runExclusive(f func()) {
+	s := n.group
 	n.release()
-	n.alones++
-	s.alone.Add(1)
-	s.lone.Lock()
+	n.exclusiveRuns++
+	s.exclusiveWaiters.Add(1)
+	s.exclusiveMu.Lock()
 	cpus := *s.cpus.Load()
-	for _, o := range cpus {
-		if !o.g.TryLock() {
-			o.kick()
-			o.g.Lock()
+	for _, peer := range cpus {
+		if !peer.gate.TryLock() {
+			peer.kick()
+			peer.gate.Lock()
 		}
 	}
-	n.serve()
+	n.drainRequests()
 	f()
-	s.alone.Add(-1)
-	for _, o := range cpus {
-		if o != n {
-			o.release()
+	s.exclusiveWaiters.Add(-1)
+	for _, peer := range cpus {
+		if peer != n {
+			peer.release()
 		}
 	}
-	s.lone.Unlock()
+	s.exclusiveMu.Unlock()
 }
 
-// newTier makes a CPU's tier on the guest's memory, whose counter reads
-// clock (a64.Interpreter.SetClock).
-//
-// The CPUs of a guest with several, others, run the code that any of their
-// translators made (a64.Code, x64.Code), unless ROOMETTE_NATIVE_SHARE is 0:
-// then each translates what it runs for itself.
-func newTier(ram []byte, clock func() uint64, others *siblings) (*native, error) {
-	n := &native{ram: ram, fullISA: true, timed: os.Getenv("ROOMETTE_NATIVE_STATS") != "", began: time.Now()}
-	if os.Getenv("ROOMETTE_NATIVE") != "0" && nativeAvailable() {
+// newUserCPU sets up the interpreters and translators. With direct
+// execution, only code for the other architecture needs a translator.
+func newUserCPU(ram []byte, clock func() uint64, group *cpuGroup, direct bool) (*userCPU, error) {
+	n := &userCPU{
+		ram:               ram,
+		canTranslateARM64: true,
+		timed:             os.Getenv("ROOMETTE_NATIVE_STATS") != "",
+		started:           time.Now(),
+	}
+	if (!direct || hostIsAMD64) && os.Getenv("ROOMETTE_NATIVE") != "0" && nativeAvailable() {
 		size := a64.CodeSize
 		if mib, err := strconv.Atoi(os.Getenv("ROOMETTE_NATIVE_CODE")); err == nil {
 			size = mib << 20
 		}
 		var err error
-		if others == nil || !shareCode() {
-			n.fast, err = a64.New(ram, size)
+		if group == nil || !shareCode() {
+			n.arm64JIT, err = a64.New(ram, size)
 		} else {
-			if others.fast == nil {
-				others.fast, err = a64.NewCode(size, true)
+			if group.arm64Code == nil {
+				group.arm64Code, err = a64.NewCode(size, true)
 			}
 			if err == nil {
-				n.fast = a64.NewWith(ram, others.fast)
+				n.arm64JIT = a64.NewWith(ram, group.arm64Code)
 			}
 		}
 		if err != nil {
 			return nil, err
 		}
-		n.fast.Timed = n.timed
+		n.arm64JIT.Timed = n.timed
 		if n.timed {
-			n.fast.Stats.Steps = map[uint32]uint64{}
+			n.arm64JIT.Stats.Steps = map[uint32]uint64{}
 		}
 		if os.Getenv("ROOMETTE_NATIVE_STATS") == "2" {
-			n.fast.Stats.StepWords = map[uint32]uint64{}
+			n.arm64JIT.Stats.StepWords = map[uint32]uint64{}
 		}
 	}
-	n.ref = a64.NewInterpreter(ram, n.fast)
-	n.x86 = x64.New(ram, n.ref.Space())
-	if n.fast != nil && others != nil && shareCode() {
-		if others.x86 == nil {
-			others.x86 = x64.NewCode(true)
+	n.arm64 = a64.NewInterpreter(ram, n.arm64JIT)
+	n.amd64 = x64.New(ram, n.arm64.Space())
+	if n.arm64JIT != nil && group != nil && shareCode() {
+		if group.amd64Code == nil {
+			group.amd64Code = x64.NewCode(true)
 		}
-		n.x86.ShareCode(others.x86)
+		n.amd64.ShareCode(group.amd64Code)
 	}
-	n.ref.SetClock(clock)
-	n.x86.SetClock(clock)
-	if n.fast != nil {
-		n.x86.EnableNative()
-		n.x86.Timed(n.timed, os.Getenv("ROOMETTE_NATIVE_STATS") == "2")
-		// The two translators hear of each other: a page that the one
-		// has code from takes no store of the other's translated code
-		// that the one does not hear of. Translated AArch64 code leaves
-		// such a store to the interpreter; translated x86-64 code makes
-		// it, after the other translator has heard, and no longer once
-		// the other would run its code from the page again.
-		n.ref.SetForeign(n.x86.Stored)
-		n.fast.Watch(func(page []byte) bool {
-			n.x86.Shut(page)
+	n.arm64.SetClock(clock)
+	n.amd64.SetClock(clock)
+	if direct {
+		n.enableDirect()
+	} else if n.arm64JIT != nil {
+		n.amd64.EnableNative()
+		n.amd64.Timed(n.timed, os.Getenv("ROOMETTE_NATIVE_STATS") == "2")
+		// Each translator tracks writes to pages containing the other's
+		// code. ARM64 delegates conflicting writes to the interpreter.
+		// AMD64 notifies ARM64 before writing and revokes write access
+		// when ARM64 wants to reuse the page as code.
+		n.arm64.SetForeign(n.amd64.Stored)
+		n.arm64JIT.Watch(func(page []byte) bool {
+			n.amd64.Shut(page)
 			return true
 		}, nil, nil)
-		n.x86.Watch(func(page []byte) bool {
-			n.fast.Stored(page)
+		n.amd64.Watch(func(page []byte) bool {
+			n.arm64JIT.Stored(page)
 			return false
 		}, nil, nil, nil)
 	}
 	return n, nil
 }
 
-// shareCode says whether the CPUs of a guest run the code that any of them
-// translated: unless ROOMETTE_NATIVE_SHARE is 0.
+// shareCode enables one translation cache per architecture for the VM.
 func shareCode() bool { return os.Getenv("ROOMETTE_NATIVE_SHARE") != "0" }
 
-// trim gives back the memory of the translators' tables, for a CPU that is
-// idle (vcpu.idle).
-func (n *native) trim() {
-	if n.fast != nil {
-		n.fast.Trim()
+// trim releases an idle CPU's cached address translations.
+func (n *userCPU) trim() {
+	if n.arm64JIT != nil {
+		n.arm64JIT.Trim()
 	}
-	n.x86.Trim()
+	n.amd64.Trim()
 }
 
-func (n *native) close() {
+func (n *userCPU) close() {
 	if n.timed {
-		reportX64(n.x86.Translated())
+		reportX64(n.amd64.Translated())
 	}
-	n.x86.Close()
-	if n.fast != nil {
+	n.amd64.Close()
+	if n.arm64JIT != nil {
 		if n.timed {
-			reportNative(n.fast)
+			reportNative(n.arm64JIT)
 		}
-		n.fast.Close()
+		n.arm64JIT.Close()
 	}
 	if n.timed {
-		if n.x86.NativeInstructions != 0 {
-			fmt.Fprintf(os.Stderr, "native: %d x86-64 instructions in translated blocks\n", n.x86.NativeInstructions)
+		if n.amd64.NativeInstructions != 0 {
+			fmt.Fprintf(os.Stderr, "native: %d x86-64 instructions in translated blocks\n", n.amd64.NativeInstructions)
 		}
-		fmt.Fprintf(os.Stderr, "native: %d interpreted instructions, %.2f s in guest execution, %.2f s in kernel and host\n", n.steps, n.guest.Seconds(), (time.Since(n.began) - n.guest).Seconds())
-		if n.others != nil {
-			fmt.Fprintf(os.Stderr, "native: CPU %d asked the others %d times to store through their translators, %d times to look at their code again and %d times to look at what changed, which %d times had one leave the guest's code; it ran alone %d times\n",
-				n.id, n.shuts, n.looks, n.changes, n.kicks, n.alones)
+		fmt.Fprintf(os.Stderr, "native: %d interpreted instructions, %.2f s in guest execution, %.2f s in kernel and host\n", n.interpreted, n.userTime.Seconds(), (time.Since(n.started) - n.userTime).Seconds())
+		if n.group != nil {
+			fmt.Fprintf(os.Stderr, "native: CPU %d requested %d write revocations, %d code invalidations and %d code checks, sent %d interrupts and ran %d exclusive operations\n",
+				n.id, n.revocations, n.invalidations, n.codeChecks, n.kicks, n.exclusiveRuns)
 		}
 	}
 }
 
-// The translators of AArch64 and of x86-64 code each know the mappings of
-// the address space that runs, and keep what they know of a few others, by
-// where their page tables are (internal/a64, Engine.use): the kernel tells
-// them, when it switches to one of those again, whether anything of it
-// changed meanwhile (kw_switch_pgd), and flushes the one that its struct
-// kw_cpu names. The interpreters know one address space at a time, and
-// forget it when they see another.
-
-// addressSpace is the one that the kernel has for the CPU whose state is at
-// cpu: where its physical memory starts and where its page tables do.
-func (n *native) addressSpace(cpu uint64) (base, pgd uint64) {
-	c := n.ram[cpu:][:16]
-	return binary.LittleEndian.Uint64(c), binary.LittleEndian.Uint64(c[8:])
+// Linux identifies the active address space in the first two words of kw_cpu.
+func (n *userCPU) addressSpace(cpu uint64) accel.AddressSpace {
+	state := n.ram[cpu:][:16]
+	return accel.AddressSpace{
+		PhysicalBase:  binary.LittleEndian.Uint64(state),
+		PageTableRoot: binary.LittleEndian.Uint64(state[8:]),
+	}
 }
 
-func (n *native) runX64(cpu, regs uint64) uint64 {
-	ev := n.runX86(cpu, regs)
-	if n.nativeX64 != nil && n.nativeX64() {
-		n.nativeX64 = nil
+func (n *userCPU) runAMD64(cpu, regs uint64) uint64 {
+	ev := n.executeAMD64(cpu, regs)
+	if n.linkAMD64 != nil && n.linkAMD64() {
+		n.linkAMD64 = nil
 	}
-	if s := n.others; s != nil && s.x86 != nil && s.x86.Full() {
-		// Code that all the CPUs run starts again once none of them
-		// does.
-		n.alone(s.x86.Reset)
+	if s := n.group; s != nil && s.amd64Code != nil && s.amd64Code.Full() {
+		// A shared code cache can only be reset while all CPUs are stopped.
+		n.runExclusive(s.amd64Code.Reset)
 	}
 	return ev
 }
 
-func (n *native) runX86(cpu, regs uint64) uint64 {
+func (n *userCPU) executeAMD64(cpu, regs uint64) uint64 {
 	if !n.timed {
-		return n.x86.Run(cpu, regs)
+		return n.amd64.Run(cpu, regs)
 	}
 	start := time.Now()
-	b := n.ram[cpu+24:]
-	budget := binary.LittleEndian.Uint64(b)
-	before := n.x86.NativeInstructions
-	ev := n.x86.Run(cpu, regs)
-	n.steps += budget - binary.LittleEndian.Uint64(b) - (n.x86.NativeInstructions - before)
-	n.guest += time.Since(start)
+	budgetBytes := n.ram[cpu+a64.CPUBudget:]
+	budget := binary.LittleEndian.Uint64(budgetBytes)
+	before := n.amd64.NativeInstructions
+	ev := n.amd64.Run(cpu, regs)
+	n.interpreted += budget - binary.LittleEndian.Uint64(budgetBytes) - (n.amd64.NativeInstructions - before)
+	n.userTime += time.Since(start)
 	return ev
 }
 
-// irqWord is where the kernel keeps the interrupts that are pending for the
-// CPU whose state is at cpu, or 0.
-func (n *native) irqWord(cpu uint64) uint64 {
+// irqWord returns the offset of the pending interrupt word, or zero.
+func (n *userCPU) irqWord(cpu uint64) uint64 {
 	return binary.LittleEndian.Uint64(n.ram[cpu+16:])
 }
 
-// pending says whether the word at an address has an interrupt, as the
-// guest CPUs look at it before they run an instruction.
-func (n *native) pending(word uint64) bool {
+// pending checks for an interrupt before entering guest code.
+func (n *userCPU) pending(word uint64) bool {
 	return word != 0 && atomic.LoadUint32((*uint32)(unsafe.Pointer(&n.ram[word:][:4][0]))) != 0
 }
 
-// interrupt is the event of a guest CPU that found an interrupt pending
-// before it ran an instruction.
-const interrupt = 6
+const interrupt = 6 // KW_EV_INTERRUPT in kw_emu.h
 
-// interrupted is what a guest CPU reports that found an interrupt pending
-// before it ran an instruction: the event, in the CPU's state too.
-func (n *native) interrupted(cpu uint64) uint64 {
-	event := n.ram[cpu+40:][:24]
+// interrupted updates the Linux event record without retiring an instruction.
+func (n *userCPU) interrupted(cpu uint64) uint64 {
+	event := n.ram[cpu+a64.CPUEvent:][:24]
 	clear(event)
 	binary.LittleEndian.PutUint32(event, interrupt)
 	return interrupt
 }
 
-// kicked reports whether the event that the CPU left the guest's code with
-// was the interrupt of another CPU's ask and nothing else, and takes that
-// interrupt back if so: the CPU has nothing to tell the kernel.
-func (n *native) kicked(cpu, event uint64) bool {
-	if event != interrupt || n.others == nil {
+// consumeKick clears a translator interrupt only when no other interrupt
+// needs to be reported to Linux.
+func (n *userCPU) consumeKick(cpu, event uint64) bool {
+	if event != interrupt || n.group == nil {
 		return false
 	}
 	word := n.irqWord(cpu)
@@ -870,14 +761,20 @@ func (n *native) kicked(cpu, event uint64) bool {
 		atomic.CompareAndSwapUint32((*uint32)(unsafe.Pointer(&n.ram[word])), kick, 0)
 }
 
-// flush tells both guests' translators that the kernel changed mappings
-// of the address space that the CPU whose state is at cpu has.
-func (n *native) flush(cpu, start, end uint64) {
+// flush invalidates every execution path, including ones that are idle.
+// Linux passes (0, 0) for all page tables and (0, ^uint64(0)) for one.
+func (n *userCPU) flush(cpu, start, end uint64) error {
 	n.enter(0)
-	base, pgd := n.addressSpace(cpu)
-	n.ref.FlushSpace(pgd, start, end)
-	n.x86.FlushSpace(base, pgd, start, end)
+	space := n.addressSpace(cpu)
+	n.arm64.FlushSpace(space.PageTableRoot, start, end)
+	n.amd64.FlushSpace(space.PhysicalBase, space.PageTableRoot, start, end)
 	n.leave()
+	if n.direct == nil {
+		return nil
+	}
+	return n.direct.vcpu.Flush(accel.Invalidation{
+		Space: space, Start: start, End: end, AllSpaces: start == 0 && end == 0,
+	})
 }
 
 // reportX64 prints what the translator of x86-64 guests counted.
@@ -905,35 +802,38 @@ func reportX64(s *x64.Stats) {
 	}
 }
 
-func (n *native) setISA(mask uint64) uint64 {
+func (n *userCPU) setARM64ISA(mask uint64) uint64 {
 	n.enter(0)
-	mask = n.ref.SetISA(mask)
-	n.fullISA = a64.Translates(mask)
+	if n.direct != nil && !hostIsAMD64 {
+		mask &= n.direct.supportedFeatures
+	}
+	mask = n.arm64.SetISA(mask)
+	n.canTranslateARM64 = a64.Translates(mask)
 	n.leave()
-	if n.native != nil {
-		n.native(n.fast != nil && n.fullISA)
+	if n.linkARM64 != nil {
+		n.linkARM64(n.arm64JIT != nil && n.canTranslateARM64)
 	}
 	return mask
 }
 
-func (n *native) run(cpu, regs uint64) uint64 {
+func (n *userCPU) runARM64(cpu, regs uint64) uint64 {
 	if n.timed {
 		start := time.Now()
-		defer func() { n.guest += time.Since(start) }()
+		defer func() { n.userTime += time.Since(start) }()
 	}
 	c := n.ram[cpu:][:64]
-	budget := func() uint64 { return binary.LittleEndian.Uint64(c[24:]) }
+	budget := func() uint64 { return binary.LittleEndian.Uint64(c[a64.CPUBudget:]) }
 	irq := binary.LittleEndian.Uint64(c[16:])
 	for {
 		limit := budget()
-		// The kernel's code may have left the engine at an exit to take
-		// (a64.Engine.Native), with the guest's state its own until it has.
-		if n.fast != nil && n.fast.Pending() || n.fast != nil && n.fullISA && limit != 0 && limit <= 1<<63-1 && (irq == 0 || binary.LittleEndian.Uint32(n.ram[irq:]) == 0) {
-			steps, event := n.fast.Run(cpu, regs, false)
-			if n.others != nil && n.fast.Full() {
-				// Code that all the CPUs run starts again once none of
-				// them does.
-				n.alone(n.fast.Reset)
+		// Finish any pending exit from the compiled kernel before checking
+		// the budget and interrupts for a fresh block.
+		if n.arm64JIT != nil && (n.arm64JIT.Pending() || n.canTranslateARM64 && limit != 0 &&
+			limit <= 1<<63-1 && (irq == 0 || binary.LittleEndian.Uint32(n.ram[irq:]) == 0)) {
+			steps, event := n.arm64JIT.Run(cpu, regs, false)
+			if n.group != nil && n.arm64JIT.Full() {
+				// Stop all CPUs before resetting a shared code cache.
+				n.runExclusive(n.arm64JIT.Reset)
 			}
 			if event >= 0 {
 				return uint64(event)
@@ -941,8 +841,8 @@ func (n *native) run(cpu, regs uint64) uint64 {
 			limit = steps
 		}
 		before := budget()
-		event := n.ref.Run(cpu, regs, limit)
-		n.steps += before - budget()
+		event := n.arm64.Run(cpu, regs, limit)
+		n.interpreted += before - budget()
 		if event != 0 || budget() == 0 {
 			return uint64(event)
 		}

@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/adrianliechti/roomette/accel"
 	"github.com/adrianliechti/roomette/internal/host"
 	"github.com/adrianliechti/roomette/internal/kernel"
 	"github.com/adrianliechti/roomette/internal/x64"
@@ -158,30 +159,26 @@ func (w *wasi) call(name string, s []uint64) uint32 {
 	return 0
 }
 
-// A vcpu is one CPU of the guest: an instance of the kernel on a goroutine
-// of its own, the Linux tasks whose stacks of compiled code are on it, and
-// the guest CPU that runs their user code.
+// A vcpu runs one kernel instance and its Linux tasks on one goroutine.
+// Each task has its own stack of compiled code.
 type vcpu struct {
-	id     int
-	inst   *kernel.Instance
-	tier   *native
-	fork   int // the kernel's ret_from_fork
-	parked map[uint64]*kernel.Task
-	spare  []*kernel.Task // of tasks that ended: a few stacks for the next that begin
-	// ran says that the CPU ran user code; firstUser is what the machine
-	// does when the first of them does.
+	id        int
+	inst      *kernel.Instance
+	user      *userCPU
+	fork      int // ret_from_fork in the kernel
+	parked    map[uint64]*kernel.Task
+	spare     []*kernel.Task // stacks available for reuse
 	ran       bool
-	firstUser func()
-	// What idle needs: how many times the CPU entered user code, and how
-	// many when it last looked, since when that is, and whether it gave
-	// back the memory of its translators' tables since.
+	firstUser func() // shared one-time callback on first entry to user code
+
+	// idle tracks user-mode entries since the last check. It releases
+	// translation tables once per idle period.
 	entered, seen uint64
 	quiet         time.Time
 	trimmed       bool
 }
 
-// userCode is where the CPU runs user code. The kernel has set up its
-// devices by then.
+// userCode runs after Linux has initialized its devices.
 func (v *vcpu) userCode() {
 	v.entered++
 	if !v.ran {
@@ -195,26 +192,20 @@ func (v *vcpu) userCode() {
 // it reports the pages that it freed (balloon.go).
 const idleAfter = 2 * time.Second
 
-// idle gives back the memory of the CPU's translators' tables once it has
-// run no user code for idleAfter: what the address spaces that ran on it
-// used of them, which with many programs that come and go grows to most of
-// them, megabytes each. It runs whenever the CPU goes to sleep, and every
-// idleAfter that it sleeps (kernel.Instance.WhenIdle). A CPU that is busy
-// keeps the tables, and one that was idle looks up what it runs again, as
-// after a switch to an address space that it had not kept.
+// idle runs when Linux sleeps and every idleAfter while asleep. Keep a
+// busy CPU's tables warm and release an idle CPU's cached mappings.
 func (v *vcpu) idle() {
-	if t := v.tier; t.others != nil && t.g.Asked.Load() && t.g.TryLock() {
-		// What the CPU was asked while the kernel's code held its lock,
-		// which gives it up without a look (a64.Engine.Native): the CPU
-		// would see to it before it ran the guest's code again.
-		t.serve()
-		t.release()
+	if user := v.user; user.group != nil && user.gate.Asked.Load() && user.gate.TryLock() {
+		// The compiled kernel can release the gate without checking the
+		// inbox. Service any remaining requests before sleeping.
+		user.drainRequests()
+		user.release()
 	}
 	entered := v.entered
-	if v.tier.fast != nil {
-		entered += v.tier.fast.Stats.Native
+	if v.user.arm64JIT != nil {
+		entered += v.user.arm64JIT.Stats.Native
 	}
-	if s := v.tier.x86.Translated(); s != nil {
+	if s := v.user.amd64.Translated(); s != nil {
 		entered += s.Native
 	}
 	switch {
@@ -222,7 +213,7 @@ func (v *vcpu) idle() {
 		v.seen, v.quiet, v.trimmed = entered, time.Now(), false
 	case !v.trimmed && time.Since(v.quiet) >= idleAfter:
 		v.trimmed = true
-		v.tier.trim()
+		v.user.trim()
 	}
 }
 
@@ -307,6 +298,11 @@ func Run(parent context.Context, c Config) error {
 	}
 	if cpus > 1 && !smp {
 		return fmt.Errorf("roomette: %d CPUs: this kernel is for one", cpus)
+	}
+	if c.Accelerator != nil {
+		if err := checkAccelerator(cpus); err != nil {
+			return err
+		}
 	}
 	if !slices.ContainsFunc(mod.Imports, func(i kernel.Import) bool {
 		return i.Module == "roomette" && i.Name == "cpu_run" && i.Kind == kernel.KindFunc
@@ -499,131 +495,110 @@ func Run(parent context.Context, c Config) error {
 			return false
 		}
 	}
-	// Every Linux task has a stack of compiled code of its own, and all
-	// those of a CPU run on one goroutine: the CPU's.
-	//
-	// With several CPUs the kernel's own code runs on all of them at
-	// once, and so does the guest's user code where the guest CPUs keep
-	// what one of them does apart from what the others do: where they
-	// translate (siblings). Otherwise it runs on one of them at a time,
-	// and so does the code of an x86-64 guest with ROOMETTE_X64_ORDER=turns.
-	// On an AArch64 host, whose processors order the accesses to memory
-	// of several processors less strictly than x86-64 code may count on,
-	// translated x86-64 code otherwise keeps x86-64's order itself
-	// (x64.Ordering). A CPU that waits for its turn hears of an interrupt
-	// for it, and takes that first.
+	// Linux runs on all CPUs concurrently. The translators coordinate
+	// access to code pages through cpuGroup. Interpreter-only and race
+	// builds serialize user execution. ROOMETTE_X64_ORDER=turns serializes
+	// just AMD64 tasks. Otherwise x64.Ordering enforces the guest's
+	// memory model. Interrupts can wake a CPU waiting for its turn.
 	var (
 		turn    = make(chan struct{}, 1)
 		running sync.WaitGroup // the CPUs after the first
-		all     sync.Mutex     // what the CPUs share of the host: the CPUs that run, the console and files
+		all     sync.Mutex     // protects the CPU list, console and files
 		vcpus   []*vcpu
 		ending  bool // no further CPU starts
-		others  *siblings
+		group   *cpuGroup
 		fork    int
 		mt      *mirrorTier
-		// Whether the guest's code takes turns: all of it, or that of an
-		// x86-64 guest.
+		// Serialize all user code or AMD64 tasks only.
 		serial, serialX64 bool
 	)
 	defer func() {
 		for _, v := range vcpus {
-			v.tier.close()
+			v.user.close()
 		}
 	}()
-	// The guest's first program: its console's input may go to it now.
-	// What compiling the kernel took of the Go heap is garbage by then,
-	// tens of megabytes that would stay with the process until the heap
-	// grew enough for the next collection: it goes back to the host,
-	// beside the program.
+	// Enable console input on the first entry to user mode. The compiled
+	// kernel no longer needs the compiler's temporary allocations.
 	firstUser := sync.OnceFunc(func() {
 		cons.begin()
 		go debug.FreeOSMemory()
 	})
-	// The kernel calls nothing of the host's around the user code that a
-	// CPU runs: its code runs translated code itself, as far as the next
-	// system call, where the jump cache has where to begin, and asks the
-	// host for the rest (a64.Engine.Native, and x64.CPU.Native once the
-	// first x86-64 program has run). A CPU of several takes its lock (g)
-	// for it in machine code. The kernel's clear of the exclusive monitor
-	// before each return to user code is machine code too
-	// (a64.Engine.NativeClear), which takes no lock. Not where the host
-	// times or traces the CPU's imports, or mirrors the CPU, nor where the
-	// CPUs take turns.
-	var nativeMu sync.Mutex
-	nativeStopped := false // under nativeMu: the context is done
-	var nativeCPUs []*vcpu // under nativeMu
-	nativeFor := func(v *vcpu) {
-		if trace != nil || spent != nil || mt != nil || serial {
+	// Link the compiled kernel directly to translated blocks when possible.
+	// Go must see every entry for tracing, profiling, serial execution and
+	// switching between translated and accelerated programs.
+	var linkMu sync.Mutex
+	linksDisabled := false // under linkMu: the context is done
+	var linkedCPUs []*vcpu // under linkMu
+	linkTranslators := func(v *vcpu) {
+		if v.user.direct != nil || trace != nil || spent != nil || mt != nil || serial {
 			return
 		}
-		tier, inst := v.tier, v.inst
-		tier.native = func(on bool) {
-			nativeMu.Lock()
-			defer nativeMu.Unlock()
+		user, inst := v.user, v.inst
+		user.linkARM64 = func(on bool) {
+			linkMu.Lock()
+			defer linkMu.Unlock()
 			var code, data, clear, cdata uintptr
-			if on && !nativeStopped {
-				code, data = tier.fast.Native()
+			if on && !linksDisabled {
+				code, data = user.arm64JIT.Native()
 			}
-			if tier.fast != nil && !nativeStopped {
-				clear, cdata = tier.fast.NativeClear()
+			if user.arm64JIT != nil && !linksDisabled {
+				clear, cdata = user.arm64JIT.NativeClear()
 			}
 			inst.SetNative("roomette", "cpu_run", code, data)
 			inst.SetNative("roomette", "cpu_clear", clear, cdata)
 		}
 		if !serialX64 {
-			tier.nativeX64 = func() bool {
-				nativeMu.Lock()
-				defer nativeMu.Unlock()
-				if code, data := tier.x86.Native(); code != 0 && !nativeStopped {
+			user.linkAMD64 = func() bool {
+				linkMu.Lock()
+				defer linkMu.Unlock()
+				if code, data := user.amd64.Native(); code != 0 && !linksDisabled {
 					inst.SetNative("roomette", "cpu_x64_run", code, data)
 					return true
 				}
-				return nativeStopped
+				return linksDisabled
 			}
 		}
-		nativeMu.Lock()
-		nativeCPUs = append(nativeCPUs, v)
-		nativeMu.Unlock()
-		tier.native(tier.fast != nil && tier.fullISA)
+		linkMu.Lock()
+		linkedCPUs = append(linkedCPUs, v)
+		linkMu.Unlock()
+		user.linkARM64(user.arm64JIT != nil && user.canTranslateARM64)
 	}
-	stopNative := context.AfterFunc(ctx, func() {
-		nativeMu.Lock()
-		nativeStopped = true
-		cpus := slices.Clone(nativeCPUs)
-		nativeMu.Unlock()
+	stopLinking := context.AfterFunc(ctx, func() {
+		linkMu.Lock()
+		linksDisabled = true
+		cpus := slices.Clone(linkedCPUs)
+		linkMu.Unlock()
 		for _, v := range cpus {
-			v.tier.native(false)
+			v.user.linkARM64(false)
 			v.inst.SetNative("roomette", "cpu_x64_run", 0, 0)
 		}
 	})
-	defer stopNative()
+	defer stopLinking()
 	newCPU := func(id int) (*vcpu, error) {
-		tier, err := newTier(mem, m.monotonic, others)
+		user, err := newUserCPU(mem, m.monotonic, group, c.Accelerator != nil)
 		if err != nil {
 			return nil, fmt.Errorf("guest CPU: %w", err)
 		}
 		if cpus > 1 {
-			// The kernel and the other CPUs are at the memory that this
-			// CPU's atomic instructions are at.
-			tier.ref.Share()
-			tier.x86.Share()
-			others.join(tier)
+			// Atomic operations share memory with Linux and the other CPUs.
+			user.arm64.Share()
+			user.amd64.Share()
+			group.join(user)
 		}
-		return &vcpu{id: id, tier: tier, parked: map[uint64]*kernel.Task{}, firstUser: firstUser}, nil
+		return &vcpu{id: id, user: user, parked: map[uint64]*kernel.Task{}, firstUser: firstUser}, nil
 	}
 	if cpus > 1 {
-		if others, err = newSiblings(mem, ctx.Done()); err != nil {
+		if group, err = newCPUGroup(mem); err != nil {
 			return err
 		}
-		defer others.close()
+		defer group.close()
 		serialX64 = x64.TakesTurns()
 	}
-	// guest runs the user code of a CPU's task: when it is the CPU's turn,
-	// if the CPUs take turns.
-	guest := func(v *vcpu, cpu uint64, x86 bool, run func() uint64) uint64 {
+	// runUser waits for this CPU's turn if user execution is serialized.
+	runUser := func(v *vcpu, cpu uint64, x86 bool, run func() uint64) uint64 {
 		if ctx.Err() != nil {
-			if g := &v.tier.g; g.Held {
-				// Not for a CPU that waits to run alone to wait on.
+			if g := &v.user.gate; g.Held {
+				// Let an exclusive operation waiting on this CPU finish.
 				g.Held = false
 				g.Unlock()
 			}
@@ -637,18 +612,18 @@ func Run(parent context.Context, c Config) error {
 			select {
 			case turn <- struct{}{}:
 			default:
-				word := v.tier.irqWord(cpu)
+				word := v.user.irqWord(cpu)
 				wake := v.inst.Listen(word)
-				if v.tier.pending(word) {
+				if v.user.pending(word) {
 					v.inst.Unlisten(word)
-					return v.tier.interrupted(cpu)
+					return v.user.interrupted(cpu)
 				}
 				select {
 				case turn <- struct{}{}:
 					v.inst.Unlisten(word)
 				case <-wake:
 					v.inst.Unlisten(word)
-					return v.tier.interrupted(cpu)
+					return v.user.interrupted(cpu)
 				case <-ctx.Done():
 					runtime.Goexit()
 				}
@@ -656,18 +631,16 @@ func Run(parent context.Context, c Config) error {
 			defer func() { <-turn }()
 		}
 		for {
-			if g := &v.tier.g; g.Held {
-				// The kernel's code left the lock held, with an exit
-				// of translated code for run to take.
+			if g := &v.user.gate; g.Held {
+				// The compiled kernel holds the gate for a pending exit.
 				g.Held = false
 			} else {
-				v.tier.enter(cpu)
+				v.user.enter(cpu)
 			}
 			event := run()
-			v.tier.leave()
-			// An interrupt that was only another CPU's, to have this one
-			// leave the guest's code, is over: the kernel need not see it.
-			if !v.tier.kicked(cpu, event) || ctx.Err() != nil {
+			v.user.leave()
+			// Resume immediately if only the translator requested an exit.
+			if !v.user.consumeKick(cpu, event) || ctx.Err() != nil {
 				return event
 			}
 		}
@@ -677,7 +650,7 @@ func Run(parent context.Context, c Config) error {
 		return err
 	}
 	vcpus = append(vcpus, first)
-	serial = cpus > 1 && (first.tier.fast == nil || raceEnabled)
+	serial = cpus > 1 && (first.user.arm64JIT == nil || raceEnabled)
 	if os.Getenv("ROOMETTE_MIRROR") == "1" {
 		if cpus > 1 {
 			return errors.New("roomette: ROOMETTE_MIRROR is for a guest with one CPU")
@@ -706,14 +679,14 @@ func Run(parent context.Context, c Config) error {
 		}
 		v.fork = fork
 		if v.inst, err = first.inst.Clone(resolver(imports(v), timed)); err != nil {
-			v.tier.close()
+			v.user.close()
 			return noMemory
 		}
 		v.inst.WhenIdle(idleAfter, v.idle)
-		nativeFor(v)
+		linkTranslators(v)
 		task := v.inst.NewTask()
 		if err := task.Go(entry, idle); err != nil {
-			v.tier.close()
+			v.user.close()
 			return invalid
 		}
 		vcpus = append(vcpus, v)
@@ -734,13 +707,23 @@ func Run(parent context.Context, c Config) error {
 	// irqWords is where each CPU has its word of interrupts, once it told
 	// a device of something.
 	var irqWords [MaxCPUs]atomic.Uint64
+	acceleratorFailed := func(err error) {
+		if ctx.Err() != nil {
+			runtime.Goexit()
+		}
+		select {
+		case m.finished <- fmt.Errorf("roomette: accelerator: %w", err):
+		case <-ctx.Done():
+		}
+		runtime.Goexit()
+	}
 	imports = func(v *vcpu) func(module, name string, ft kernel.FuncType) kernel.HostFunc {
 		return func(module, name string, ft kernel.FuncType) kernel.HostFunc {
 			return importFor(v, module, name, ft)
 		}
 	}
 	importFor = func(v *vcpu, module, name string, ft kernel.FuncType) kernel.HostFunc {
-		tier := v.tier
+		user := v.user
 		if module != "roomette" && module != "wasi_snapshot_preview1" {
 			return nil
 		}
@@ -775,41 +758,42 @@ func Run(parent context.Context, c Config) error {
 			switch name {
 			case "cpu_run", "cpu_x64_run":
 				x86 := name == "cpu_x64_run"
-				run := tier.run
-				if x86 {
-					run = tier.runX64
-				}
+				run := user.runner(x86, acceleratorFailed)
 				if trace != nil {
 					return adapt(ft, func(s []uint64) {
 						cpu, regs := s[0], s[1]
 						trace.resume(regs)
-						s[0] = guest(v, cpu, x86, func() uint64 { return run(cpu, regs) })
+						s[0] = runUser(v, cpu, x86, func() uint64 { return run(cpu, regs) })
 						trace.left(cpu, regs, x86, s[0])
 					})
 				}
 				return adapt(ft, func(s []uint64) {
-					s[0] = guest(v, s[0], x86, func() uint64 { return run(s[0], s[1]) })
+					s[0] = runUser(v, s[0], x86, func() uint64 { return run(s[0], s[1]) })
 				})
 			case "cpu_x64_isa_supported":
-				return adapt(ft, func(s []uint64) { s[0] = x64.SupportedISA })
+				return adapt(ft, func(s []uint64) { s[0] = user.amd64Features() })
 			case "cpu_x64_set_isa":
 				return adapt(ft, func(s []uint64) {
-					tier.enter(0)
-					s[0] = tier.x86.SetISA(s[1])
-					tier.leave()
+					user.enter(0)
+					s[0] = user.amd64.SetISA(s[1] & user.amd64Features())
+					user.leave()
 				})
 			case "cpu_x64_load_segment":
 				return adapt(ft, func(s []uint64) {
-					tier.enter(0)
-					s[0] = tier.x86.LoadSegment(s[0], uint32(s[1]), uint32(s[2]))
-					tier.leave()
+					user.enter(0)
+					s[0] = user.amd64.LoadSegment(s[0], uint32(s[1]), uint32(s[2]))
+					user.leave()
 				})
 			case "cpu_flush":
-				return adapt(ft, func(s []uint64) { tier.flush(s[0], s[1], s[2]) })
+				return adapt(ft, func(s []uint64) {
+					if err := user.flush(s[0], s[1], s[2]); err != nil {
+						acceleratorFailed(fmt.Errorf("flush mappings: %w", err))
+					}
+				})
 			case "cpu_clear":
-				return adapt(ft, func(s []uint64) { tier.ref.ClearReservation() })
+				return adapt(ft, func(s []uint64) { user.arm64.ClearReservation() })
 			case "cpu_set_isa":
-				return adapt(ft, func(s []uint64) { s[0] = tier.setISA(s[1]) })
+				return adapt(ft, func(s []uint64) { s[0] = user.setARM64ISA(s[1]) })
 			}
 			switch name {
 			case "wasm_switch_to":
@@ -971,7 +955,7 @@ func Run(parent context.Context, c Config) error {
 	defer inst.Close()
 	first.inst = inst
 	inst.WhenIdle(idleAfter, first.idle)
-	nativeFor(first)
+	linkTranslators(first)
 	start, ok1 := inst.Func("_start")
 	fork, ok2 := inst.Func("ret_from_fork")
 	irq, ok3 := inst.Global("wasm_host_irqs")
@@ -983,7 +967,7 @@ func Run(parent context.Context, c Config) error {
 	if !ok {
 		return errors.New("kernel does not export kw_abi_version")
 	}
-	if v, err := inst.NewTask().Call(version); err != nil || v != 7 {
+	if v, err := inst.NewTask().Call(version); err != nil || v != accel.ABIVersion {
 		return fmt.Errorf("unsupported guest CPU ABI %d (%v)", uint32(v), err)
 	}
 	m.irq, first.fork = irq, fork
@@ -1020,13 +1004,21 @@ func Run(parent context.Context, c Config) error {
 		defer close(clocked)
 		m.watchClock(ctx)
 	}()
-	// The kernel runs until it turns the machine off (proc_exit) or the
-	// context ends: either ends the goroutine from inside an import. The
-	// imports that the kernel calls while it runs guest code and while it
-	// is idle look at the context.
+	// A kernel import ends this goroutine on poweroff or cancellation.
+	// A backend opens and closes on the same OS thread, even on Goexit.
 	stopped := make(chan struct{})
+	var acceleratorCloseErr error
 	go func() {
 		defer close(stopped)
+		if d := first.user.direct; d != nil {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			release, err := d.open(ctx, c.Accelerator, m, first.id)
+			if err != nil {
+				acceleratorFailed(err)
+			}
+			defer func() { acceleratorCloseErr = release() }()
+		}
 		_, err := inst.Run(task)
 		if err == nil {
 			err = errors.New("kernel task returned unexpectedly")
@@ -1043,9 +1035,7 @@ func Run(parent context.Context, c Config) error {
 	}
 	cancel()
 	<-clocked
-	// Each CPU ends where it next calls the host or waits. A CPU that
-	// spins for another one, which has ended, does neither: the kernel has
-	// a CPU stop where it spins once its word of interrupts tells it to.
+	// Wake sleeping CPUs and interrupt any task spinning on another CPU.
 	all.Lock()
 	ending = true
 	for _, v := range vcpus {
@@ -1057,6 +1047,9 @@ func Run(parent context.Context, c Config) error {
 	all.Unlock()
 	<-stopped
 	running.Wait()
+	if acceleratorCloseErr != nil {
+		return errors.Join(err, fmt.Errorf("roomette: close accelerator: %w", acceleratorCloseErr))
+	}
 	return err
 }
 

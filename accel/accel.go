@@ -1,0 +1,136 @@
+// Package accel defines the experimental interface for running Linux user
+// code directly on a CPU of the same architecture. Roomette still runs
+// the WebAssembly kernel and owns the guest's clock, devices and syscalls.
+//
+// Backends are trusted code. They have access to all of the guest's RAM
+// and must isolate user code from the kernel, the VMM and the host.
+package accel
+
+import (
+	"context"
+	"errors"
+
+	"github.com/adrianliechti/roomette/internal/mmu"
+)
+
+// ABIVersion is the register and page table ABI in tools/kernel/include/kw_emu.h.
+// It is checked against the guest kernel before opening a backend.
+const ABIVersion = 7
+
+// ErrUnavailable means the requested backend cannot run on this host.
+// Roomette returns the error to the caller without silently switching modes.
+var ErrUnavailable = errors.New("accelerator unavailable")
+
+// A Backend opens a fresh VM for one call of roomette.Run. The context
+// lives for the guest's lifetime. On error the backend cleans up any
+// resources it acquired. A nil Backend selects Roomette's normal CPU.
+type Backend func(context.Context, Config) (VM, error)
+
+// Config describes the CPU and memory already allocated by Roomette.
+type Config struct {
+	Arch       string // "arm64" or "amd64", matching the host
+	CPUs       int    // currently one
+	ABIVersion uint32 // guest register layout
+	Features   uint64 // optional features, KW_ISA_* or KW_X64_ISA_* for Arch
+
+	// Memory is the guest kernel's linear memory. Its address and size
+	// are stable until VM.Close returns. Only expose pages to user code
+	// with the permissions allowed by its current address space. Linux
+	// can release unused backing pages at any time.
+	Memory []byte
+	// ClockNS reads the same monotonic nanosecond counter as Linux.
+	ClockNS func() uint64
+}
+
+// A VM owns resources shared by a guest's virtual CPUs. Roomette calls
+// Close once, after closing all vCPUs, even when creating a vCPU fails.
+type VM interface {
+	// SupportedFeatures returns the subset of Config.Features the backend
+	// can preserve, including extensions that can trap to the interpreter.
+	SupportedFeatures() uint64
+	NewVCPU(id int) (VCPU, error)
+	Close() error
+}
+
+// A VCPU runs one virtual CPU. NewVCPU, Run, Flush and Close run on the
+// same locked OS thread. Only Interrupt can run concurrently. Errors from
+// Run and Flush stop the guest. Use InterpretSlice for a recoverable exit.
+type VCPU interface {
+	// Run loads the indicated register frame, runs a bounded slice of
+	// user code, and writes the resulting registers back before returning.
+	// Roomette handles the CPU event record and instruction accounting.
+	Run(Entry) (Exit, error)
+	// Flush revokes cached translations before the next Run.
+	Flush(Invalidation) error
+	// Interrupt requests shutdown from another goroutine. It must wake
+	// a blocked Run and prevent a racing Run from blocking. A CPU with
+	// short, bounded slices can rely on its timer. Roomette waits for
+	// Interrupt to return before calling Close.
+	Interrupt()
+	Close() error
+}
+
+// AddressSpace identifies Linux's four-level page tables. PhysicalBase is
+// the offset of physical address zero in Memory. PageTableRoot is the physical
+// byte address of the root table, relative to PhysicalBase.
+type AddressSpace struct {
+	PhysicalBase, PageTableRoot uint64
+}
+
+// Translate resolves one user virtual address to a byte offset in Config.Memory.
+// It walks the current tables without caching or changing them. A failed walk
+// requires Linux to handle the fault, including copy-on-write on a store.
+func (s AddressSpace) Translate(memory []byte, address uint64, access Access) (uint64, bool) {
+	tables := mmu.Tables{RAM: memory, PhysBase: s.PhysicalBase, PGD: s.PageTableRoot}
+	return tables.UserOffset(address, uint32(access))
+}
+
+// Entry describes one slice. CPUOffset and RegistersOffset locate kw_cpu
+// and kw_regs (ARM64) or kw_x64_regs (AMD64) in Config.Memory, in bytes.
+// Linux can change tasks, frames and page tables between any two runs.
+type Entry struct {
+	CPUOffset, RegistersOffset uint64
+	Space                      AddressSpace
+	Features                   uint64 // features Linux enabled for this architecture
+	Budget                     uint64 // remaining guest instructions, always greater than one
+}
+
+// Invalidation drops the virtual address range [Start, End) in Space.
+// Linux uses [0, ^uint64(0)) for a whole address space. When AllSpaces is
+// true, drop every cached mapping and ignore the other fields.
+type Invalidation struct {
+	Space      AddressSpace
+	Start, End uint64
+	AllSpaces  bool
+}
+
+// ExitReason identifies an exit at a guest instruction boundary.
+type ExitReason uint8
+
+const (
+	InterpretSlice   ExitReason = iota // interpret the rest of this slice from the saved PC
+	InterpretOne                       // interpret one instruction at the saved PC, then retry
+	TimeSliceExpired                   // let Linux schedule the next task
+	Syscall                            // SVC or 64-bit SYSCALL retired, PC already advanced
+	PageFault                          // memory access failed, PC still at the instruction
+)
+
+// Access is the kind of a faulting memory access.
+type Access uint8
+
+const (
+	Read Access = iota
+	Write
+	Execute
+)
+
+// Exit reports what stopped the CPU. Only PageFault uses Address and Access.
+// Retired counts instructions completed before exit, including a syscall.
+// Zero means unknown. A timer exit uses the remaining budget. A syscall
+// costs at least one instruction.
+type Exit struct {
+	Reason  ExitReason
+	Access  Access
+	Address uint64
+	Retired uint64
+}

@@ -126,8 +126,7 @@ func emitNative(a *asm) {
 		a.emit(0xea00001f | 12<<16 | 11<<5) // tst x11, x12
 		out = append(out, bne())
 	}
-	// A budget of 0, or of more than 1<<63-1, is the reference's
-	// (native.run).
+	// userCPU.runARM64 delegates zero or oversized budgets to the interpreter.
 	ldr(22, 20, CPUBudget)
 	a.emit(0xb4000000 | 22) // cbz x22, out
 	out = append(out, a.pos()-1)

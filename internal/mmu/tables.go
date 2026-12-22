@@ -42,6 +42,20 @@ func (e *Tables) Walk(va uint64, need uint64) (ppn uint64, ok bool) {
 	return ppn, how == WalkOK
 }
 
+// UserOffset resolves a user access without populating a TLB or triggering
+// store notifications. Backends use it to check a fault against Linux's PTEs.
+func (e *Tables) UserOffset(va uint64, access uint32) (uint64, bool) {
+	if access >= uint32(len(perms)) || (e.PhysBase|e.PGD)&4095 != 0 ||
+		e.PhysBase >= uint64(len(e.RAM)) || e.PGD >= uint64(len(e.RAM))-e.PhysBase {
+		return 0, false
+	}
+	ppn, ok := e.Walk(va, perms[access])
+	if !ok {
+		return 0, false
+	}
+	return e.PhysBase + ppn<<12 + (va & 4095), true
+}
+
 // How a walk ended.
 const (
 	WalkOK    = iota
