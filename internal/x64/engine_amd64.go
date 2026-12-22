@@ -100,6 +100,8 @@ const (
 	writeOff = tlbOff + int32(unsafe.Offsetof(pageTable{}.write))
 	hostOff  = tlbOff + int32(unsafe.Offsetof(pageTable{}.host))
 	jcOff    = tlbOff + int32(unsafe.Sizeof(pageTable{}))
+	ringPC   = int32(unsafe.Offsetof(state{}.ring) + unsafe.Offsetof(callRing{}.pc))
+	ringSlot = int32(unsafe.Offsetof(state{}.ring) + unsafe.Offsetof(callRing{}.slot))
 )
 
 // pageTable is the table of the guest's pages as translated code reads it:
@@ -527,10 +529,24 @@ func (e *engine) unstack() {}
 // on this host.
 func (st *state) own() {}
 
-// disown and unring are for a host whose translated code keeps a ring of
-// calls: this one does not.
-func (st *state) disown()        {}
-func (st *state) unring(uintptr) {}
+// callRing is the ring of calls: the place of one is where the guest's stack
+// pointer is before it and after its return (translator.ringPlace), so that
+// returns find theirs also after a switch of stacks or a longjmp. It has
+// the return address, inverted, and the link slot of the jump to it, which
+// has where its block is, and loses it with whatever moves that. A place
+// with no call has slot 0, which is no jump's and leaves for the engine.
+type callRing struct {
+	pc   [ringSize]uint64
+	slot [ringSize]uint32
+}
+
+const ringSize = 256
+
+// unring forgets every call of the ring.
+func (st *state) unring(uintptr) { st.ring = callRing{} }
+
+// disown is for a host whose slots have something of the ring.
+func (st *state) disown() {}
 
 // hostUsable reports whether translated code can run with the task's
 // control of floating point: it runs with the guest's own MXCSR. A guest

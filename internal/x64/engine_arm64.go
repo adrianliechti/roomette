@@ -324,17 +324,24 @@ func mapState(size int) (mem, all []byte, err error) {
 // before the slots go to other state (engine.switchTo).
 func (st *state) own() {
 	st.slot[slotJC] = uint64(uintptr(unsafe.Pointer(&st.jc[0])))
-	st.slot[slotRing] = st.ringTop
+	st.slot[slotRing] = st.ring.top
 }
 
-func (st *state) disown() { st.ringTop = st.slot[slotRing] }
+func (st *state) disown() { st.ring.top = st.slot[slotRing] }
+
+// callRing is the ring of calls: 32 of them at a multiple of 512 (ringAt), and
+// the last one while the slots are another state's (disown).
+type callRing struct {
+	at  [48][2]uint64
+	top uint64
+}
 
 // ringAt returns the places of the ring of calls: 32 of 16 bytes, from a
 // multiple of 512, so that translated code goes round with BFXIL. Each has
 // a return address of the guest and where the host returns to for it.
 func (st *state) ringAt() [][2]uint64 {
-	skip := (512 - uintptr(unsafe.Pointer(&st.ring[0]))&511) & 511 / 16
-	return st.ring[skip:][:32]
+	skip := (512 - uintptr(unsafe.Pointer(&st.ring.at[0]))&511) & 511 / 16
+	return st.ring.at[skip:][:32]
 }
 
 // unring forgets every call of the ring: a return of the guest to any
@@ -344,8 +351,8 @@ func (st *state) unring(landing uintptr) {
 	for i := range ring {
 		ring[i] = [2]uint64{1, uint64(landing)}
 	}
-	st.ringTop = uint64(uintptr(unsafe.Pointer(&ring[0])))
-	st.slot[slotRing] = st.ringTop
+	st.ring.top = uint64(uintptr(unsafe.Pointer(&ring[0])))
+	st.slot[slotRing] = st.ring.top
 }
 
 // divide128 emits the stub that divides the 128 bits of RDX:RAX by hT1, of

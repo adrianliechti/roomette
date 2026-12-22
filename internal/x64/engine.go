@@ -72,11 +72,7 @@ type state struct {
 	slot [nSlots]uint64
 	tlb  pageTable
 	jc   [jcSize]jcEntry
-	// On an AArch64 host: where the returns of the calls that translated
-	// code made go, 32 of them at a multiple of 512 (ringAt), and the last
-	// call while the slots are another state's (disown).
-	ring    [48][2]uint64
-	ringTop uint64
+	ring callRing // where the returns of the calls that translated code made go
 }
 
 // A block is the code of one place in a physical page, whatever address the

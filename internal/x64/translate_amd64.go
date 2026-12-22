@@ -59,6 +59,7 @@ const (
 	lateRun           // a run of pushes or pops is not in one page of the table
 	lateGroup         // the bytes of a group are not in one page of the table
 	lateSelf          // a branch to the start of the block, which it has in registers (zplan)
+	lateProbe         // the ring of calls does not have a return's call
 	lateUpper         // upper halves of ZMM registers are not zeros where the block needs them
 )
 
@@ -915,10 +916,47 @@ func (t *translator) push(ti *tinst, v int32) {
 
 // pushReturn pushes the address of the instruction after ti.
 func (t *translator) pushReturn(ti *tinst) {
+	next := int64(ti.off + ti.inst.Len)
 	at := t.word(ti, xm(hSP, -8), true)
-	t.pcConst(hB, int64(ti.off+ti.inst.Len))
+	t.pcConst(hB, next)
 	t.movTo(true, at, hB)
+	if t.e != nil && t.e.linking && !t.mapped && !t.planning {
+		if i, ok := t.e.newLink(); ok {
+			t.ins(0, true, 2, xr(hB), 0xf7) // NOT, which leaves the flags alone
+			t.ringPlace(hC)
+			t.movTo(true, xmi(hSt, hC, 3, ringPC), hB)
+			t.movImm(false, xmi(hSt, hC, 2, ringSlot), int32(i))
+		}
+	}
 	t.lea(true, hSP, xm(hSP, -8))
+}
+
+// ringPlace puts in r the place of the ring of calls that the guest's stack
+// pointer gives (callRing): bits 4 to 11.
+func (t *translator) ringPlace(r uint8) {
+	t.rorx(r, hSP, 4)
+	t.ins(0, false, r, xr(r), 0x0f, 0xb6) // MOVZX of its low byte
+}
+
+// ret continues at the address in hA, which a return of the guest found on
+// its stack: by way of the ring of calls if that has the call, or else of
+// the jump cache.
+func (t *translator) ret() {
+	if t.mapped || !t.e.linking || !t.e.moreLinks() {
+		t.probe()
+		return
+	}
+	t.mov(true, hC, xr(hRCX))
+	t.ringPlace(hB)
+	t.mov(true, hRCX, xmi(hSt, hB, 3, ringPC))
+	t.lea(true, hRCX, xmi(hRCX, hA, 0, 1))
+	hit := t.jrcxz()
+	t.mov(true, hRCX, xr(hC))
+	t.addLate(late{kind: lateProbe, at: t.jmp()})
+	t.bind8(hit)
+	t.mov(true, hRCX, xr(hC))
+	t.mov(false, hB, xmi(hSt, hB, 2, ringSlot))
+	t.jmpMem(xmi(hSt, hB, 3, int32(linkOff)))
 }
 
 // word looks up the word of the stack that ti writes or reads, at guest
@@ -1138,7 +1176,7 @@ func (t *translator) stack(all []tinst, at int) (n int, end bool) {
 		t.mov(true, hA, xm(hA, low.disp+8*int32(n)))
 		t.lea(true, hSP, xm(hSP, size+8))
 		t.n++
-		t.probe()
+		t.ret()
 		return n + 1, true
 	case first.info.kind == kLeave && len(insts) > 1 && insts[1].info.kind == kRet && same(1):
 		pop := int32(16)
@@ -1150,7 +1188,7 @@ func (t *translator) stack(all []tinst, at int) (n int, end bool) {
 		t.mov(true, hRBP, low)
 		t.mov(true, hA, xm(hA, low.disp+8))
 		t.n += 2
-		t.probe()
+		t.ret()
 		return 2, true
 	}
 	return 0, false
@@ -1431,7 +1469,7 @@ func (t *translator) translateOne(ti *tinst) (ok, end bool) {
 		t.mov(true, hA, t.word(ti, xm(hSP, 0), false))
 		t.lea(true, hSP, xm(hSP, pop))
 		t.n++
-		t.probe()
+		t.ret()
 		return true, true
 	case kJmp:
 		if p.op == 0xff {
@@ -1671,6 +1709,8 @@ func (t *translator) stub(l late, insts []tinst, mem []byte, joined bool) bool {
 			t.unwrap()
 		}
 		t.exit(exitDesc{kind: xBudget, pc: int64(l.off), k: t.n})
+	case lateProbe:
+		t.probe()
 	case lateTaken:
 		// The flags are the guest's here.
 		if refund := t.n - l.k; refund != 0 && t.e.faulting {

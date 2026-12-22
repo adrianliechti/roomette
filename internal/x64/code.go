@@ -148,6 +148,7 @@ func (c *Code) ready() bool {
 	c.watch()
 	c.emitStubs()
 	c.layout()
+	c.linkCount = 1 // slot 0 is no jump's (callRing)
 	c.pages = map[uintptr]*page{}
 	c.probes = map[uint64]uintptr{}
 	c.ownExits()
@@ -167,17 +168,27 @@ const linkExit = 1
 // newLink takes the link slot of one more jump, unless all are taken. Its
 // caller holds the lock.
 func (c *Code) newLink() (uint32, bool) {
-	if c.linkCount == c.linkReady {
-		if c.linkReady == linkSlots {
-			return 0, false
-		}
-		c.linkReady += linkChunk
-		for _, e := range c.engines {
-			e.tables.readyLinks(c.linkReady)
-		}
+	if !c.moreLinks() {
+		return 0, false
 	}
 	c.linkCount++
 	return c.linkCount - 1, true
+}
+
+// moreLinks reports whether there is a link slot to take, and sees to it
+// that it leads to the resolver, and those before it.
+func (c *Code) moreLinks() bool {
+	if c.linkCount < c.linkReady {
+		return true
+	}
+	if c.linkReady == linkSlots {
+		return false
+	}
+	c.linkReady += linkChunk
+	for _, e := range c.engines {
+		e.tables.readyLinks(c.linkReady)
+	}
+	return true
 }
 
 // reset forgets every block. With several translators no CPU runs the code.
@@ -193,7 +204,7 @@ func (c *Code) reset() {
 	}
 	c.layout()
 	c.sites = c.sites[:0]
-	c.linkCount = 0
+	c.linkCount = 1
 	c.pages = map[uintptr]*page{}
 	c.probes = map[uint64]uintptr{}
 	c.exits.n = 0
