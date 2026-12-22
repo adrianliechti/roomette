@@ -97,6 +97,16 @@ type block struct {
 	// where a block goes on whose group is in two pages (xGroup), and
 	// nothing else leads to it.
 	plain bool
+	// far says that the block is in its page's far.
+	far bool
+}
+
+// A farBlock is what engine.put takes of a block.
+type farBlock struct {
+	entry uintptr
+	b     *block
+	off   uint16
+	tail  bool
 }
 
 // place is where the block is among its page's.
@@ -116,7 +126,11 @@ type page struct {
 	mem    []byte
 	was    []byte
 	blocks []*block
-	links  []uint64 // the exits whose branches go straight to a block of the page
+	// far has those that something besides the branches of the page's own
+	// code led to, which a jump cache is to have: calls, returns, and
+	// jumps from other pages.
+	far   []farBlock
+	links []uint64 // the exits whose branches go straight to a block of the page
 	// gen counts the times that blocks of the page were dropped: an
 	// engine that found them before has to look again.
 	gen uint64
@@ -166,6 +180,11 @@ func (pg *page) blockAt(place int) *block {
 }
 
 func (pg *page) block(off uint16) *block { return pg.blockAt(placeOf(off, false)) }
+
+// sift takes the blocks that were dropped out of far.
+func (pg *page) sift() {
+	pg.far = slices.DeleteFunc(pg.far, func(f farBlock) bool { return f.b.dropped })
+}
 
 func (pg *page) insert(b *block) { pg.blocks = slices.Insert(pg.blocks, pg.at(b.place()), b) }
 
@@ -267,13 +286,16 @@ type engine struct {
 	gate *host.Gate
 	// plain says that the block to find is one without groups.
 	plain bool
+	// near says that a branch of the page's own code leads to the block
+	// to find.
+	near bool
 	// linking says that the block that translate makes may jump
 	// straight to the other blocks of its page.
 	linking bool
 	// leading is the blocks of a page that lead took for the jump cache,
 	// at the guest page leadAt, which find puts there once it has let go
 	// of the code's lock (led).
-	leading []*block
+	leading []farBlock
 	leadAt  uint64
 	// stubsAt is the stubs of the block that place installed last, in
 	// their segment, if they lie apart.
@@ -764,6 +786,7 @@ func (e *engine) checkTails(v *view, next uint64) (kept bool) {
 	if dropped {
 		clear(pg.blocks[len(blocks):])
 		pg.blocks = blocks
+		pg.sift()
 		pg.gen++
 		e.unlink(pg)
 		e.unseen(v)
@@ -814,6 +837,7 @@ func (e *engine) revalidate(v *view) {
 	}
 	if len(kept) != len(pg.blocks) {
 		pg.gen++
+		pg.sift()
 	}
 	clear(pg.blocks[len(kept):])
 	pg.blocks = kept
@@ -984,6 +1008,10 @@ func (e *engine) find(pc uint64) (b *block, once bool) {
 	keep := !v.loose || e.keep(mem)
 	e.lock()
 	b, once = e.findIn(pc, v, fresh, keep)
+	if b != nil && !b.far && !e.near && !b.plain && b.entry != 0 {
+		b.far = true
+		b.page.far = append(b.page.far, farBlock{b.entry, b, b.off, b.tail != nil})
+	}
 	e.unlock()
 	e.led()
 	e.follow()
@@ -1118,19 +1146,18 @@ func (e *engine) tailHolds(b *block, next uint64) bool {
 	return v != nil && !v.loose
 }
 
-// lead puts the blocks of the view's page in the jump cache, for the guest
-// page of pc: code gets to them next, and they are good too, but for one
-// that ends in a page after which is not what it was made from. They take
+// lead puts the blocks of the view's page that far code gets to in the jump
+// cache, for the guest page of pc: they are good too, but for one that ends in a page after which is not what it was made from. They take
 // no place that another block has.
 // With several engines it only takes the blocks, and find puts them there
 // once it has let go of the code's lock (led): a page has a hundred.
 func (e *engine) lead(v *view, pc uint64) {
 	v.led = e.jcGen
 	if !e.several {
-		e.put(v.pg.blocks, pc&^0xfff)
+		e.put(v.pg.far, pc&^0xfff)
 		return
 	}
-	e.leading, e.leadAt = append(e.leading[:0], v.pg.blocks...), pc&^0xfff
+	e.leading, e.leadAt = append(e.leading[:0], v.pg.far...), pc&^0xfff
 }
 
 // led puts the blocks that lead took in the jump cache. Another engine may
@@ -1144,12 +1171,13 @@ func (e *engine) led() {
 }
 
 // put puts blocks in the jump cache for the guest page at.
-func (e *engine) put(blocks []*block, at uint64) {
+func (e *engine) put(blocks []farBlock, at uint64) {
 	next := at + 1<<12
-	for _, b := range blocks {
-		pc := at | uint64(b.off)
-		if j := &e.st.jc[jcIndex(pc)]; b.entry != 0 && !b.plain && j.host == 0 && e.tailHolds(b, next) {
-			e.jump(pc, b.entry)
+	for i := range blocks {
+		f := &blocks[i]
+		pc := at | uint64(f.off)
+		if j := &e.st.jc[jcIndex(pc)]; j.host == 0 && (!f.tail || e.tailHolds(f.b, next)) {
+			e.jump(pc, f.entry)
 		}
 	}
 }
@@ -1183,6 +1211,7 @@ func (e *engine) findLoose(pc uint64, v *view) *block {
 		// The page after is another, or has other bytes: the block goes.
 		pg.blocks = slices.Delete(pg.blocks, pg.at(place), pg.at(place)+1)
 		b.dropped = true
+		pg.sift()
 		pg.tails--
 		pg.gen++
 		e.stats.Drops++
@@ -1370,9 +1399,9 @@ func (e *engine) translate(pc uint64, pg *page) *block {
 func (e *engine) link(id uint64) {
 	d := e.exits.at(id)
 	site, resets := d.site, e.seen
-	e.plain = d.kind == xGroup
+	e.plain, e.near = d.kind == xGroup, true
 	b, once := e.find(e.pcOf(d))
-	e.plain = false
+	e.plain, e.near = false, false
 	if b == nil || b.entry == 0 || once || b.plain && b.tail != nil {
 		return
 	}
@@ -1612,9 +1641,9 @@ run:
 			}
 		} else {
 			resets := e.seen
-			e.plain = plain
+			e.plain, e.near = plain, last != nil && last.kind == xChain
 			b, once := e.find(pc)
-			e.plain = false
+			e.plain, e.near = false, false
 			if resets != e.seen {
 				linking = 0 // of the code before
 			}

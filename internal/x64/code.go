@@ -199,7 +199,7 @@ func (c *Code) reset() {
 		for _, b := range pg.blocks {
 			b.dropped = true
 		}
-		pg.blocks, pg.links, pg.heads, pg.tails = nil, nil, nil, 0
+		pg.blocks, pg.far, pg.links, pg.heads, pg.tails = nil, nil, nil, nil, 0
 		pg.gen++
 	}
 	c.layout()
