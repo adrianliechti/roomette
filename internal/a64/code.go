@@ -104,7 +104,7 @@ func (c *Code) reset() {
 		for _, b := range pg.blocks {
 			b.dropped = true
 		}
-		pg.blocks, pg.links = nil, nil
+		pg.blocks, pg.far, pg.links = nil, nil, nil
 		pg.gen++
 	}
 	c.layout()

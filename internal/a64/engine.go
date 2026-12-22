@@ -181,6 +181,15 @@ type block struct {
 	// dropped says that the block is no longer one of its page's: what
 	// it was made from changed, or the code started again.
 	dropped bool
+	// far says that the block is in its page's far.
+	far bool
+}
+
+// A farBlock is what Engine.put takes of a block.
+type farBlock struct {
+	entry uintptr
+	b     *block
+	off   uint16
 }
 
 // A page is a physical page that blocks were made from, with the contents
@@ -190,7 +199,11 @@ type page struct {
 	ppn    uint64
 	was    []byte
 	blocks []*block
-	links  []uint64 // the exits whose branches go straight to a block of the page
+	// far has those that something besides the branches of the page's own
+	// code led to, which a jump cache is to have: calls, returns, and
+	// jumps from other pages.
+	far   []farBlock
+	links []uint64 // the exits whose branches go straight to a block of the page
 	// gen counts the times that blocks of the page were dropped: an
 	// engine that found them before has to look again.
 	gen uint64
@@ -350,13 +363,16 @@ type Engine struct {
 	gate *host.Gate
 	hostState
 	isa uint64 // the guest's features, as Interpreter.SetISA left them
+	// near says that a branch of the page's own code leads to the block
+	// to find.
+	near bool
 	// linking says that the block that translate makes may branch
 	// straight to the other blocks of its page.
 	linking bool
 	// leading is the blocks of a page that lead took for the jump cache,
 	// at the guest page leadAt, which find puts there once it has let go
 	// of the code's lock (led).
-	leading []*block
+	leading []farBlock
 	leadAt  uint64
 
 	// The address spaces that ran before, whose tables the engine keeps,
@@ -944,6 +960,7 @@ func (e *Engine) revalidate(v *view, now []byte) {
 		}
 	}
 	if len(kept) != len(pg.blocks) {
+		pg.far = slices.DeleteFunc(pg.far, func(f farBlock) bool { return f.b.dropped })
 		pg.gen++
 	}
 	clear(pg.blocks[len(kept):])
@@ -1030,6 +1047,10 @@ func (e *Engine) find(pc uint64) (b *block, once bool) {
 	keep := !v.loose || e.keep(ppn)
 	e.lock()
 	b, once = e.findIn(pc, v, fresh, keep)
+	if b != nil && !b.far && !e.near && b.entry != 0 {
+		b.far = true
+		b.page.far = append(b.page.far, farBlock{b.entry, b, uint16(pc & 0xfff)})
+	}
 	e.unlock()
 	e.led()
 	return b, once
@@ -1114,18 +1135,18 @@ func (e *Engine) roomy() bool {
 	return fits
 }
 
-// lead puts the blocks of the view's page in the jump cache, for the guest
-// page of pc: code gets to them next, and they are good too, so that it need
-// not come to find for each. They take no place that another block has.
+// lead puts the blocks of the view's page that far code gets to in the jump
+// cache, for the guest page of pc: they are good too, so that code need not
+// come to find for each. They take no place that another block has.
 // With several engines it only takes the blocks, and find puts them there
 // once it has let go of the code's lock (led): a page has a hundred.
 func (e *Engine) lead(v *view, pc uint64) {
 	v.led = e.jcGen
 	if !e.several {
-		e.put(v.pg.blocks, pc&^0xfff)
+		e.put(v.pg.far, pc&^0xfff)
 		return
 	}
-	e.leading, e.leadAt = append(e.leading[:0], v.pg.blocks...), pc&^0xfff
+	e.leading, e.leadAt = append(e.leading[:0], v.pg.far...), pc&^0xfff
 }
 
 // led puts the blocks that lead took in the jump cache. Another engine may
@@ -1139,11 +1160,11 @@ func (e *Engine) led() {
 }
 
 // put puts blocks in the jump cache for the guest page at.
-func (e *Engine) put(blocks []*block, at uint64) {
-	for _, b := range blocks {
-		pc := at | uint64(b.key)&0xfff
-		if j := &e.st.jc[jcIndex(pc)]; b.entry != 0 && j.host2 == 0 {
-			e.jump(pc, b.entry)
+func (e *Engine) put(blocks []farBlock, at uint64) {
+	for i := range blocks {
+		pc := at | uint64(blocks[i].off)
+		if e.st.jc[jcIndex(pc)].host2 == 0 {
+			e.jump(pc, blocks[i].entry)
 		}
 	}
 }
@@ -1385,6 +1406,7 @@ func (e *Engine) Run(cpu, regsAt uint64, fresh bool) (steps uint64, event int) {
 		}()
 	}
 
+	chained := false // the exit was a branch of the page's own code
 run:
 	for {
 		var entry uintptr
@@ -1399,7 +1421,9 @@ run:
 			case j.pc2:
 				entry = uintptr(j.host2)
 			default:
+				e.near = chained
 				b, once := e.find(pc)
+				e.near = false
 				if b == nil || b.entry == 0 {
 					e.Stats.Why[0]++
 					if b != nil && b.steps > 1 {
@@ -1419,6 +1443,7 @@ run:
 			}
 			st.pre[slotPage] = pc &^ 0xfff
 		}
+		chained = false
 		for {
 			if !took {
 				st.pre[slotResume] = uint64(entry)
@@ -1439,6 +1464,7 @@ run:
 					pc = st.pre[slotAux]
 				case xChain:
 					e.link(st.pre[slotInfo])
+					chained = true
 				case xICache:
 					e.icache(st.pre[slotAux])
 				case xBudget:
@@ -1575,7 +1601,9 @@ func (e *Engine) pcOf(d *exitDesc) uint64 { return e.st.pre[slotPage] + d.pc }
 func (e *Engine) link(id uint64) {
 	d := e.exits.at(id)
 	site, pc, resets := d.site, e.pcOf(d), e.resets
+	e.near = true
 	b, once := e.find(pc)
+	e.near = false
 	if b == nil || b.entry == 0 || once {
 		return
 	}
