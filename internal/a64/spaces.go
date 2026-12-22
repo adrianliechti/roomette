@@ -142,9 +142,9 @@ func (e *Engine) keeps(pgd uint64) int {
 // use makes the address space whose page tables are at pgd the one that
 // runs. The tables of the one that ran stay as they are, but for their
 // entries to store through, and the next one takes up the tables that it
-// had, if the engine kept them: the kernel flushes them before it runs code
-// from the address space again if anything of it changed meanwhile. A
-// switch copies nothing but the slots.
+// had, if the engine kept them: the kernel flushes what changed meanwhile
+// before it runs code from the address space again (FlushSpace). A switch
+// copies nothing but the slots.
 func (e *Engine) use(pgd uint64) {
 	if pgd == e.PGD {
 		return

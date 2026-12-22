@@ -94,6 +94,7 @@ type translator struct {
 	// address of the instruction's access in that is in a group.
 	groups  []group
 	in      []int8
+	reach   []int32
 	sizes   []uint8
 	plain   bool
 	at      []int
@@ -477,7 +478,7 @@ func (t *translator) lookup(va uint32, size int, write, align bool) {
 // table does not have them all in one page, the rest of the block runs
 // from the copy without groups.
 func (t *translator) lead(g *group, i int) {
-	t.addImm(true, hA, uint32(g.base), g.low, hB)
+	t.addImm(true, hA, uint32(g.lead.base), g.low, hB)
 	t.ubfx(true, hB, hA, 12, tlbBits)
 	t.rrs(opADD, true, hB, hSt, hB, 5)
 	tag := tlbOff
@@ -2497,6 +2498,12 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 	case x.NOP, x.PAUSE, x.PREFETCHT0, x.PREFETCHT1, x.PREFETCHT2, x.PREFETCHNTA, x.PREFETCHW, x.CLD:
 		// CLD: translated code runs with the direction flag clear.
 		return true, false
+	case x.RDTSC, x.RDTSCP:
+		// It goes on after the exit: with what Go put in RAX and RDX.
+		id := t.exit(exitDesc{kind: xClock, pc: int64(ti.off), k: t.n, write: i.Op == x.RDTSCP})
+		t.e.exits.at(uint64(id)).resume = t.hotBase + uintptr(4*t.pos())
+		t.looked = true
+		return true, false
 	case x.MFENCE, x.LFENCE, x.SFENCE:
 		// Among several CPUs: what the ordering does not do already.
 		switch {
@@ -2827,7 +2834,7 @@ func translatable(i *x.Inst) bool {
 		return vexArm64(i)
 	}
 	switch i.Op {
-	case x.SYSCALL, x.CPUID, x.RDTSC, x.RDTSCP, x.HLT, x.INT, x.UD1, x.UD2, x.STD, x.PUSHF, x.PUSHFQ, x.POPF, x.POPFQ,
+	case x.SYSCALL, x.CPUID, x.HLT, x.INT, x.UD1, x.UD2, x.STD, x.PUSHF, x.PUSHFQ, x.POPF, x.POPFQ,
 		x.SCASB, x.SCASW, x.SCASD, x.SCASQ, x.CMPSB, x.CMPSW, x.CMPSD, x.CMPSQ, x.RCL, x.RCR, x.LAHF, x.SAHF,
 		x.FXSAVE, x.FXRSTOR, x.FXSAVE64, x.FXRSTOR64, x.EMMS, x.XGETBV, x.CMPXCHG8B, x.CMPXCHG16B,
 		x.XSAVE, x.XSAVE64, x.XSAVEOPT, x.XSAVEOPT64, x.XSAVEC, x.XSAVEC64, x.XRSTOR, x.XRSTOR64,
@@ -2867,6 +2874,9 @@ func (ti *tinst) translatable() bool { return translatable(&ti.inst) }
 // operand of an instruction that writes it. An access that turns out to be
 // another is looked for by itself.
 func groupAccess(i *x.Inst) access {
+	if _, _, ok := groupable(i); !ok {
+		return access{}
+	}
 	n := i.MemBytes
 	_, first := i.Args[0].(x.Mem)
 	write := first && i.Op != x.CMP && i.Op != x.TEST && i.Op != x.BT
@@ -2975,17 +2985,17 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups, m
 	t := &e.t
 	n := len(insts)
 	*t = translator{e: e, base: e.codeBase + uintptr(e.pos), pg: pg, late: t.late[:0], exits: t.exits[:0],
-		groups: t.groups[:0], in: slices.Grow(t.in[:0], n)[:n], sizes: slices.Grow(t.sizes[:0], n)[:n],
+		groups: t.groups[:0], in: slices.Grow(t.in[:0], n)[:n], reach: slices.Grow(t.reach[:0], n)[:n], sizes: slices.Grow(t.sizes[:0], n)[:n],
 		at: t.at[:0], carryAt: t.carryAt[:0], grouped: noReg, page: hB, order: e.c.order, rip: -1, known: -1,
 		coldOn: segmented, coldW: t.coldW[:0], coldBase: e.codeBase + uintptr(e.cold)}
 	t.w = e.words[:0]
 	t.hotBase = t.base
 	if groups {
-		t.groups = planGroups(n, func(i int) *x.Inst { return &insts[i].inst }, func(i int) access {
+		t.groups = planGroups(n, func(i int) *x.Inst { return &insts[i].inst }, func(int) int { return 0 }, func(i int) access {
 			a := groupAccess(&insts[i].inst)
 			t.sizes[i] = uint8(a.size)
 			return a
-		}, t.in, t.groups)
+		}, t.in, t.reach, t.groups)
 	} else {
 		for i := range t.in {
 			t.in[i] = -1
@@ -3055,7 +3065,7 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups, m
 				t.mov(true, hA, l.va)
 			}
 			t.exit(exitDesc{kind: xMiss, pc: int64(l.off), resume: t.hotBase + uintptr(4*l.resume), k: l.k,
-				size: l.size, write: l.write, align: l.align})
+				size: uint16(l.size), write: l.write, align: l.align})
 		case lateGroup:
 			if len(t.at) == 0 {
 				// The rest of the block from the first leader on,
@@ -3102,7 +3112,7 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups, m
 			t.to(t.cbnz(true, hB), l.join)
 			out := t.pos()
 			t.exit(exitDesc{kind: xMiss, pc: int64(l.off), resume: t.hotBase + uintptr(4*l.resume), k: l.k,
-				size: l.size, write: l.write})
+				size: uint16(l.size), write: l.write})
 			switch {
 			case l.at2 < 0:
 			case l.va == hA:

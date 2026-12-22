@@ -80,8 +80,29 @@ func TestAddressSpaces(t *testing.T) {
 	moved := m.mapIn(testPGD, dataVA, pteR|pteW|pteD)
 	m.e.FlushSpace(testPGD, dataVA, dataVA+0x1000)
 	m.e.FlushSpace(0x123000, 0, 1<<20) // of page tables that the engine has nothing of
+	finds = m.e.Stats.Finds
 	m.in(testPGD, codeVA)
+	if m.e.Stats.Finds != finds {
+		t.Errorf("A after a flush of its data page: %d finds, want its code where it was", m.e.Stats.Finds-finds)
+	}
 	m.want("A's moved data", binary.LittleEndian.Uint64(m.ram[moved+8:]), 1)
+
+	// A flush of all of A forgets A, not B.
+	m.in(pgdB, codeVA)
+	m.e.FlushSpace(testPGD, 0, ^uint64(0))
+	finds = m.e.Stats.Finds
+	m.in(testPGD, codeVA)
+	m.want("x3 in A after a flush of it", m.reg(3), 1)
+	if m.e.Stats.Finds == finds {
+		t.Error("A ran code that it knew from before a flush of all of it")
+	}
+	finds = m.e.Stats.Finds
+	m.in(pgdB, codeVA)
+	m.want("x3 in B after a flush of A", m.reg(3), 2)
+	if m.e.Stats.Finds != finds {
+		t.Errorf("B after a flush of A: %d finds, want 0", m.e.Stats.Finds-finds)
+	}
+	m.in(testPGD, codeVA)
 
 	// A's code changes while B runs, and whoever stored it says so: A's
 	// code is looked at again before it runs again.

@@ -1,0 +1,345 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Tue, 22 Dec 2026 04:14:29 +0000
+Subject: [PATCH] wasm: a CPU that comes back to an mm makes up for the flushes
+ it missed
+
+A CPU keeps the host's translations of the mms that it ran before, and
+took those of one back only if nothing of the mm changed meanwhile: its
+generation said whether, not what. A program of several threads that maps
+and unmaps memory as it runs, as every Go program does, changes all the
+time, and each of its threads that came to a CPU that another program had
+run on in between found every page and all of its code again. Building a
+Go program on four CPUs, that was nine of ten times that an mm came back
+changed, 15,000 times, for 200 pages of code each.
+
+Each mm has a log of the ranges of its last 64 flushes now, by the
+generations that they made. A CPU that comes back flushes the ranges that
+it missed, and everything only if there were more, or one of the whole mm.
+A CPU in lazy TLB mode, which nobody waits for, does the same for the mm
+that it had, where it dropped the translations of every mm; only
+flush_tlb_all() has it do that still. And a CPU that hears of a flush
+before an older one flushes both, and has nothing left to do for the older
+one, where its generation stayed behind until the whole mm was flushed.
+
+No interrupt may come in between, neither while a CPU makes up for flushes
+nor while it switches: where one did, the generation would move on without
+the flush.
+
+diff --git a/arch/wasm/include/asm/mmu.h b/arch/wasm/include/asm/mmu.h
+--- a/arch/wasm/include/asm/mmu.h
++++ b/arch/wasm/include/asm/mmu.h
+@@ -3,14 +3,22 @@
+ #ifndef _ASM_WASM_MMU_H
+ #define _ASM_WASM_MMU_H
+ 
++#include <linux/spinlock_types.h>
+ #include <linux/types.h>
+ 
++/* How many flushes of an mm a CPU may miss and still make up for. */
++#define KW_LOG 64
++
+ typedef struct {
+ 	unsigned long sigpage;	/* user address of the rt_sigreturn trampoline */
+ 	unsigned long vdso;	/* the task's vDSO, of its ISA (vdso/vdso.c) */
+ 	/* What the host's translations of the mm are known by (mm/tlb.c). */
+ 	u64 kw_id;		/* no other mm ever has it */
+ 	atomic64_t kw_gen;	/* one more for each flush of its mappings */
++	raw_spinlock_t kw_lock;	/* of kw_log, and to change kw_gen */
++	struct {
++		unsigned long start, end;	/* end 0: the whole mm */
++	} kw_log[KW_LOG];	/* the last flushes, each by its generation */
+ } mm_context_t;
+ 
+ #endif /* _ASM_WASM_MMU_H */
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -55,8 +55,13 @@ static struct mm_struct *kw_loaded_mm;
+  * mappings makes the mm's generation one more (kw_gen), each CPU keeps up
+  * to which generation the host's translations of its loaded mm are flushed
+  * (kw_done), and of the mms it left last, up to which they were when it
+- * left them (kw_left). A CPU takes the host's translations of an mm back
+- * only if its generation is still that; else it has the host drop them.
++ * left them (kw_left). A CPU that takes the host's translations of an mm
++ * back makes up for the flushes since: the mm has a log of the ranges of
++ * its last KW_LOG ones (kw_catch_up()). Only if there were more, or one of
++ * the whole mm, does it have the host drop them. The threads of a program
++ * move from CPU to CPU while others of them map and unmap memory, as a Go
++ * program's do all the time: its CPUs would find all of its pages and its
++ * code again after each move.
+  *
+  * A new mm has an id that no other mm ever has (kw_id), so that a CPU does
+  * not take one for a freed one at the same address; its page table may be
+@@ -67,11 +72,11 @@ static struct mm_struct *kw_loaded_mm;
+  * that loads an mm reads the generation after it is in the mask, with a
+  * full barrier in each: either the flusher finds the CPU and waits for it,
+  * or the CPU finds the generation that the flush made. A flush of a range
+- * moves kw_done on only if it is the next one: another CPU's flush may get
+- * here before an older one whose IPI is still on its way. kw_done then
+- * stays behind until a flush of the whole mm, and if the CPU leaves the mm
+- * before, it has the host drop its translations when it comes back, as it
+- * did every time before it kept them.
++ * moves kw_done on by one only if it is the next one: another CPU's flush
++ * may get here before an older one whose IPI is still on its way, and then
++ * this CPU makes up for the older one too, and has nothing left to do for
++ * its IPI. A flush is in the log before its generation can be read, and
++ * after its PTEs changed, so what the host walks after it is new.
+  */
+ #define KW_KEPT 7
+ 
+@@ -98,9 +103,62 @@ int init_new_context(struct task_struct *tsk, struct mm_struct *mm)
+ {
+ 	mm->context.kw_id = atomic64_inc_return(&kw_mm_ids);
+ 	atomic64_set(&mm->context.kw_gen, 0);
++	raw_spin_lock_init(&mm->context.kw_lock);
+ 	return 0;
+ }
+ 
++/*
++ * A flush of [@start, @end) of @mm, or of all of it if @end is 0, whose PTEs
++ * changed: note it in the log, and return the generation that it makes.
++ */
++static u64 kw_note(struct mm_struct *mm, unsigned long start,
++		   unsigned long end)
++{
++	mm_context_t *c = &mm->context;
++	unsigned long flags;
++	u64 gen;
++
++	raw_spin_lock_irqsave(&c->kw_lock, flags);
++	gen = atomic64_read(&c->kw_gen) + 1;
++	c->kw_log[gen % KW_LOG].start = start;
++	c->kw_log[gen % KW_LOG].end = end;
++	atomic64_set(&c->kw_gen, gen);
++	raw_spin_unlock_irqrestore(&c->kw_lock, flags);
++	return gen;
++}
++
++/*
++ * Flush what @mm, whose page table the host has, was flushed of since
++ * kw_done: range by range if the log has them all, or all of it. Without
++ * interrupts: another CPU's flush would move kw_done on in between, and
++ * enabling interrupts takes what is pending.
++ */
++static void kw_catch_up(struct mm_struct *mm)
++{
++	mm_context_t *c = &mm->context;
++	unsigned long flags, start, end;
++	u64 gen;
++
++	local_irq_save(flags);
++	for (;;) {
++		raw_spin_lock(&c->kw_lock);
++		gen = atomic64_read(&c->kw_gen);
++		start = c->kw_log[(kw_done + 1) % KW_LOG].start;
++		end = c->kw_log[(kw_done + 1) % KW_LOG].end;
++		raw_spin_unlock(&c->kw_lock);
++		if (kw_done == gen)
++			break;
++		if (gen - kw_done > KW_LOG || !end) {
++			kw_flush_tlb_mm(wasm_kw_cpu);
++			kw_done = gen;
++			break;
++		}
++		kw_flush_tlb_range(wasm_kw_cpu, start, end);
++		kw_done++;
++	}
++	local_irq_restore(flags);
++}
++
+ /* The CPU leaves the loaded mm: the host keeps what it has of it. */
+ static void kw_keep(struct mm_struct *mm)
+ {
+@@ -138,11 +196,13 @@ static u64 kw_unkeep(u64 id)
+  */
+ static void kw_load(struct mm_struct *next)
+ {
+-	u64 gen = atomic64_read(&next->context.kw_gen);
++	u64 gen = kw_unkeep(next->context.kw_id);
++	bool kept = gen != U64_MAX;
+ 
+-	kw_switch_pgd(wasm_kw_cpu, __pa(next->pgd),
+-		      kw_unkeep(next->context.kw_id) == gen);
+-	kw_done = gen;
++	kw_done = kept ? gen : atomic64_read(&next->context.kw_gen);
++	kw_switch_pgd(wasm_kw_cpu, __pa(next->pgd), kept);
++	if (kept)
++		kw_catch_up(next);
+ }
+ 
+ /*
+@@ -151,18 +211,15 @@ static void kw_load(struct mm_struct *next)
+  */
+ static void kw_flush_loaded(unsigned long start, unsigned long end, u64 gen)
+ {
+-	u64 now;
+-
+-	if (end) {
++	if (gen <= kw_done)
++		return;		/* made up for already */
++	if (end && gen == kw_done + 1) {
+ 		kw_flush_tlb_range(wasm_kw_cpu, start, end);
+-		if (gen == kw_done + 1)
+-			kw_done = gen;
++		kw_done = gen;
+ 		return;
+ 	}
+-	/* Of everything up to now, also what this CPU has not heard of yet. */
+-	now = atomic64_read(&kw_loaded_mm->context.kw_gen);
+-	kw_flush_tlb_mm(wasm_kw_cpu);
+-	kw_done = now;
++	/* Everything up to now, also what this CPU has not heard of yet. */
++	kw_catch_up(kw_loaded_mm);
+ }
+ 
+ static int __init kw_cpu_setup(void)
+@@ -217,12 +274,27 @@ void kw_cpu_start(void)
+  * (its task has no mm; kthread_use_mm() goes through switch_mm()), and
+  * kwemu walks the table only when it runs user code and caches no table
+  * entries, so page tables may be freed without its answer as well (x86
+- * still waits then, for its hardware's speculative walks). Switching to
+- * another mm with the mark drops everything: the flush that passed the
+- * CPU by may have been of every mm (flush_tlb_all()).
++ * still waits then, for its hardware's speculative walks). The mm that it
++ * goes back to tells the CPU what it missed (kw_catch_up()), as another mm
++ * does that it switches to. Only a flush of every mm (flush_tlb_all()) has
++ * a mark of its own, which drops everything.
+  */
+ static DEFINE_PER_CPU(int, kw_tlb_lazy);
+ static DEFINE_PER_CPU(int, kw_tlb_stale);
++static DEFINE_PER_CPU(int, kw_tlb_stale_all);
++
++/* The CPU is not lazy any more, with a full barrier since: flush. */
++static void kw_unstale(void)
++{
++	if (this_cpu_read(kw_tlb_stale_all)) {
++		this_cpu_write(kw_tlb_stale_all, 0);
++		kw_flush_tlb_all(wasm_kw_cpu);
++	}
++	if (this_cpu_read(kw_tlb_stale)) {
++		this_cpu_write(kw_tlb_stale, 0);
++		kw_catch_up(kw_loaded_mm);
++	}
++}
+ 
+ void enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk)
+ {
+@@ -237,8 +309,8 @@ void enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk)
+  * collections of freed JIT modules; on CPU 0 the devices too), and the CPU
+  * takes no interrupt meanwhile. It runs no user code and does no uaccess
+  * walk in it, so a flush need not wait for it: it counts as lazy (above)
+- * until it is back, and then flushes everything if a flusher marked it,
+- * before it runs user code again. A kernel thread may be in lazy TLB mode
++ * until it is back, and then flushes what a flusher marked it for, before
++ * it runs user code again. A kernel thread may be in lazy TLB mode
+  * already, and stays so.
+  */
+ void kw_yield_to_host(void)
+@@ -252,41 +324,36 @@ void kw_yield_to_host(void)
+ 		return;
+ 	this_cpu_write(kw_tlb_lazy, 0);
+ 	smp_mb();
+-	if (this_cpu_read(kw_tlb_stale)) {
+-		this_cpu_write(kw_tlb_stale, 0);
+-		kw_flush_tlb_all(wasm_kw_cpu);
+-	}
++	kw_unstale();
+ }
+ #endif
+ 
+ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ 	       struct task_struct *task)
+ {
+-#ifdef CONFIG_SMP
+-	bool stale;
++	unsigned long flags;
+ 
++#ifdef CONFIG_SMP
+ 	if (next == kw_loaded_mm) {
+ 		if (this_cpu_read(kw_tlb_lazy)) {
+ 			this_cpu_write(kw_tlb_lazy, 0);
+ 			smp_mb();
+-			if (this_cpu_read(kw_tlb_stale)) {
+-				this_cpu_write(kw_tlb_stale, 0);
+-				kw_flush_tlb_all(wasm_kw_cpu);
+-			}
++			kw_unstale();
+ 		}
+ 		return;
+ 	}
+ 	/* In use from here: a flusher that sees the mask bit below waits. */
+ 	this_cpu_write(kw_tlb_lazy, 0);
+ 	smp_mb();
+-	stale = this_cpu_read(kw_tlb_stale);
++	/* What it missed of the mm that it leaves, it makes up for later. */
+ 	this_cpu_write(kw_tlb_stale, 0);
+-	if (stale)
+-		kw_flush_tlb_all(wasm_kw_cpu);
++	kw_unstale();
+ #else
+ 	if (next == kw_loaded_mm)
+ 		return;
+ #endif
++	/* No flush may come between the page table and kw_loaded_mm. */
++	local_irq_save(flags);
+ 	kw_keep(kw_loaded_mm);
+ #ifdef CONFIG_SMP
+ 	/*
+@@ -303,6 +370,7 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ 	kw_load(next);
+ #endif
+ 	kw_loaded_mm = next;
++	local_irq_restore(flags);
+ }
+ 
+ #ifdef CONFIG_SMP
+@@ -336,14 +404,18 @@ static void kw_flush_local(void *info)
+  * The acquires pair with kwemu's release store of jit_busy = 1 (and with
+  * kw_yield_to_host()'s of kw_tlb_lazy), so the user stores that CPU made
+  * before are visible here before the caller frees or reuses their pages
+- * (as csd_unlock() makes them when the CPU answers). A flush of a range becomes a flush of everything there.
++ * (as csd_unlock() makes them when the CPU answers). A flush of a range
++ * becomes a flush of everything in the second case. @all: of every mm.
+  */
+-static bool kw_flush_later(int cpu)
++static bool kw_flush_later(int cpu, bool all)
+ {
+ 	struct kw_cpu *k = kw_cpus[cpu];
+ 
+ 	if (READ_ONCE(per_cpu(kw_tlb_lazy, cpu))) {
+-		WRITE_ONCE(per_cpu(kw_tlb_stale, cpu), 1);
++		if (all)
++			WRITE_ONCE(per_cpu(kw_tlb_stale_all, cpu), 1);
++		else
++			WRITE_ONCE(per_cpu(kw_tlb_stale, cpu), 1);
+ 		smp_mb();
+ 		if (smp_load_acquire(&per_cpu(kw_tlb_lazy, cpu)))
+ 			return true;
+@@ -369,7 +441,7 @@ static void kw_flush_cpus(const struct cpumask *mask, struct kw_flush *f)
+ 	kw_flush_local(f);
+ 	cpumask_clear(&wait);
+ 	for_each_cpu(cpu, mask ?: cpu_online_mask) {
+-		if (cpu != self && !kw_flush_later(cpu))
++		if (cpu != self && !kw_flush_later(cpu, !f->mm))
+ 			__cpumask_set_cpu(cpu, &wait);
+ 	}
+ 	if (!cpumask_empty(&wait))
+@@ -387,7 +459,7 @@ static void kw_flush_mm(struct mm_struct *mm, unsigned long start,
+ {
+ 	struct kw_flush f = { .mm = mm, .start = start, .end = end };
+ 
+-	f.gen = atomic64_inc_return(&mm->context.kw_gen);
++	f.gen = kw_note(mm, start, end);
+ 	smp_mb();
+ 	kw_flush_cpus(mm_cpumask(mm), &f);
+ }
+@@ -445,7 +517,7 @@ void flush_tlb_all(void)
+ static void kw_flush_mm(struct mm_struct *mm, unsigned long start,
+ 			unsigned long end)
+ {
+-	u64 gen = atomic64_inc_return(&mm->context.kw_gen);
++	u64 gen = kw_note(mm, start, end);
+ 
+ 	if (mm == kw_loaded_mm)
+ 		kw_flush_loaded(start, end, gen);

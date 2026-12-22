@@ -71,8 +71,12 @@ const (
 	// slot the address (host.WatchFaultsInto).
 	slotFault = slotHome + 7
 	// What of a pc PDEP keeps as the place of its entry in the jump
-	// cache (jcIndex), times 16.
-	slotJcMask = slotHome + 9
+	// cache (jcIndex), times 16. What of an address PEXT keeps as the
+	// place of its page in the table, and what as the page: all but where
+	// in the page it is (engine.give).
+	slotJcMask   = slotHome + 9
+	slotTlbMask  = slotHome + 10
+	slotPageMask = slotHome + 11
 	// The guest's opmask registers, on a host without AVX-512
 	// (translate_evex_amd64.go).
 	slotK = 32
@@ -89,15 +93,54 @@ const (
 	slotUpperSet = slotUpper + 6
 	nSlots       = slotUpper + 4 + 4
 	slotNone     = nSlots - 1 // always zero
+	slotLink     = slotAux    // the number of the link slot that asm.resolver fills
 
-	tlbOff = nSlots * 8
-	jcOff  = tlbOff + tlbSize*32
+	tlbOff   = nSlots * 8
+	readOff  = tlbOff + int32(unsafe.Offsetof(pageTable{}.read))
+	writeOff = tlbOff + int32(unsafe.Offsetof(pageTable{}.write))
+	hostOff  = tlbOff + int32(unsafe.Offsetof(pageTable{}.host))
+	jcOff    = tlbOff + int32(unsafe.Sizeof(pageTable{}))
+	ringPC   = int32(unsafe.Offsetof(state{}.ring) + unsafe.Offsetof(callRing{}.pc))
+	ringSlot = int32(unsafe.Offsetof(state{}.ring) + unsafe.Offsetof(callRing{}.slot))
 )
+
+// pageTable is the table of the guest's pages as translated code reads it:
+// the tags for reads, for writes, and where the pages start, each eight
+// bytes from the one before, so that one PEXT of an address has the place of
+// all three. The tags are negated: an address plus the tag is where in the
+// page the address is, a sum that LEA makes without changing a flag. What
+// lies between them keeps the three of one page out of each other's way in
+// the processor's cache.
+type pageTable struct {
+	read  [tlbSize]uint64
+	_     [cacheSkew]uint64
+	write [tlbSize]uint64
+	_     [cacheSkew]uint64
+	host  [tlbSize]uint64
+	_     [cacheSkew]uint64
+}
+
+// cacheSkew is 21 lines of 64 bytes.
+const cacheSkew = 21 * 8
+
+func (t *pageTable) at(i uint64) tlbEntry { return tlbEntry{-t.read[i], -t.write[i], t.host[i]} }
+
+func (t *pageTable) set(i uint64, e tlbEntry) {
+	t.read[i], t.write[i], t.host[i] = -e.rtag, -e.wtag, e.host
+}
+
+// tagOff is where the table has the tags for an access.
+func tagOff(write bool) int32 {
+	if write {
+		return writeOff
+	}
+	return readOff
+}
 
 func slot(s int) opnd { return xm(hSt, int32(8*s)) }
 
 // The homed registers and the slots after them fit before slotK.
-const _ = uint(slotK - slotJcMask - 1)
+const _ = uint(slotK - slotPageMask - 1)
 
 // fcwOff is where a task's registers have the control word of x87.
 const fcwOff = int32(unsafe.Offsetof(registers{}.fpuCW))
@@ -115,9 +158,10 @@ var homeSlot = func() (m [16]opnd) {
 }()
 
 // emptyTag is the tag of entry i of the table while it has no page: the
-// address of a page whose place in the table is another. The look that
-// leaves the flags alone (lookup) subtracts the tag from an address and
-// adds the access's size less one: what is below 4096 is a hit. Only an
+// address of a page whose place in the table is another. A look at the
+// table subtracts the tag from an address and, where it leaves the flags
+// alone (lookup), adds the access's size less one: what is below 4096 is a
+// hit. Only an
 // address in the tag's page or just below it can come out that small,
 // which with this entry's place takes a tag of the next place: so the empty
 // tag of the first and the last entry is the third page's.
@@ -200,11 +244,8 @@ func (e *Code) emitStubs() {
 		a.movImm(false, slot(slotInfo), faultInfo)
 		faulted = a.jmp()
 	}
-	// Where a jump through a link slot that is not filled yet goes, with
-	// its exit in hB (translator.jump).
 	resolver := len(a.b)
-	a.movTo(false, slot(slotInfo), hB)
-	resolved := a.jmp()
+	resolved := a.resolver()
 	enter := len(a.b)
 	a.mov(true, hSt, xr(hRDI))
 	if e.faulting {
@@ -350,6 +391,39 @@ func (e *Code) emitStubs() {
 	e.stubs = e.pos
 }
 
+// resolver makes the code that a jump through a link slot goes to while the
+// slot is not filled, with the slot's number in hB and the guest's pc in hA
+// (translator.jump). Where the jump cache has the block, it fills the slot
+// and goes on there; else it leaves through linkExit, by the jump at the
+// offset that it returns, and the engine fills the slot (engine.run). A
+// program that compiles code while it runs has its slots emptied again and
+// again (engine.unlinkSlots), and the way through the engine is a hundred
+// times as long as this one. It changes no flag: the guest's are on their
+// way to the block.
+func (a *asm) resolver() (out int) {
+	links := int32(linkOff)
+	a.movTo(true, slot(slotLink), hB)
+	a.mov(true, hC, xr(hRCX))
+	a.jcFind()
+	hit := a.jrcxz()
+	a.mov(true, hRCX, xr(hC))
+	a.movImm(false, slot(slotInfo), linkExit)
+	out = a.jmp()
+	a.bind8(hit)
+	a.mov(true, hB, xmi(hSt, hB, 0, jcOff+8))
+	a.mov(true, hRCX, slot(slotLink))
+	a.movTo(true, xmi(hSt, hRCX, 3, links), hB)
+	// The slot is one more to empty (linkTable).
+	a.mov(true, hB, xm(hSt, links+linkFilled))
+	a.movTo(false, xmi(hSt, hB, 2, links+linkList), hRCX)
+	a.lea(true, hB, xm(hB, 1))
+	a.movTo(true, xm(hSt, links+linkFilled), hB)
+	a.mov(true, hB, xr(hRCX))
+	a.mov(true, hRCX, xr(hC))
+	a.jmpMem(xmi(hSt, hB, 3, links))
+	return out
+}
+
 // watch has a fault of translated code go on at the start of the code
 // (emitStubs), where the host lets it. The budget is then in the host's
 // stack pointer, which translated code has no other use for: a block is
@@ -361,20 +435,27 @@ func (c *Code) watch() {
 	c.faulting = c.unwatch != nil
 }
 
-// jcIndex is the place in the jump cache of the block at pc: its low bits,
-// which one PDEP of translated code takes (translator.jcFind). The AArch64
-// host's adds the bits above them, which takes more instructions here than
-// the places that it saves are worth.
-func jcIndex(pc uint64) uint64 { return pc & (jcSize - 1) }
+// jcIndex is the place in the jump cache of the block at pc: its low bits
+// but for the last jcSkip, which a rotation and one PDEP of translated code
+// take (asm.jcFind). The AArch64 host's adds the bits above them, which
+// takes more instructions here than the places that it saves are worth.
+func jcIndex(pc uint64) uint64 { return pc >> jcSkip & (jcSize - 1) }
+
+// jcSkip is how many of a pc's low bits have no say in its place in the
+// jump cache: blocks that start within 1<<jcSkip bytes of each other share
+// one, which few do that anything but a branch of their own page goes to.
+// The code of a page then has its places in 16 KiB of the jump cache, a
+// quarter of what it takes with the bits: the processor has the cache's
+// lines and pages at hand for four times the code.
+const jcSkip = 2
 
 // mapState is the memory of the state of an address space, and all of it,
 // with the link slots right after the state.
-func mapState(size int, resolver uintptr) (mem, all []byte, err error) {
-	all, err = host.MapTable(int(linkOff) + linkSlots*8)
+func mapState(size int) (mem, all []byte, err error) {
+	all, err = host.MapTable(int(linkOff + unsafe.Sizeof(linkTable{})))
 	if err != nil {
 		return nil, nil, err
 	}
-	fillLinks(all[linkOff:], resolver)
 	return all[:size:linkOff], all, nil
 }
 
@@ -406,11 +487,13 @@ func (e *engine) readyBudget() bool {
 
 // give is how much of the budget left translated code takes.
 func (e *engine) give(left uint64) uint64 {
+	e.st.slot[slotJcMask] = (jcSize - 1) << 4
+	e.st.slot[slotTlbMask] = (tlbSize - 1) << 12
+	e.st.slot[slotPageMask] = ^uint64(1<<12 - 1)
 	if !e.faulting {
 		return left
 	}
 	e.st.slot[slotBase] = uint64(e.budgetBase)
-	e.st.slot[slotJcMask] = (jcSize - 1) << 4
 	return min(left, budgetRoom)
 }
 
@@ -446,10 +529,24 @@ func (e *engine) unstack() {}
 // on this host.
 func (st *state) own() {}
 
-// disown and unring are for a host whose translated code keeps a ring of
-// calls: this one does not.
-func (st *state) disown()        {}
-func (st *state) unring(uintptr) {}
+// callRing is the ring of calls: the place of one is where the guest's stack
+// pointer is before it and after its return (translator.ringPlace), so that
+// returns find theirs also after a switch of stacks or a longjmp. It has
+// the return address, inverted, and the link slot of the jump to it, which
+// has where its block is, and loses it with whatever moves that. A place
+// with no call has slot 0, which is no jump's and leaves for the engine.
+type callRing struct {
+	pc   [ringSize]uint64
+	slot [ringSize]uint32
+}
+
+const ringSize = 256
+
+// unring forgets every call of the ring.
+func (st *state) unring(uintptr) { st.ring = callRing{} }
+
+// disown is for a host whose slots have something of the ring.
+func (st *state) disown() {}
 
 // hostUsable reports whether translated code can run with the task's
 // control of floating point: it runs with the guest's own MXCSR. A guest
@@ -486,7 +583,7 @@ func hostUsable(r *registers) bool {
 // hA.
 func (e *engine) missAt(d *exitDesc) (i, va uint64, ok bool) {
 	st := e.st
-	i = st.slot[slotB] >> 5
+	i = st.slot[slotB]
 	if i >= tlbSize {
 		return 0, 0, false
 	}

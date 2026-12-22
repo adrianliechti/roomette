@@ -83,7 +83,8 @@ const (
 	// slotRing has the address of the last call in the ring of calls
 	// (translator.guestCall).
 	slotRing = 40
-	nSlots   = 44 // the table after the slots at a multiple of its entries
+	nSlots   = 44       // the table after the slots at a multiple of its entries
+	slotLink = slotNone // no link slots here (linkOff)
 
 	tlbOff = nSlots * 8
 )
@@ -120,6 +121,19 @@ func (e *engine) keptFlags(*exitDesc) {}
 // unstack forgets the stack's page: something may have changed what it is,
 // or it may no longer be written to without the engine's hearing of it.
 func (e *engine) unstack() { e.st.slot[slotStack] = noStack }
+
+// pageTable is the table of the guest's pages as translated code reads it:
+// an entry at a time, with one load of two registers.
+type pageTable [tlbSize]struct{ rtag, wtag, host, _ uint64 }
+
+func (t *pageTable) at(i uint64) tlbEntry {
+	e := &t[i]
+	return tlbEntry{e.rtag, e.wtag, e.host}
+}
+
+func (t *pageTable) set(i uint64, e tlbEntry) {
+	t[i].rtag, t[i].wtag, t[i].host = e.rtag, e.wtag, e.host
+}
 
 // emptyTag is the tag of entry i of the table while it has no page: the
 // address of a page whose place in the table is another. Translated code
@@ -293,11 +307,14 @@ func (e *engine) budgetFault() *exitDesc  { panic("x64: a fault of translated co
 // program's is from what it compiled while it ran, shares few places.
 func jcIndex(pc uint64) uint64 { return (pc + bits.RotateLeft64(pc, 64-jcBits)) & (jcSize - 1) }
 
+// jcSkip is how many of a pc's low bits have no say in its place.
+const jcSkip = 0
+
 // mapState is the memory of the state of an address space, and all of it.
 // An x86-64 host has link slots after the state, where a jump to another
 // page costs less than a look in the jump cache; here it costs the same,
 // and translated code has none.
-func mapState(size int, _ uintptr) (mem, all []byte, err error) {
+func mapState(size int) (mem, all []byte, err error) {
 	mem, err = host.MapTable(size)
 	return mem, mem, err
 }
@@ -307,17 +324,24 @@ func mapState(size int, _ uintptr) (mem, all []byte, err error) {
 // before the slots go to other state (engine.switchTo).
 func (st *state) own() {
 	st.slot[slotJC] = uint64(uintptr(unsafe.Pointer(&st.jc[0])))
-	st.slot[slotRing] = st.ringTop
+	st.slot[slotRing] = st.ring.top
 }
 
-func (st *state) disown() { st.ringTop = st.slot[slotRing] }
+func (st *state) disown() { st.ring.top = st.slot[slotRing] }
+
+// callRing is the ring of calls: 32 of them at a multiple of 512 (ringAt), and
+// the last one while the slots are another state's (disown).
+type callRing struct {
+	at  [48][2]uint64
+	top uint64
+}
 
 // ringAt returns the places of the ring of calls: 32 of 16 bytes, from a
 // multiple of 512, so that translated code goes round with BFXIL. Each has
 // a return address of the guest and where the host returns to for it.
 func (st *state) ringAt() [][2]uint64 {
-	skip := (512 - uintptr(unsafe.Pointer(&st.ring[0]))&511) & 511 / 16
-	return st.ring[skip:][:32]
+	skip := (512 - uintptr(unsafe.Pointer(&st.ring.at[0]))&511) & 511 / 16
+	return st.ring.at[skip:][:32]
 }
 
 // unring forgets every call of the ring: a return of the guest to any
@@ -327,8 +351,8 @@ func (st *state) unring(landing uintptr) {
 	for i := range ring {
 		ring[i] = [2]uint64{1, uint64(landing)}
 	}
-	st.ringTop = uint64(uintptr(unsafe.Pointer(&ring[0])))
-	st.slot[slotRing] = st.ringTop
+	st.ring.top = uint64(uintptr(unsafe.Pointer(&ring[0])))
+	st.slot[slotRing] = st.ring.top
 }
 
 // divide128 emits the stub that divides the 128 bits of RDX:RAX by hT1, of

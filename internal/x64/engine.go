@@ -43,12 +43,18 @@ const (
 	maxBlock = 64
 )
 
-// A tlbEntry translates one guest page: an address in it, xored with the tag
-// for reads or for writes, is what is left of it in the page, and host is
-// where the page starts. A tag is the page's address; an empty one is the
-// address of a page that has another entry (emptyTag, which each host has
-// its own of).
-type tlbEntry struct{ rtag, wtag, host, _ uint64 }
+// A tlbEntry translates one guest page: an address in it less the tag for
+// reads or for writes is where in the page it is, and host is where the page
+// starts. A tag is the page's address; an empty one is the address of a page
+// that has another entry (emptyTag). How the entries lie in memory is the
+// host's (pageTable).
+type tlbEntry struct{ rtag, wtag, host uint64 }
+
+// noEntry is entry i of the table while it has no page.
+func noEntry(i uint64) tlbEntry { return tlbEntry{rtag: emptyTag(i), wtag: emptyTag(i)} }
+
+// empty reports whether entry i, which is t, has no page.
+func (t tlbEntry) empty(i uint64) bool { return t.rtag == emptyTag(i) && t.wtag == emptyTag(i) }
 
 // A jcEntry says where the block of one guest pc starts: neg is the pc
 // negated, so that code finds a match by adding and reads no flag for it.
@@ -64,13 +70,9 @@ func emptyNeg(i uint64) uint64 {
 
 type state struct {
 	slot [nSlots]uint64
-	tlb  [tlbSize]tlbEntry
+	tlb  pageTable
 	jc   [jcSize]jcEntry
-	// On an AArch64 host: where the returns of the calls that translated
-	// code made go, 32 of them at a multiple of 512 (ringAt), and the last
-	// call while the slots are another state's (disown).
-	ring    [48][2]uint64
-	ringTop uint64
+	ring callRing // where the returns of the calls that translated code made go
 }
 
 // A block is the code of one place in a physical page, whatever address the
@@ -91,6 +93,30 @@ type block struct {
 	// dropped says that the block is no longer one of its page's: what
 	// it was made from changed, or the code started again.
 	dropped bool
+	// plain says that none of the block's accesses are in groups: it is
+	// where a block goes on whose group is in two pages (xGroup), and
+	// nothing else leads to it.
+	plain bool
+	// far says that the block is in its page's far.
+	far bool
+}
+
+// A farBlock is what engine.put takes of a block.
+type farBlock struct {
+	entry uintptr
+	b     *block
+	off   uint16
+	tail  bool
+}
+
+// place is where the block is among its page's.
+func (b *block) place() int { return placeOf(b.off, b.plain) }
+
+func placeOf(off uint16, plain bool) int {
+	if plain {
+		return int(off) + 1<<12
+	}
+	return int(off)
 }
 
 // A page is a physical page that blocks were made from, with the contents it
@@ -100,10 +126,17 @@ type page struct {
 	mem    []byte
 	was    []byte
 	blocks []*block
-	links  []uint64 // the exits whose branches go straight to a block of the page
+	// far has those that something besides the branches of the page's own
+	// code led to, which a jump cache is to have: calls, returns, and
+	// jumps from other pages.
+	far []farBlock
+	// index finds those of far that do not end in the page after, without
+	// the code's lock (engine.quick).
+	index host.Index[block]
+	links []uint64 // the exits whose branches go straight to a block of the page
 	// gen counts the times that blocks of the page were dropped: an
 	// engine that found them before has to look again.
-	gen uint64
+	gen atomic.Uint64
 
 	tails int     // its blocks that end in the page after
 	heads []*page // the pages with a block that ends in this one
@@ -137,19 +170,45 @@ func (v *view) note(vpn uint64) {
 	v.seen = append(v.seen, vpn)
 }
 
-func (pg *page) at(off uint16) int {
-	i, _ := slices.BinarySearchFunc(pg.blocks, off, func(b *block, off uint16) int { return int(b.off) - int(off) })
+func (pg *page) at(place int) int {
+	i, _ := slices.BinarySearchFunc(pg.blocks, place, func(b *block, place int) int { return b.place() - place })
 	return i
 }
 
-func (pg *page) block(off uint16) *block {
-	if i := pg.at(off); i < len(pg.blocks) && pg.blocks[i].off == off {
+func (pg *page) blockAt(place int) *block {
+	if i := pg.at(place); i < len(pg.blocks) && pg.blocks[i].place() == place {
 		return pg.blocks[i]
 	}
 	return nil
 }
 
-func (pg *page) insert(b *block) { pg.blocks = slices.Insert(pg.blocks, pg.at(b.off), b) }
+func (pg *page) block(off uint16) *block { return pg.blockAt(placeOf(off, false)) }
+
+// sift takes the blocks that were dropped out of far.
+func (pg *page) sift() {
+	n := len(pg.far)
+	pg.far = slices.DeleteFunc(pg.far, func(f farBlock) bool { return f.b.dropped })
+	if len(pg.far) == n {
+		return
+	}
+	pg.index.Reset()
+	for i := range pg.far {
+		if f := &pg.far[i]; !f.tail {
+			pg.index.Put(f.off, f.b)
+		}
+	}
+}
+
+// lists adds a block to far.
+func (pg *page) lists(b *block) {
+	b.far = true
+	pg.far = append(pg.far, farBlock{b.entry, b, b.off, b.tail != nil})
+	if b.tail == nil {
+		pg.index.Put(b.off, b)
+	}
+}
+
+func (pg *page) insert(b *block) { pg.blocks = slices.Insert(pg.blocks, pg.at(b.place()), b) }
 
 func key(mem []byte) uintptr { return uintptr(unsafe.Pointer(&mem[0])) }
 
@@ -159,7 +218,9 @@ const (
 	xMiss          // a load or store reached an address that is not in the table
 	xBudget        // the budget does not cover the block at pc
 	xStep          // the instruction at pc is the interpreter's
-	xLink          // continue at the pc in slotA, and fill the link slot of the jump (linkOff)
+	xGroup         // the bytes of a group (groups.go) are not in the table
+	xClock         // RDTSC, or with write RDTSCP: Go puts the clock in the registers
+	xLink          // continue at the pc in slotA, and fill the link slot in slotAux (linkOff)
 )
 
 type exitDesc struct {
@@ -170,15 +231,15 @@ type exitDesc struct {
 	pc     int64   // from the start of the block's page
 	site   uintptr // xChain: the branch to redirect
 	stub   uintptr // xChain: where the branch goes while it leads to no block
-	resume uintptr // xMiss: the instruction's code
-	steps  int     // xStep: instructions for the interpreter
+	resume uintptr // xMiss: the instruction's code; xClock: the next one's
+	steps  int     // xStep: instructions for the interpreter; xGroup: of the block given back
 	// xStep: the instruction at pc is a SYSCALL, which the engine runs
 	// itself (run).
 	syscall bool
-	link    uint32 // xLink: the slot
-	size    uint8  // xMiss: of the access
+	size    uint16 // xMiss: of the access; xGroup: of all of them
 	write   bool
 	align   bool
+	apart   bool // xGroup: one that is not the first writes
 	// On an AArch64 host: the host's carry flag is the guest's as it is,
 	// not inverted as it is kept between blocks.
 	carry bool
@@ -245,13 +306,18 @@ type engine struct {
 	// gate is the CPU's lock on a CPU of several (CPU.SetGate), which
 	// CPU.Native takes in machine code.
 	gate *host.Gate
+	// plain says that the block to find is one without groups.
+	plain bool
+	// near says that a branch of the page's own code leads to the block
+	// to find.
+	near bool
 	// linking says that the block that translate makes may jump
 	// straight to the other blocks of its page.
 	linking bool
 	// leading is the blocks of a page that lead took for the jump cache,
 	// at the guest page leadAt, which find puts there once it has let go
 	// of the code's lock (led).
-	leading []*block
+	leading []farBlock
 	leadAt  uint64
 	// stubsAt is the stubs of the block that place installed last, in
 	// their segment, if they lie apart.
@@ -317,6 +383,10 @@ func (e *engine) ready() bool {
 		return false
 	}
 	e.tables = newTables(e.landing, e.linkResolver)
+	e.lock()
+	e.engines = append(e.engines, e)
+	e.readyLinks(e.linkReady)
+	e.unlock()
 	for i := range e.kept {
 		e.kept[i].pgd = noPage
 	}
@@ -332,7 +402,7 @@ func (e *engine) ready() bool {
 
 func (e *engine) close() {
 	if e.Code != nil {
-		e.Code.close()
+		e.Code.close(e)
 	}
 	if e.budget != nil {
 		host.Release(e.budget)
@@ -420,8 +490,7 @@ func (e *engine) forget() {
 	e.forgetCode()
 	e.unstack()
 	for _, i := range e.tlbUsed.at {
-		tag := emptyTag(uint64(i))
-		e.st.tlb[i] = tlbEntry{rtag: tag, wtag: tag}
+		e.dropTLB(uint64(i))
 	}
 	e.tlbUsed.reset()
 	if e.c.closed != nil {
@@ -429,9 +498,13 @@ func (e *engine) forget() {
 	}
 }
 
-func (e *engine) dropTLB(i uint64) {
-	tag := emptyTag(i)
-	e.st.tlb[i] = tlbEntry{rtag: tag, wtag: tag}
+func (e *engine) dropTLB(i uint64) { e.st.tlb.set(i, noEntry(i)) }
+
+// shutTLB takes from entry i what lets translated code store into its page.
+func (e *engine) shutTLB(i uint64) {
+	t := e.st.tlb.at(i)
+	t.wtag = emptyTag(i)
+	e.st.tlb.set(i, t)
 }
 
 // flush drops what is known of the mappings in [start, end) of the address
@@ -449,7 +522,7 @@ func (e *engine) flush(start, end uint64) {
 		e.forgetAll()
 		return
 	}
-	if end <= start || last-first >= 1<<12 {
+	if wideFlush(start, end) {
 		e.stats.FullFlushes++
 		e.forget()
 		return
@@ -460,13 +533,13 @@ func (e *engine) flush(start, end uint64) {
 	if last-first < 16 || last-first < uint64(len(e.tlbUsed.at)) {
 		for vpn := first; vpn <= last; vpn++ {
 			i := vpn & (tlbSize - 1)
-			if t := &e.st.tlb[i]; t.rtag == vpn<<12 || t.wtag == vpn<<12 {
+			if t := e.st.tlb.at(i); t.rtag == vpn<<12 || t.wtag == vpn<<12 {
 				e.dropTLB(i)
 			}
 		}
 	} else {
 		for _, i := range e.tlbUsed.at {
-			if t := &e.st.tlb[i]; in(t.rtag>>12) || in(t.wtag>>12) {
+			if t := e.st.tlb.at(uint64(i)); in(t.rtag>>12) || in(t.wtag>>12) {
 				e.dropTLB(uint64(i))
 			}
 		}
@@ -504,20 +577,30 @@ func (e *engine) flush(start, end uint64) {
 	}
 }
 
+// wideFlush reports whether a flush of [start, end) is of so much, more than
+// 16 MiB, that it empties the address space's tables.
+func wideFlush(start, end uint64) bool { return end <= start || (end-1)>>12-start>>12 >= 1<<12 }
+
 // flushSpace is flush of the address space whose page tables are at pgd,
-// in the physical memory at base, which need not be the one that runs: what
-// the engine kept of another one it forgets. The kernel flushes the address
-// space that it is about to run, as when it switches to one that changed.
+// in the physical memory at base, which need not be the one that runs. The
+// kernel flushes the address space that it is about to run: when it
+// switches to one that the engine kept, of each range that changed
+// meanwhile, for which the engine takes the address space up already here,
+// or of all of it, which the engine forgets.
 func (e *engine) flushSpace(base, pgd, start, end uint64) {
 	if e.tables == nil {
 		return
 	}
 	if end != 0 && (base != e.base || pgd != e.pgd) {
-		e.stats.Flushes++
-		if i := e.keeps(pgd); i >= 0 && base == e.base {
-			e.kept[i].pgd = noPage
+		i := e.keeps(pgd)
+		if i < 0 || base != e.base || wideFlush(start, end) {
+			e.stats.Flushes++
+			if i >= 0 && base == e.base {
+				e.kept[i].pgd = noPage
+			}
+			return
 		}
-		return
+		e.use(pgd)
 	}
 	e.flush(start, end)
 }
@@ -552,7 +635,7 @@ func (e *engine) notePage(mem []byte) *view {
 	v.pg = e.pageOf(mem)
 	// Nothing leads to the blocks from here yet, and the mapping is
 	// fresh: find compares them before they run.
-	v.gen = v.pg.gen
+	v.gen = v.pg.gen.Load()
 	e.unlock()
 	e.views[key(mem)] = v
 	return v
@@ -594,8 +677,8 @@ func (e *engine) shut(mem []byte) {
 	host := key(mem)
 	e.unstack()
 	for _, i := range e.tlbUsed.at {
-		if t := &e.st.tlb[i]; uintptr(t.host) == host {
-			t.wtag = emptyTag(uint64(i))
+		if uintptr(e.st.tlb.at(uint64(i)).host) == host {
+			e.shutTLB(uint64(i))
 		}
 	}
 }
@@ -735,10 +818,11 @@ func (e *engine) checkTails(v *view, next uint64) (kept bool) {
 	if dropped {
 		clear(pg.blocks[len(blocks):])
 		pg.blocks = blocks
-		pg.gen++
+		pg.sift()
+		pg.gen.Add(1)
 		e.unlink(pg)
 		e.unseen(v)
-		v.gen = pg.gen
+		v.gen = pg.gen.Load()
 	}
 	if after == nil || pg.tails == 0 {
 		return true
@@ -753,8 +837,8 @@ func (e *engine) checkTails(v *view, next uint64) (kept bool) {
 func (e *engine) tighten(v *view) {
 	for _, vpn := range v.writable {
 		i := vpn & (tlbSize - 1)
-		if t := &e.st.tlb[i]; t.wtag == vpn<<12 {
-			t.wtag = emptyTag(i)
+		if e.st.tlb.at(i).wtag == vpn<<12 {
+			e.shutTLB(i)
 		}
 	}
 	v.writable, v.loose = v.writable[:0], false
@@ -784,7 +868,8 @@ func (e *engine) revalidate(v *view) {
 		}
 	}
 	if len(kept) != len(pg.blocks) {
-		pg.gen++
+		pg.gen.Add(1)
+		pg.sift()
 	}
 	clear(pg.blocks[len(kept):])
 	pg.blocks = kept
@@ -796,7 +881,7 @@ func (e *engine) revalidate(v *view) {
 	}
 	pg.was, e.snap = now, pg.was
 	e.unseen(v)
-	v.gen = pg.gen
+	v.gen = pg.gen.Load()
 	e.behead(pg)
 }
 
@@ -825,7 +910,7 @@ func (e *engine) changed(mem []byte) bool {
 	}
 	e.lock()
 	pg := v.pg
-	same := v.gen == pg.gen && (bytes.Equal(pg.mem, pg.was) || e.refresh(pg))
+	same := v.gen == pg.gen.Load() && (bytes.Equal(pg.mem, pg.was) || e.refresh(pg))
 	e.unlock()
 	if !same {
 		e.loosen(v)
@@ -877,10 +962,10 @@ func (e *engine) unmap(vpn uint64) {
 		e.leading = e.leading[:0]
 	}
 	// Each of the page's places for an instruction has one entry of the
-	// jump cache.
-	for off := range uint64(1 << 12) {
+	// jump cache, which 1<<jcSkip of them share.
+	for off := uint64(0); off < 1<<12; off += 1 << jcSkip {
 		i := jcIndex(vpn<<12 | off)
-		if j := &e.st.jc[i]; j.host != 0 && -j.neg == vpn<<12|off {
+		if j := &e.st.jc[i]; j.host != 0 && -j.neg>>12 == vpn {
 			*j = jcEntry{neg: emptyNeg(i)}
 		}
 	}
@@ -950,15 +1035,40 @@ func (e *engine) find(pc uint64) (b *block, once bool) {
 	if v == nil {
 		v = e.notePage(mem)
 	}
+	if e.several && !fresh {
+		if b := e.quick(pc, v); b != nil {
+			return b, false
+		}
+	}
 	// Whether the view may be tight again, if it is loose: what the
 	// owner says of that it may ask the other CPUs, who take the lock.
 	keep := !v.loose || e.keep(mem)
 	e.lock()
 	b, once = e.findIn(pc, v, fresh, keep)
+	if b != nil && !b.far && !e.near && !b.plain && b.entry != 0 {
+		b.page.lists(b)
+	}
 	e.unlock()
 	e.led()
 	e.follow()
 	return b, once
+}
+
+// quick is find without the code's lock, which the engines of a guest whose
+// programs start take turns for: another one may have it for as long as it
+// makes a block. It returns a block of the page's far, if this engine may
+// run it as it is, or nil if find has to look. Another engine may drop the
+// block meanwhile, as it may once find has given up the lock: this one
+// hears of the store too.
+func (e *engine) quick(pc uint64, v *view) *block {
+	if e.near || e.plain || v.loose || v.led != e.jcGen || v.gen != v.pg.gen.Load() {
+		return nil
+	}
+	b := v.pg.index.Get(uint16(pc & 0xfff))
+	if b != nil {
+		v.note(pc >> 12)
+	}
+	return b
 }
 
 // findIn is find in the view v of the page of pc, under the code's lock.
@@ -968,9 +1078,10 @@ func (e *engine) findIn(pc uint64, v *view, fresh, keep bool) (b *block, once bo
 	// page is looked at before a new one is made: the kernel may have put
 	// the code there, and says so only where it changed code.
 	// If only other bytes than those of its blocks changed, that is all.
-	b = pg.block(uint16(pc & 0xfff))
+	place := placeOf(uint16(pc&0xfff), e.plain)
+	b = pg.blockAt(place)
 	next := pc&^0xfff + 1<<12
-	if fresh || v.loose || v.gen != pg.gen || b == nil && !bytes.Equal(pg.mem, pg.was) && !e.refresh(pg) || b != nil && !e.tailHolds(b, next) {
+	if fresh || v.loose || v.gen != pg.gen.Load() || b == nil && !bytes.Equal(pg.mem, pg.was) && !e.refresh(pg) || b != nil && !e.tailHolds(b, next) {
 		e.stats.Compares++
 		if v.loose && !keep {
 			return e.findLoose(pc, v), true
@@ -981,9 +1092,9 @@ func (e *engine) findIn(pc uint64, v *view, fresh, keep bool) (b *block, once bo
 		if !bytes.Equal(pg.mem, pg.was) {
 			e.revalidate(v)
 		}
-		if v.gen != pg.gen {
+		if v.gen != pg.gen.Load() {
 			e.unseen(v)
-			v.gen = pg.gen
+			v.gen = pg.gen.Load()
 		}
 		if v.loose {
 			e.tighten(v)
@@ -996,7 +1107,7 @@ func (e *engine) findIn(pc uint64, v *view, fresh, keep bool) (b *block, once bo
 		e.xput(vpn, pg.mem)
 		v.note(vpn)
 		e.lead(v, pc)
-		b = pg.block(uint16(pc & 0xfff))
+		b = pg.blockAt(place)
 	} else if v.led != e.jcGen {
 		// The jump cache was emptied since, and the executable pages
 		// were not (a switch to an address space that the engine kept).
@@ -1088,19 +1199,18 @@ func (e *engine) tailHolds(b *block, next uint64) bool {
 	return v != nil && !v.loose
 }
 
-// lead puts the blocks of the view's page in the jump cache, for the guest
-// page of pc: code gets to them next, and they are good too, but for one
-// that ends in a page after which is not what it was made from. They take
+// lead puts the blocks of the view's page that far code gets to in the jump
+// cache, for the guest page of pc: they are good too, but for one that ends in a page after which is not what it was made from. They take
 // no place that another block has.
 // With several engines it only takes the blocks, and find puts them there
 // once it has let go of the code's lock (led): a page has a hundred.
 func (e *engine) lead(v *view, pc uint64) {
 	v.led = e.jcGen
 	if !e.several {
-		e.put(v.pg.blocks, pc&^0xfff)
+		e.put(v.pg.far, pc&^0xfff)
 		return
 	}
-	e.leading, e.leadAt = append(e.leading[:0], v.pg.blocks...), pc&^0xfff
+	e.leading, e.leadAt = append(e.leading[:0], v.pg.far...), pc&^0xfff
 }
 
 // led puts the blocks that lead took in the jump cache. Another engine may
@@ -1114,12 +1224,13 @@ func (e *engine) led() {
 }
 
 // put puts blocks in the jump cache for the guest page at.
-func (e *engine) put(blocks []*block, at uint64) {
+func (e *engine) put(blocks []farBlock, at uint64) {
 	next := at + 1<<12
-	for _, b := range blocks {
-		pc := at | uint64(b.off)
-		if j := &e.st.jc[jcIndex(pc)]; b.entry != 0 && j.host == 0 && e.tailHolds(b, next) {
-			e.jump(pc, b.entry)
+	for i := range blocks {
+		f := &blocks[i]
+		pc := at | uint64(f.off)
+		if j := &e.st.jc[jcIndex(pc)]; j.host == 0 && (!f.tail || e.tailHolds(f.b, next)) {
+			e.jump(pc, f.entry)
 		}
 	}
 }
@@ -1129,9 +1240,9 @@ func (e *engine) put(blocks []*block, at uint64) {
 // what the guest has there now. Its caller holds the code's lock.
 func (e *engine) findLoose(pc uint64, v *view) *block {
 	pg := v.pg
-	off := uint16(pc & 0xfff)
+	place := placeOf(uint16(pc&0xfff), e.plain)
 	for range 2 {
-		b := pg.block(off)
+		b := pg.blockAt(place)
 		if b == nil {
 			if !bytes.Equal(pg.mem, pg.was) {
 				e.revalidate(v)
@@ -1151,14 +1262,15 @@ func (e *engine) findLoose(pc uint64, v *view) *block {
 			return b
 		}
 		// The page after is another, or has other bytes: the block goes.
-		pg.blocks = slices.Delete(pg.blocks, pg.at(off), pg.at(off)+1)
+		pg.blocks = slices.Delete(pg.blocks, pg.at(place), pg.at(place)+1)
 		b.dropped = true
+		pg.sift()
 		pg.tails--
-		pg.gen++
+		pg.gen.Add(1)
 		e.stats.Drops++
 		e.unlink(pg)
 		e.unseen(v)
-		v.gen = pg.gen
+		v.gen = pg.gen.Load()
 	}
 	return nil
 }
@@ -1304,10 +1416,16 @@ func isSyscall(mem []byte, off int) bool {
 func (e *engine) translate(pc uint64, pg *page) *block {
 	mem := pg.was
 	off := int(pc & 0xfff)
-	b := &block{off: uint16(off), page: pg}
+	b := &block{off: uint16(off), page: pg, plain: e.plain}
 	pg.insert(b)
 
 	insts, joined := e.decodeBlock(mem, off, pc&^0xfff+1<<12, pg)
+	if n := len(insts) - 1; b.plain && n > 0 && insts[n].tail != nil {
+		// Nothing jumps straight to a block that ends in the next page,
+		// nor does a jump cache have one without groups: the engine
+		// would have to lead to it each time (link).
+		insts = insts[:n]
+	}
 	for {
 		if len(insts) == 0 {
 			e.stats.Untranslated++
@@ -1340,8 +1458,10 @@ func (e *engine) translate(pc uint64, pg *page) *block {
 func (e *engine) link(id uint64) {
 	d := e.exits.at(id)
 	site, resets := d.site, e.seen
+	e.plain, e.near = d.kind == xGroup, true
 	b, once := e.find(e.pcOf(d))
-	if b == nil || b.entry == 0 || once {
+	e.plain, e.near = false, false
+	if b == nil || b.entry == 0 || once || b.plain && b.tail != nil {
 		return
 	}
 	// Another engine may have dropped the block since, or started the
@@ -1379,6 +1499,22 @@ func (e *engine) probe(id uint64, d *exitDesc) uintptr {
 	e.exits.publish()
 	e.probes[id] = at
 	return at
+}
+
+// fillGroup is fill for the accesses of a group, whose address is in slotA:
+// the first of them reads or writes the page as the exit says.
+func (e *engine) fillGroup(d *exitDesc) uintptr {
+	if e.spansPages(d) || e.fillPage(e.st.slot[slotA], d.write) == nil {
+		return 0
+	}
+	return d.resume
+}
+
+// spansPages reports whether the bytes at the address in slotA that exit d
+// is about are in two pages.
+func (e *engine) spansPages(d *exitDesc) bool {
+	va := e.st.slot[slotA]
+	return va>>12 != (va+uint64(d.size)-1)>>12
 }
 
 // pcOf is the guest pc of exit d, which the code that is running took.
@@ -1434,7 +1570,7 @@ func (e *engine) fillPage(va uint64, write bool) []byte {
 	}
 	vpn := va >> 12
 	i := vpn & (tlbSize - 1)
-	t := &e.st.tlb[i]
+	t := e.st.tlb.at(i)
 	// A store is the translated code's to make, later: the engine tells
 	// who has to hear of it, as the memory would.
 	var mem []byte
@@ -1469,19 +1605,17 @@ func (e *engine) fillPage(va uint64, write bool) []byte {
 		}
 	}
 	host, page := uint64(key(mem)), vpn<<12
-	empty := emptyTag(i)
-	listed := t.rtag != empty || t.wtag != empty
+	t = e.st.tlb.at(i) // whoever heard of the store may have changed it
+	listed := !t.empty(i)
 	if t.host != host || t.rtag != page {
-		t.rtag, t.wtag, t.host = page, empty, host
+		t = tlbEntry{rtag: page, wtag: emptyTag(i), host: host}
 	}
 	if write {
 		t.wtag = page
 	}
+	e.st.tlb.set(i, t)
 	if !listed {
-		e.tlbUsed.add(uint32(i), func(i uint32) bool {
-			t, empty := &e.st.tlb[i], emptyTag(uint64(i))
-			return t.rtag == empty && t.wtag == empty
-		})
+		e.tlbUsed.add(uint32(i), func(i uint32) bool { return e.st.tlb.at(uint64(i)).empty(uint64(i)) })
 	}
 	return mem
 }
@@ -1541,6 +1675,7 @@ func (e *engine) run(left *uint64, irq *uint32) (steps uint64) {
 	steps = 1
 	holding, held := false, uint64(0) // the budget without the interrupt
 	linking := uint32(0)              // xLink: the slot to fill, plus one
+	plain := false                    // xGroup: the block to go on in has no groups
 	call := false                     // the exit was to a SYSCALL (exitDesc.syscall)
 	hold := func() {
 		if !holding && irq != nil && *irq != 0 {
@@ -1558,13 +1693,19 @@ run:
 		var entry uintptr
 		if took {
 			// The exit's.
-		} else if j := &st.jc[jcIndex(pc)]; j.host != 0 && -j.neg == pc {
+		} else if j := &st.jc[jcIndex(pc)]; !plain && j.host != 0 && -j.neg == pc {
 			entry = uintptr(j.host)
 			if linking != 0 {
 				e.setLink(linking-1, entry)
 			}
 		} else {
+			resets := e.seen
+			e.plain, e.near = plain, last != nil && last.kind == xChain
 			b, once := e.find(pc)
+			e.plain, e.near = false, false
+			if resets != e.seen {
+				linking = 0 // of the code before
+			}
 			if b == nil || b.entry == 0 {
 				e.stats.Why[0]++
 				if b != nil && b.steps > 1 {
@@ -1572,7 +1713,7 @@ run:
 				}
 				break run
 			}
-			if !once {
+			if !once && !plain {
 				e.jump(pc, b.entry)
 				if linking != 0 {
 					e.setLink(linking-1, b.entry)
@@ -1581,7 +1722,7 @@ run:
 			entry = b.entry
 		}
 		if !took {
-			linking = 0
+			linking, plain = 0, false
 			st.slot[slotA] = pc
 		}
 		for {
@@ -1600,15 +1741,43 @@ run:
 			}
 			e.keptFlags(d)
 			last = d
+			if d.kind == xClock {
+				now := c.clock()
+				r.gpr[0], r.gpr[2] = uint64(uint32(now)), now>>32
+				if d.write {
+					r.gpr[1] = 0
+				}
+				entry = d.resume
+				hold()
+				continue
+			}
+			if d.kind == xGroup && !d.apart {
+				if entry = e.fillGroup(d); entry != 0 {
+					st.slot[slotBudget] -= uint64(d.steps)
+					e.stats.Fills++
+					hold()
+					continue
+				}
+			}
 			if d.kind != xMiss {
 				switch pc = e.pcOf(d); d.kind {
 				case xJump:
 					pc = st.slot[slotA]
 				case xLink:
-					pc, linking = st.slot[slotA], d.link+1
+					pc, linking = st.slot[slotA], uint32(st.slot[slotLink])+1
 				case xChain:
 					e.link(st.slot[slotInfo])
 					hold()
+				case xGroup:
+					if !d.apart && !e.spansPages(d) {
+						// Its first access faults, or is the
+						// interpreter's.
+						e.stats.Why[3]++
+						break run
+					}
+					e.link(st.slot[slotInfo])
+					hold()
+					plain = true
 				case xBudget:
 					e.stats.Why[1]++
 					steps = st.slot[slotBudget]

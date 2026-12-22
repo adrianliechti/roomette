@@ -141,11 +141,11 @@ func TestSharedCodeLead(t *testing.T) {
 	}
 	e := cpus[1].eng
 	v := e.views[key(m.page[0][:])]
-	if v == nil || len(v.pg.blocks) < 2 {
-		t.Fatal("too few blocks in the page")
+	if v == nil || len(v.pg.far) == 0 {
+		t.Fatal("no block in the page that far code leads to")
 	}
 	listed := func() (n int) {
-		for _, b := range v.pg.blocks {
+		for _, b := range v.pg.far {
 			pc := uint64(b.off)
 			if j := &e.st.jc[jcIndex(pc)]; j.host != 0 && -j.neg == pc {
 				n++
@@ -160,8 +160,8 @@ func TestSharedCodeLead(t *testing.T) {
 		t.Fatalf("lead put %d blocks in the jump cache", n)
 	}
 	e.led()
-	if n := listed(); n != len(v.pg.blocks) {
-		t.Fatalf("led put %d of %d blocks in the jump cache", n, len(v.pg.blocks))
+	if n := listed(); n != len(v.pg.far) {
+		t.Fatalf("led put %d of %d blocks in the jump cache", n, len(v.pg.far))
 	}
 	e.unseen(v)
 	v.note(0)
@@ -384,5 +384,51 @@ func TestCodeSegments(t *testing.T) {
 		if left := len(c.code) - c.next; left >= 2*c.segment {
 			t.Errorf("blocks of %d and %d bytes: %d bytes left, two segments", size[0], size[1], left)
 		}
+	}
+}
+
+// The jump cache of an address space that comes to a page takes the blocks
+// that something else than the page's own branches led to, and none that
+// was dropped.
+func TestFarBlocks(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	defer c.Close()
+	copy(m.page[0][:], []byte{
+		0xb8, 1, 0, 0, 0, // mov eax, 1
+		0x85, 0xc0, // test eax, eax
+		0x75, 1, // jnz over the hlt
+		0xf4,             // hlt
+		0x83, 0xc0, 0x01, // add eax, 1
+		0xf4}) // hlt
+	r.rip = 0
+	if ev := run(c, 1<<10); ev != gpf || r.rip != 13 || r.gpr[0] != 2 {
+		t.Fatalf("event %d at %#x, rax %d", ev, r.rip, r.gpr[0])
+	}
+	e := c.eng
+	pg := e.views[key(m.page[0][:])].pg
+	if pg.block(10) == nil || pg.block(10).far {
+		t.Fatal("the branch's target has no block, or is taken for one that far code leads to")
+	}
+	if len(pg.far) != 1 || pg.far[0].b != pg.block(0) || pg.far[0].entry != pg.block(0).entry {
+		t.Fatalf("the page has %d blocks that far code leads to, not the first one", len(pg.far))
+	}
+	// A jump that comes from elsewhere makes it one, in an address space
+	// that does not have it yet.
+	e.forgetCode()
+	r.rip = 10
+	if ev := run(c, 1<<10); ev != gpf || len(pg.far) != 2 {
+		t.Fatalf("event %d: %d blocks that far code leads to, not 2", ev, len(pg.far))
+	}
+	// Other bytes for the second block: the first stays.
+	m.page[0][12] = 2
+	e.lock()
+	e.revalidate(e.views[key(m.page[0][:])])
+	e.unlock()
+	if len(pg.far) != 1 || pg.far[0].b.off != 0 {
+		t.Fatalf("%d blocks that far code leads to after one was dropped", len(pg.far))
 	}
 }

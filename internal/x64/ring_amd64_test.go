@@ -1,5 +1,7 @@
 package x64
 
-// ringHas is for a host whose translated code keeps a ring of calls: this
-// one does not.
-func ringHas(*engine, uint64) bool { return false }
+import "slices"
+
+// ringHas says whether the ring of calls has a call that returns to the
+// guest's address pc.
+func ringHas(e *engine, pc uint64) bool { return slices.Contains(e.st.ring.pc[:], ^pc) }

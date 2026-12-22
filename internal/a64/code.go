@@ -104,8 +104,9 @@ func (c *Code) reset() {
 		for _, b := range pg.blocks {
 			b.dropped = true
 		}
-		pg.blocks, pg.links = nil, nil
-		pg.gen++
+		pg.blocks, pg.far, pg.links = nil, nil, nil
+		pg.index.Reset()
+		pg.gen.Add(1)
 	}
 	c.layout()
 	c.pages = map[uint64]*page{}

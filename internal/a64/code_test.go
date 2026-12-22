@@ -141,16 +141,16 @@ func TestSharedCodeLead(t *testing.T) {
 	e, vpn := b.e, uint64(codeVA>>12)
 	v := e.views[b.phys(codeVA)>>12]
 	listed := func() (n int) {
-		for _, blk := range v.pg.blocks {
-			pc := codeVA | uint64(blk.key)&0xfff
+		for _, blk := range v.pg.far {
+			pc := codeVA | uint64(blk.off)
 			if j := &e.st.jc[jcIndex(pc)]; j.pc == pc && j.host != 0 || j.pc2 == pc && j.host2 != 0 {
 				n++
 			}
 		}
 		return n
 	}
-	if len(v.pg.blocks) < 2 {
-		t.Fatalf("%d blocks in the page", len(v.pg.blocks))
+	if len(v.pg.far) == 0 || len(v.pg.far) == len(v.pg.blocks) {
+		t.Fatalf("far code leads to %d of the page's %d blocks", len(v.pg.far), len(v.pg.blocks))
 	}
 	e.unseen(v)
 	v.note(vpn)
@@ -159,8 +159,8 @@ func TestSharedCodeLead(t *testing.T) {
 		t.Fatalf("lead put %d blocks in the jump cache", n)
 	}
 	e.led()
-	if n := listed(); n != len(v.pg.blocks) {
-		t.Fatalf("led put %d of %d blocks in the jump cache", n, len(v.pg.blocks))
+	if n := listed(); n != len(v.pg.far) {
+		t.Fatalf("led put %d of %d blocks in the jump cache", n, len(v.pg.far))
 	}
 	e.unseen(v)
 	v.note(vpn)

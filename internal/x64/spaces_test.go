@@ -73,9 +73,27 @@ func TestEngineAddressSpaces(t *testing.T) {
 	le.PutUint64(m.pages[pgdA][2][8:], 30)
 	c.FlushSpace(0, pgdA, 2*4096, 3*4096)
 	c.FlushSpace(0, 0x123000, 0, 1<<20) // of page tables that the engine has nothing of
+	finds = e.stats.Finds
+	kept := e.stats.Kept
 	if rax := in(pgdA, 0, 0); rax != 30 {
 		t.Errorf("rax %d from A's moved data, want 30", rax)
 	}
+	if e.stats.Finds != finds || e.stats.Kept != kept {
+		t.Errorf("A after a flush of its data page: %d finds and %d kept, want its code where it was", e.stats.Finds-finds, e.stats.Kept-kept)
+	}
+
+	// A flush of all of A forgets A, not B.
+	in(pgdB, 0, 0)
+	c.FlushSpace(0, pgdA, 0, ^uint64(0))
+	finds = e.stats.Finds
+	if rax := in(pgdA, 0, 0); rax != 30 || e.stats.Finds == finds {
+		t.Errorf("rax %d in A after a flush of all of it, %d finds, want 30 and some", rax, e.stats.Finds-finds)
+	}
+	finds = e.stats.Finds
+	if rax := in(pgdB, 0, 0); rax != 21 || e.stats.Finds != finds {
+		t.Errorf("rax %d in B after a flush of A, %d finds, want 21 and none", rax, e.stats.Finds-finds)
+	}
+	in(pgdA, 0, 0)
 
 	// B stores into its page 2, which A then runs code from as its page 3:
 	// the entry that B got to store through before goes, and B's next
@@ -146,9 +164,9 @@ func TestEngineTurnsDoNotTidy(t *testing.T) {
 			m.pages[pgd][i] = make([]byte, 4096)
 		}
 		for i := range 300 {
-			copy(m.pages[pgd][0][2*i:], []byte{0x75, 0x00}) // jne .+2: each ends a block
+			copy(m.pages[pgd][0][4*i:], []byte{0x75, 0x00, 0x66, 0x90}) // jne .+2; nop: each has a place in the jump cache
 		}
-		m.pages[pgd][0][600] = 0xf4 // hlt
+		m.pages[pgd][0][1200] = 0xf4 // hlt
 	}
 	c.mem = m
 	c.EnableNative()

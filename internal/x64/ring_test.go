@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
-	"runtime"
 	"strconv"
 	"testing"
 )
@@ -355,12 +354,11 @@ func TestReturnAfterReset(t *testing.T) {
 	if ev := run(c, 1<<10); ev != syscall {
 		t.Fatalf("event %d at %#x, not the syscall", ev, r.rip)
 	}
-	ring := runtime.GOARCH == "arm64" // where translated code keeps a ring of calls
-	if ring && !ringHas(c.eng, 5) {
+	if !ringHas(c.eng, 5) {
 		t.Fatal("the call is not in the ring")
 	}
 	c.eng.reset()
-	if ring && ringHas(c.eng, 5) {
+	if ringHas(c.eng, 5) {
 		t.Fatal("the ring kept a call into the code that started again")
 	}
 	if ev := run(c, 1<<10); ev != gpf || r.rip != 10 || r.gpr[0] != 7 {

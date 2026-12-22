@@ -32,6 +32,8 @@ const (
 	kEVEX  // an instruction of AVX-512 (translate_avx_amd64.go)
 	kTouch // reaches for memory and does nothing with it
 	kMXCSR // loads the control and status of SSE
+	kClock // reads the clock, which is Go's
+	kMoffs // MOV of RAX from or to an address that the instruction has
 	kFCW   // stores or loads the control word of x87, which the state has
 )
 
@@ -94,7 +96,9 @@ var ops = func() map[x.Op]opInfo {
 	set(opInfo{kind: kFCW}, x.FNSTCW, x.FLDCW)
 	set(opInfo{kind: kSSE, size: 4, store: true}, x.STMXCSR)
 	set(opInfo{kind: kLea}, x.LEA)
-	set(opInfo{kind: kNop}, x.NOP, x.PAUSE, x.LFENCE, x.MFENCE, x.SFENCE,
+	set(opInfo{kind: kClock}, x.RDTSC, x.RDTSCP)
+	// CLD: translated code runs with the direction flag clear (usable).
+	set(opInfo{kind: kNop}, x.CLD, x.NOP, x.PAUSE, x.LFENCE, x.MFENCE, x.SFENCE,
 		x.PREFETCHT0, x.PREFETCHT1, x.PREFETCHT2, x.PREFETCHNTA, x.PREFETCHW)
 	set(opInfo{kind: kPush}, x.PUSH)
 	set(opInfo{kind: kPop}, x.POP)
@@ -212,6 +216,22 @@ func classify(i *x.Inst, p *parsed) opInfo {
 		// names by itself. One that is not repeated is the interpreter's.
 		if p.rep == 0 || p.addr32 || p.seg != 0 || p.lock || p.esc != 0 || p.modrm {
 			return opInfo{}
+		}
+		return info
+	}
+	if i.Op == x.MOV && mem && !p.modrm && p.esc == 0 && p.op >= 0xa0 && p.op <= 0xa3 {
+		if p.addr32 || p.seg != 0 || p.lock || p.rep != 0 {
+			return opInfo{}
+		}
+		info = opInfo{kind: kMoffs, size: 8, store: p.op >= 0xa2}
+		switch {
+		case p.op&1 == 0:
+			info.size = 1
+		case p.rex&8 != 0:
+		case p.opsize:
+			info.size = 2
+		default:
+			info.size = 4
 		}
 		return info
 	}
