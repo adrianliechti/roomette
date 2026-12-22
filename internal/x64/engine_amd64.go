@@ -71,8 +71,12 @@ const (
 	// slot the address (host.WatchFaultsInto).
 	slotFault = slotHome + 7
 	// What of a pc PDEP keeps as the place of its entry in the jump
-	// cache (jcIndex), times 16.
-	slotJcMask = slotHome + 9
+	// cache (jcIndex), times 16. What of an address PEXT keeps as the
+	// place of its page in the table, and what as the page: all but where
+	// in the page it is (engine.give).
+	slotJcMask   = slotHome + 9
+	slotTlbMask  = slotHome + 10
+	slotPageMask = slotHome + 11
 	// The guest's opmask registers, on a host without AVX-512
 	// (translate_evex_amd64.go).
 	slotK = 32
@@ -91,14 +95,50 @@ const (
 	slotNone     = nSlots - 1 // always zero
 	slotLink     = slotAux    // the number of the link slot that asm.resolver fills
 
-	tlbOff = nSlots * 8
-	jcOff  = tlbOff + tlbSize*32
+	tlbOff   = nSlots * 8
+	readOff  = tlbOff + int32(unsafe.Offsetof(pageTable{}.read))
+	writeOff = tlbOff + int32(unsafe.Offsetof(pageTable{}.write))
+	hostOff  = tlbOff + int32(unsafe.Offsetof(pageTable{}.host))
+	jcOff    = tlbOff + int32(unsafe.Sizeof(pageTable{}))
 )
+
+// pageTable is the table of the guest's pages as translated code reads it:
+// the tags for reads, for writes, and where the pages start, each eight
+// bytes from the one before, so that one PEXT of an address has the place of
+// all three. The tags are negated: an address plus the tag is where in the
+// page the address is, a sum that LEA makes without changing a flag. What
+// lies between them keeps the three of one page out of each other's way in
+// the processor's cache.
+type pageTable struct {
+	read  [tlbSize]uint64
+	_     [cacheSkew]uint64
+	write [tlbSize]uint64
+	_     [cacheSkew]uint64
+	host  [tlbSize]uint64
+	_     [cacheSkew]uint64
+}
+
+// cacheSkew is 21 lines of 64 bytes.
+const cacheSkew = 21 * 8
+
+func (t *pageTable) at(i uint64) tlbEntry { return tlbEntry{-t.read[i], -t.write[i], t.host[i]} }
+
+func (t *pageTable) set(i uint64, e tlbEntry) {
+	t.read[i], t.write[i], t.host[i] = -e.rtag, -e.wtag, e.host
+}
+
+// tagOff is where the table has the tags for an access.
+func tagOff(write bool) int32 {
+	if write {
+		return writeOff
+	}
+	return readOff
+}
 
 func slot(s int) opnd { return xm(hSt, int32(8*s)) }
 
 // The homed registers and the slots after them fit before slotK.
-const _ = uint(slotK - slotJcMask - 1)
+const _ = uint(slotK - slotPageMask - 1)
 
 // fcwOff is where a task's registers have the control word of x87.
 const fcwOff = int32(unsafe.Offsetof(registers{}.fpuCW))
@@ -116,9 +156,10 @@ var homeSlot = func() (m [16]opnd) {
 }()
 
 // emptyTag is the tag of entry i of the table while it has no page: the
-// address of a page whose place in the table is another. The look that
-// leaves the flags alone (lookup) subtracts the tag from an address and
-// adds the access's size less one: what is below 4096 is a hit. Only an
+// address of a page whose place in the table is another. A look at the
+// table subtracts the tag from an address and, where it leaves the flags
+// alone (lookup), adds the access's size less one: what is below 4096 is a
+// hit. Only an
 // address in the tag's page or just below it can come out that small,
 // which with this entry's place takes a tag of the next place: so the empty
 // tag of the first and the last entry is the third page's.
@@ -444,11 +485,13 @@ func (e *engine) readyBudget() bool {
 
 // give is how much of the budget left translated code takes.
 func (e *engine) give(left uint64) uint64 {
+	e.st.slot[slotJcMask] = (jcSize - 1) << 4
+	e.st.slot[slotTlbMask] = (tlbSize - 1) << 12
+	e.st.slot[slotPageMask] = ^uint64(1<<12 - 1)
 	if !e.faulting {
 		return left
 	}
 	e.st.slot[slotBase] = uint64(e.budgetBase)
-	e.st.slot[slotJcMask] = (jcSize - 1) << 4
 	return min(left, budgetRoom)
 }
 
@@ -524,7 +567,7 @@ func hostUsable(r *registers) bool {
 // hA.
 func (e *engine) missAt(d *exitDesc) (i, va uint64, ok bool) {
 	st := e.st
-	i = st.slot[slotB] >> 5
+	i = st.slot[slotB]
 	if i >= tlbSize {
 		return 0, 0, false
 	}

@@ -94,6 +94,7 @@ type translator struct {
 	// address of the instruction's access in that is in a group.
 	groups  []group
 	in      []int8
+	reach   []int32
 	sizes   []uint8
 	plain   bool
 	at      []int
@@ -477,7 +478,7 @@ func (t *translator) lookup(va uint32, size int, write, align bool) {
 // table does not have them all in one page, the rest of the block runs
 // from the copy without groups.
 func (t *translator) lead(g *group, i int) {
-	t.addImm(true, hA, uint32(g.base), g.low, hB)
+	t.addImm(true, hA, uint32(g.lead.base), g.low, hB)
 	t.ubfx(true, hB, hA, 12, tlbBits)
 	t.rrs(opADD, true, hB, hSt, hB, 5)
 	tag := tlbOff
@@ -2867,6 +2868,9 @@ func (ti *tinst) translatable() bool { return translatable(&ti.inst) }
 // operand of an instruction that writes it. An access that turns out to be
 // another is looked for by itself.
 func groupAccess(i *x.Inst) access {
+	if _, _, ok := groupable(i); !ok {
+		return access{}
+	}
 	n := i.MemBytes
 	_, first := i.Args[0].(x.Mem)
 	write := first && i.Op != x.CMP && i.Op != x.TEST && i.Op != x.BT
@@ -2975,17 +2979,17 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups, m
 	t := &e.t
 	n := len(insts)
 	*t = translator{e: e, base: e.codeBase + uintptr(e.pos), pg: pg, late: t.late[:0], exits: t.exits[:0],
-		groups: t.groups[:0], in: slices.Grow(t.in[:0], n)[:n], sizes: slices.Grow(t.sizes[:0], n)[:n],
+		groups: t.groups[:0], in: slices.Grow(t.in[:0], n)[:n], reach: slices.Grow(t.reach[:0], n)[:n], sizes: slices.Grow(t.sizes[:0], n)[:n],
 		at: t.at[:0], carryAt: t.carryAt[:0], grouped: noReg, page: hB, order: e.c.order, rip: -1, known: -1,
 		coldOn: segmented, coldW: t.coldW[:0], coldBase: e.codeBase + uintptr(e.cold)}
 	t.w = e.words[:0]
 	t.hotBase = t.base
 	if groups {
-		t.groups = planGroups(n, func(i int) *x.Inst { return &insts[i].inst }, func(i int) access {
+		t.groups = planGroups(n, func(i int) *x.Inst { return &insts[i].inst }, func(int) int { return 0 }, func(i int) access {
 			a := groupAccess(&insts[i].inst)
 			t.sizes[i] = uint8(a.size)
 			return a
-		}, t.in, t.groups)
+		}, t.in, t.reach, t.groups)
 	} else {
 		for i := range t.in {
 			t.in[i] = -1

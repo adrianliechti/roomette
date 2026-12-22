@@ -43,12 +43,18 @@ const (
 	maxBlock = 64
 )
 
-// A tlbEntry translates one guest page: an address in it, xored with the tag
-// for reads or for writes, is what is left of it in the page, and host is
-// where the page starts. A tag is the page's address; an empty one is the
-// address of a page that has another entry (emptyTag, which each host has
-// its own of).
-type tlbEntry struct{ rtag, wtag, host, _ uint64 }
+// A tlbEntry translates one guest page: an address in it less the tag for
+// reads or for writes is where in the page it is, and host is where the page
+// starts. A tag is the page's address; an empty one is the address of a page
+// that has another entry (emptyTag). How the entries lie in memory is the
+// host's (pageTable).
+type tlbEntry struct{ rtag, wtag, host uint64 }
+
+// noEntry is entry i of the table while it has no page.
+func noEntry(i uint64) tlbEntry { return tlbEntry{rtag: emptyTag(i), wtag: emptyTag(i)} }
+
+// empty reports whether entry i, which is t, has no page.
+func (t tlbEntry) empty(i uint64) bool { return t.rtag == emptyTag(i) && t.wtag == emptyTag(i) }
 
 // A jcEntry says where the block of one guest pc starts: neg is the pc
 // negated, so that code finds a match by adding and reads no flag for it.
@@ -64,7 +70,7 @@ func emptyNeg(i uint64) uint64 {
 
 type state struct {
 	slot [nSlots]uint64
-	tlb  [tlbSize]tlbEntry
+	tlb  pageTable
 	jc   [jcSize]jcEntry
 	// On an AArch64 host: where the returns of the calls that translated
 	// code made go, 32 of them at a multiple of 512 (ringAt), and the last
@@ -423,8 +429,7 @@ func (e *engine) forget() {
 	e.forgetCode()
 	e.unstack()
 	for _, i := range e.tlbUsed.at {
-		tag := emptyTag(uint64(i))
-		e.st.tlb[i] = tlbEntry{rtag: tag, wtag: tag}
+		e.dropTLB(uint64(i))
 	}
 	e.tlbUsed.reset()
 	if e.c.closed != nil {
@@ -432,9 +437,13 @@ func (e *engine) forget() {
 	}
 }
 
-func (e *engine) dropTLB(i uint64) {
-	tag := emptyTag(i)
-	e.st.tlb[i] = tlbEntry{rtag: tag, wtag: tag}
+func (e *engine) dropTLB(i uint64) { e.st.tlb.set(i, noEntry(i)) }
+
+// shutTLB takes from entry i what lets translated code store into its page.
+func (e *engine) shutTLB(i uint64) {
+	t := e.st.tlb.at(i)
+	t.wtag = emptyTag(i)
+	e.st.tlb.set(i, t)
 }
 
 // flush drops what is known of the mappings in [start, end) of the address
@@ -463,13 +472,13 @@ func (e *engine) flush(start, end uint64) {
 	if last-first < 16 || last-first < uint64(len(e.tlbUsed.at)) {
 		for vpn := first; vpn <= last; vpn++ {
 			i := vpn & (tlbSize - 1)
-			if t := &e.st.tlb[i]; t.rtag == vpn<<12 || t.wtag == vpn<<12 {
+			if t := e.st.tlb.at(i); t.rtag == vpn<<12 || t.wtag == vpn<<12 {
 				e.dropTLB(i)
 			}
 		}
 	} else {
 		for _, i := range e.tlbUsed.at {
-			if t := &e.st.tlb[i]; in(t.rtag>>12) || in(t.wtag>>12) {
+			if t := e.st.tlb.at(uint64(i)); in(t.rtag>>12) || in(t.wtag>>12) {
 				e.dropTLB(uint64(i))
 			}
 		}
@@ -597,8 +606,8 @@ func (e *engine) shut(mem []byte) {
 	host := key(mem)
 	e.unstack()
 	for _, i := range e.tlbUsed.at {
-		if t := &e.st.tlb[i]; uintptr(t.host) == host {
-			t.wtag = emptyTag(uint64(i))
+		if uintptr(e.st.tlb.at(uint64(i)).host) == host {
+			e.shutTLB(uint64(i))
 		}
 	}
 }
@@ -756,8 +765,8 @@ func (e *engine) checkTails(v *view, next uint64) (kept bool) {
 func (e *engine) tighten(v *view) {
 	for _, vpn := range v.writable {
 		i := vpn & (tlbSize - 1)
-		if t := &e.st.tlb[i]; t.wtag == vpn<<12 {
-			t.wtag = emptyTag(i)
+		if e.st.tlb.at(i).wtag == vpn<<12 {
+			e.shutTLB(i)
 		}
 	}
 	v.writable, v.loose = v.writable[:0], false
@@ -1437,7 +1446,7 @@ func (e *engine) fillPage(va uint64, write bool) []byte {
 	}
 	vpn := va >> 12
 	i := vpn & (tlbSize - 1)
-	t := &e.st.tlb[i]
+	t := e.st.tlb.at(i)
 	// A store is the translated code's to make, later: the engine tells
 	// who has to hear of it, as the memory would.
 	var mem []byte
@@ -1472,19 +1481,17 @@ func (e *engine) fillPage(va uint64, write bool) []byte {
 		}
 	}
 	host, page := uint64(key(mem)), vpn<<12
-	empty := emptyTag(i)
-	listed := t.rtag != empty || t.wtag != empty
+	t = e.st.tlb.at(i) // whoever heard of the store may have changed it
+	listed := !t.empty(i)
 	if t.host != host || t.rtag != page {
-		t.rtag, t.wtag, t.host = page, empty, host
+		t = tlbEntry{rtag: page, wtag: emptyTag(i), host: host}
 	}
 	if write {
 		t.wtag = page
 	}
+	e.st.tlb.set(i, t)
 	if !listed {
-		e.tlbUsed.add(uint32(i), func(i uint32) bool {
-			t, empty := &e.st.tlb[i], emptyTag(uint64(i))
-			return t.rtag == empty && t.wtag == empty
-		})
+		e.tlbUsed.add(uint32(i), func(i uint32) bool { return e.st.tlb.at(uint64(i)).empty(uint64(i)) })
 	}
 	return mem
 }

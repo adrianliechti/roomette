@@ -67,7 +67,7 @@ func newTables(landing uintptr, resolver uintptr) *tables {
 // not.
 func (st *state) begin() {
 	for _, i := range []uint64{0, tlbSize - 1} {
-		st.tlb[i] = tlbEntry{rtag: emptyTag(i), wtag: emptyTag(i)}
+		st.tlb.set(i, noEntry(i))
 	}
 	st.jc[0].neg = emptyNeg(0)
 }
@@ -207,7 +207,7 @@ func (e *engine) use(pgd uint64) {
 func (e *engine) leave() {
 	e.unstack()
 	for _, i := range e.tlbUsed.at {
-		e.st.tlb[i].wtag = emptyTag(uint64(i))
+		e.shutTLB(uint64(i))
 	}
 	if e.c.closed != nil {
 		e.c.closed()

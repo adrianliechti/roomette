@@ -188,6 +188,46 @@ func TestSnippetGroups(t *testing.T) {
 		snippet(t, 0, `48 8b 02  48 8b 1e  48 8b 0f  4c 8b 04 24  4c 8b 4d 00  4c 8b 52 08  4c 8b 5e 08
 			4c 8b 67 08  4c 8b 6c 24 08  4c 8b 75 08  48 03 02  48 03 1e  48 03 0f  4c 03 04 24  4c 03 4d 00`, false, false, 0)
 	})
+	t.Run("registers that change by constants", func(t *testing.T) {
+		// mov rax,[rsi]; add rsi,8; mov rbx,[rsi]; mov rdi,rsi; sub rdi,4;
+		// mov rcx,[rdi]; lea r8,[rdi+0x10]; mov [r8-8],rcx; inc r8;
+		// mov r9,[r8]; dec rsi; mov r10,[rsi]
+		snippet(t, 0, `48 8b 06  48 83 c6 08  48 8b 1e  48 89 f7  48 83 ef 04  48 8b 0f  4c 8d 47 10  49 89 48 f8
+			49 ff c0  4d 8b 08  48 ff ce  4c 8b 16`, false, false, 0)
+	})
+	t.Run("a register that a 32-bit instruction changes", func(t *testing.T) {
+		// mov rax,[rsi]; add esi,8; mov rbx,[rsi]; mov edi,esi; mov rcx,[rdi+8];
+		// lea r8d,[rsi-8]; mov r9,[r8]
+		snippet(t, 0, `48 8b 06  83 c6 08  48 8b 1e  89 f7  48 8b 4f 08  44 8d 46 f8  4d 8b 08`, false, false, 0)
+	})
+	t.Run("a frame", func(t *testing.T) {
+		// push rbp; mov rbp,rsp; push rbx; push r12; sub rsp,0x20;
+		// mov [rsp+8],rax; mov [rbp-0x20],rcx; mov rbx,[rsp+8]; mov r12,[rbp+8];
+		// push 5; push rsp; pop rdx; pop rsi; add rsp,0x20; pop r12; pop rbx; leave
+		snippet(t, 0, `55  48 89 e5  53  41 54  48 83 ec 20  48 89 44 24 08  48 89 4d e0  48 8b 5c 24 08  4c 8b 65 08
+			6a 05  54  5a  5e  48 83 c4 20  41 5c  5b  c9`, true, false, 0)
+	})
+	t.Run("a frame in two pages", func(t *testing.T) {
+		// The same with the stack at the start of a page (lea rsp,[rdx+0x10])
+		// and flags that are read after it: cmp rax,rcx first, setb dil last,
+		// and lea for the arithmetic.
+		snippet(t, 0, `48 8d 62 10  48 39 c8  55  48 89 e5  53  41 54  48 8d 64 24 e0  48 89 44 24 08
+			48 89 4d e0  48 8b 5c 24 08  4c 8b 65 08  6a 05  54  5e  5e  48 8d 64 24 20  41 5c  5b  5d  40 0f 92 c7`, true, false, 0)
+	})
+	t.Run("pops into the stack pointer", func(t *testing.T) {
+		// push rcx; push rsp; pop rsp; pop rbx; mov rax,[rsp-8]; push rsi; mov rdi,[rsp]
+		snippet(t, 0, `51  54  5c  5b  48 8b 44 24 f8  56  48 8b 3c 24`, true, false, 0)
+	})
+	t.Run("an index", func(t *testing.T) {
+		// mov ecx,2; mov rax,[rsi+rcx*8]; add rax,[rsi+rcx*8+8]; add rcx,2;
+		// mov [rsi+rcx*8],rax; mov rbx,[rsi+rcx*4]; inc ecx; mov rdi,[rsi+rcx*8-8]
+		snippet(t, 0, `b9 02 00 00 00  48 8b 04 ce  48 03 44 ce 08  48 83 c1 02  48 89 04 ce  48 8b 1c 8e  ff c1  48 8b 7c ce f8`, false, false, 0)
+	})
+	t.Run("the instruction's own address", func(t *testing.T) {
+		// mov eax,[rip+0x1020]; add eax,[rip+0x1024]; cmp byte [rip+0x1020],0;
+		// mov [rip+0x1028],eax; add ecx,[rip+0xfe0], which is in the page before
+		snippet(t, 0x1000, `8b 05 20 10 00 00  03 05 24 10 00 00  80 3d 20 10 00 00 00  89 05 28 10 00 00  03 0d e0 0f 00 00`, false, false, 0)
+	})
 	t.Run("vectors", func(t *testing.T) {
 		// movups xmm0,[rsp+16]; movsd [rsp+32],xmm1; addsd xmm1,[rsp+40]; movq rax,xmm1; mov rbx,[rsp+16]
 		snippet(t, 0, `0f 10 44 24 10  f2 0f 11 4c 24 20  f2 0f 58 4c 24 28  66 48 0f 7e c8  48 8b 5c 24 10`, false, false, 0)

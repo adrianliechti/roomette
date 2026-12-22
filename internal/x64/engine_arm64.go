@@ -122,6 +122,19 @@ func (e *engine) keptFlags(*exitDesc) {}
 // or it may no longer be written to without the engine's hearing of it.
 func (e *engine) unstack() { e.st.slot[slotStack] = noStack }
 
+// pageTable is the table of the guest's pages as translated code reads it:
+// an entry at a time, with one load of two registers.
+type pageTable [tlbSize]struct{ rtag, wtag, host, _ uint64 }
+
+func (t *pageTable) at(i uint64) tlbEntry {
+	e := &t[i]
+	return tlbEntry{e.rtag, e.wtag, e.host}
+}
+
+func (t *pageTable) set(i uint64, e tlbEntry) {
+	t[i].rtag, t[i].wtag, t[i].host = e.rtag, e.wtag, e.host
+}
+
 // emptyTag is the tag of entry i of the table while it has no page: the
 // address of a page whose place in the table is another. Translated code
 // adds the size of an access to what the tag leaves of its address, without
