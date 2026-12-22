@@ -522,7 +522,7 @@ func (e *engine) flush(start, end uint64) {
 		e.forgetAll()
 		return
 	}
-	if end <= start || last-first >= 1<<12 {
+	if wideFlush(start, end) {
 		e.stats.FullFlushes++
 		e.forget()
 		return
@@ -577,20 +577,30 @@ func (e *engine) flush(start, end uint64) {
 	}
 }
 
+// wideFlush reports whether a flush of [start, end) is of so much, more than
+// 16 MiB, that it empties the address space's tables.
+func wideFlush(start, end uint64) bool { return end <= start || (end-1)>>12-start>>12 >= 1<<12 }
+
 // flushSpace is flush of the address space whose page tables are at pgd,
-// in the physical memory at base, which need not be the one that runs: what
-// the engine kept of another one it forgets. The kernel flushes the address
-// space that it is about to run, as when it switches to one that changed.
+// in the physical memory at base, which need not be the one that runs. The
+// kernel flushes the address space that it is about to run: when it
+// switches to one that the engine kept, of each range that changed
+// meanwhile, for which the engine takes the address space up already here,
+// or of all of it, which the engine forgets.
 func (e *engine) flushSpace(base, pgd, start, end uint64) {
 	if e.tables == nil {
 		return
 	}
 	if end != 0 && (base != e.base || pgd != e.pgd) {
-		e.stats.Flushes++
-		if i := e.keeps(pgd); i >= 0 && base == e.base {
-			e.kept[i].pgd = noPage
+		i := e.keeps(pgd)
+		if i < 0 || base != e.base || wideFlush(start, end) {
+			e.stats.Flushes++
+			if i >= 0 && base == e.base {
+				e.kept[i].pgd = noPage
+			}
+			return
 		}
-		return
+		e.use(pgd)
 	}
 	e.flush(start, end)
 }

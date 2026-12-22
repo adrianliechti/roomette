@@ -133,9 +133,10 @@ void kw_set_pgd(struct kw_cpu *cpu, uint64_t pgd);
 
 /*
  * Switch address space: sets cpu->pgd and clears the exclusive monitor.
- * With keep, what the host kept of the page table at pgd is good as it
- * is: the kernel changed nothing in it since this CPU last had it loaded.
- * Without, the host drops it. What it keeps of other page tables stays.
+ * With keep, what the host kept of the page table at pgd is good but for
+ * what the kernel changed in it since this CPU last had it loaded, which it
+ * flushes next, before user code runs (kw_flush_tlb_range()). Without, the
+ * host drops it. What it keeps of other page tables stays.
  * A host that keeps one page table's at a time drops it when cpu->pgd
  * changes, whatever keep says.
  */

@@ -59,3 +59,4 @@ mm-a-range-emptied-under-PF_MEMALLOC-takes-no-pages-.patch
 mm-bpf-net-with-a-flat-vmalloc-memory-for-user-space.patch
 wasm-dev-mem-and-the-nofault-accessors-stay-within-t.patch
 wasm-per-CPU-operations-without-the-interrupt-flag.patch
+wasm-a-CPU-that-comes-back-to-an-mm-makes-up-for-the.patch

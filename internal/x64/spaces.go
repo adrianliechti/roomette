@@ -168,8 +168,8 @@ func (e *engine) keeps(pgd uint64) int {
 // physical memory, the one that runs. The tables of the one that ran stay
 // as they are, but for their entries to store through, and the next one
 // takes up the tables that it had, if the engine kept them: the kernel
-// flushes them before it runs code from the address space again if
-// anything of it changed meanwhile. A switch copies nothing but the slots.
+// flushes what changed meanwhile before it runs code from the address
+// space again (flushSpace). A switch copies nothing but the slots.
 func (e *engine) use(pgd uint64) {
 	e.stats.Switches++
 	next := e.keeps(pgd)
