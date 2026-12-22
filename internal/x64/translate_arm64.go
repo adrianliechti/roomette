@@ -2498,6 +2498,12 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 	case x.NOP, x.PAUSE, x.PREFETCHT0, x.PREFETCHT1, x.PREFETCHT2, x.PREFETCHNTA, x.PREFETCHW, x.CLD:
 		// CLD: translated code runs with the direction flag clear.
 		return true, false
+	case x.RDTSC, x.RDTSCP:
+		// It goes on after the exit: with what Go put in RAX and RDX.
+		id := t.exit(exitDesc{kind: xClock, pc: int64(ti.off), k: t.n, write: i.Op == x.RDTSCP})
+		t.e.exits.at(uint64(id)).resume = t.hotBase + uintptr(4*t.pos())
+		t.looked = true
+		return true, false
 	case x.MFENCE, x.LFENCE, x.SFENCE:
 		// Among several CPUs: what the ordering does not do already.
 		switch {
@@ -2828,7 +2834,7 @@ func translatable(i *x.Inst) bool {
 		return vexArm64(i)
 	}
 	switch i.Op {
-	case x.SYSCALL, x.CPUID, x.RDTSC, x.RDTSCP, x.HLT, x.INT, x.UD1, x.UD2, x.STD, x.PUSHF, x.PUSHFQ, x.POPF, x.POPFQ,
+	case x.SYSCALL, x.CPUID, x.HLT, x.INT, x.UD1, x.UD2, x.STD, x.PUSHF, x.PUSHFQ, x.POPF, x.POPFQ,
 		x.SCASB, x.SCASW, x.SCASD, x.SCASQ, x.CMPSB, x.CMPSW, x.CMPSD, x.CMPSQ, x.RCL, x.RCR, x.LAHF, x.SAHF,
 		x.FXSAVE, x.FXRSTOR, x.FXSAVE64, x.FXRSTOR64, x.EMMS, x.XGETBV, x.CMPXCHG8B, x.CMPXCHG16B,
 		x.XSAVE, x.XSAVE64, x.XSAVEOPT, x.XSAVEOPT64, x.XSAVEC, x.XSAVEC64, x.XRSTOR, x.XRSTOR64,

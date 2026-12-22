@@ -340,3 +340,61 @@ func TestSnippetEVEXGroups(t *testing.T) {
 		t.Run(s.name, func(t *testing.T) { snippet(t, 0, s.code, false, false, s.event) })
 	}
 }
+
+// MOV of RAX from and to an address of 64 bits that the instruction has, in
+// every size, and with flags that are read after it.
+func TestSnippetAbsoluteAddresses(t *testing.T) {
+	// cmp rax,rbx; mov rax,[0x2010]; mov [0x2020],rax; mov eax,[0x2014];
+	// mov [0x2030],eax; setc bl; mov ax,[0x2011]; mov [0x2041],ax;
+	// mov al,[0x2013]; mov [0x2053],al
+	snippet(t, 0, `48 39 d8  48 a1 10 20 00 00 00 00 00 00  48 a3 20 20 00 00 00 00 00 00  a1 14 20 00 00 00 00 00 00
+		a3 30 20 00 00 00 00 00 00  0f 92 c3  66 a1 11 20 00 00 00 00 00 00  66 a3 41 20 00 00 00 00 00 00
+		a0 13 20 00 00 00 00 00 00  a2 53 20 00 00 00 00 00 00`, false, false, 0)
+	// mov rbx,[rsi]; mov rax,[0x2ffc], over the end of a page; adc rbx,rax
+	snippet(t, 0, `48 8b 1e  48 a1 fc 2f 00 00 00 00 00 00  48 11 c3`, false, false, 0)
+	// mov rbx,[rsi]; mov rax,[0x9000], which is not there
+	snippet(t, 0, `48 8b 1e  48 a1 00 90 00 00 00 00 00 00`, false, false, fault)
+}
+
+// A repeated string instruction with nothing to do, and CLD, with flags
+// that are read after them.
+func TestSnippetRepNothing(t *testing.T) {
+	// xor ecx,ecx; cmp rax,rbx; cld; rep stosq; setc al; rep movsb; adc rdx,0
+	snippet(t, 0, `31 c9  48 39 d8  fc  f3 48 ab  0f 92 c0  f3 a4  48 83 d2 00`, false, false, 0)
+	// xor ecx,ecx; mov edi,0x9000; rep stosb: no access, so no fault
+	snippet(t, 0, `31 c9  bf 00 90 00 00  f3 aa  48 ff c0`, false, false, 0)
+}
+
+// RDTSC and RDTSCP in the middle of a block: they change no flag, and the
+// instructions after them run in the same go.
+func TestSnippetClock(t *testing.T) {
+	// cmp rax,rbx; mov rsi,[rsp+8]; rdtsc; setc bl; mov edi,eax; mov ecx,5;
+	// push rdx; rdtscp; adc rax,[rsp+8]; add rdx,[rsp]; pop r8
+	code, err := hex.DecodeString("4839d8488b7424080f310f92c389c7b905000000520f01f94813442408480314244158")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for seed := range uint64(4) {
+		var got [2]registers
+		for k, native := range []bool{false, true} {
+			c, _, r := snippetCPU(t, native, 0, code, false, seed)
+			now := uint64(0x1_ffff_fff0)
+			c.SetClock(func() uint64 { now += 0x7_0000_0009; return now })
+			for range 2 {
+				snippetRegisters(r, 0, seed)
+				if ev := run(c, 1000); ev != gpf {
+					t.Fatalf("event %d at %#x", ev, r.rip)
+				}
+			}
+			if native && c.NativeInstructions != 2*11 {
+				t.Errorf("%d instructions ran translated, not all", c.NativeInstructions)
+			}
+			got[k] = *r
+			c.Close()
+		}
+		if got[0] != got[1] {
+			t.Fatalf("seed %d: rip %#x flags %#x registers %x, the interpreter's are %#x %#x %x", seed,
+				got[1].rip, got[1].flags, got[1].gpr, got[0].rip, got[0].flags, got[0].gpr)
+		}
+	}
+}

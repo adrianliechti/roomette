@@ -1208,7 +1208,7 @@ func (t *translator) rep(ti *tinst) {
 	}
 	t.wrap()
 	t.testImm(hRCX, -1)
-	step(t.jcc(ccE))
+	none := t.jcc(ccE)
 	page := len(t.b)
 	t.element(ti, hRDI, true)
 	t.movTo(true, slot(slotAux), hB)
@@ -1261,6 +1261,8 @@ func (t *translator) rep(ti *tinst) {
 	}
 	at := t.jmp()
 	le.PutUint32(t.b[at:], uint32(page-at-4))
+	t.relTo(none, len(t.b))
+	t.unwrap()
 	t.bind8(done)
 }
 
@@ -1296,6 +1298,27 @@ func (t *translator) translateOne(ti *tinst) (ok, end bool) {
 				t.raw(0x0f, 0xae, 0xf8)
 			}
 		}
+	case kClock:
+		if !t.planning {
+			// It goes on after the exit: with what Go put in RAX and RDX.
+			id := t.exit(exitDesc{kind: xClock, pc: int64(ti.off), k: t.n, write: ti.inst.Op == x.RDTSCP})
+			t.e.exits.at(uint64(id)).resume = t.addr(len(t.b))
+			if t.mapped {
+				t.mapIn(hB)
+			}
+		}
+	case kMoffs:
+		t.movImm64(hA, le.Uint64(p.b[p.imm:]))
+		t.check(ti, int(info.size), info.store, false)
+		var pre byte
+		if info.size == 2 {
+			pre = 0x66
+		}
+		op := p.op&1 | 0x8a // MOV to a register, or from one
+		if info.store {
+			op ^= 2
+		}
+		t.ins(pre, info.size == 8, hRAX, xm(hA, 0), op)
 	case kSame:
 		t.same(p)
 	case kInt, kSSE, kXG, kXGw, kGX:

@@ -178,6 +178,7 @@ const (
 	xBudget        // the budget does not cover the block at pc
 	xStep          // the instruction at pc is the interpreter's
 	xGroup         // the bytes of a group (groups.go) are not in the table
+	xClock         // RDTSC, or with write RDTSCP: Go puts the clock in the registers
 	xLink          // continue at the pc in slotA, and fill the link slot in slotAux (linkOff)
 )
 
@@ -189,7 +190,7 @@ type exitDesc struct {
 	pc     int64   // from the start of the block's page
 	site   uintptr // xChain: the branch to redirect
 	stub   uintptr // xChain: where the branch goes while it leads to no block
-	resume uintptr // xMiss: the instruction's code
+	resume uintptr // xMiss: the instruction's code; xClock: the next one's
 	steps  int     // xStep: instructions for the interpreter; xGroup: of the block given back
 	// xStep: the instruction at pc is a SYSCALL, which the engine runs
 	// itself (run).
@@ -1652,6 +1653,16 @@ run:
 			}
 			e.keptFlags(d)
 			last = d
+			if d.kind == xClock {
+				now := c.clock()
+				r.gpr[0], r.gpr[2] = uint64(uint32(now)), now>>32
+				if d.write {
+					r.gpr[1] = 0
+				}
+				entry = d.resume
+				hold()
+				continue
+			}
 			if d.kind == xGroup && !d.apart {
 				if entry = e.fillGroup(d); entry != 0 {
 					st.slot[slotBudget] -= uint64(d.steps)
