@@ -842,6 +842,16 @@ func (e *Engine) Changed(page []byte) bool {
 	return same
 }
 
+// Recheck tells the engine that something may have stored into any page
+// without its hearing of it, and that this is over: the guest's programs
+// that ran without translation. The engine compares each page of code with
+// what its blocks were made from before it runs from there again.
+func (e *Engine) Recheck() {
+	e.check()
+	e.changes++ // what the engine keeps of other address spaces, too
+	e.forgetCode()
+}
+
 // Linkable names the function that reports whether another CPU's
 // translated code may store into a page without this engine's hearing of
 // it. With code that several engines run, a branch of a block goes straight

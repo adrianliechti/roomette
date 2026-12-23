@@ -81,7 +81,7 @@ There are three places to hook into the boot:
 
 ### Optional direct execution
 
-On [Capybara OS](https://github.com/adrianliechti/capybara), the launcher sets `cfg.Accelerator = capybara.Open` from `github.com/adrianliechti/roomette/accel/capybara`. Linux applications built for the CPU running Roomette can then execute directly in a separate address space. Programs for the other architecture still use translation. The WebAssembly kernel handles system calls and page faults in both modes.
+On a Linux host with KVM, and on [Capybara OS](https://github.com/adrianliechti/capybara), Linux applications built for the CPU running Roomette can execute directly on it. Set `cfg.Accelerator = auto.Open` from `github.com/adrianliechti/roomette/accel/auto` for the one that the host has. Code that computes gets faster, and system calls cost more with KVM: see [what it is good for](accel/README.md#what-it-is-good-for). Programs for the other architecture still use translation. The WebAssembly kernel handles system calls and page faults in both modes.
 
 Roomette probes a backend only when a caller selects it. If it cannot start, `Run` returns an error. See the [experimental backend interface](accel/README.md) for the lifecycle, the memory and register layout, and how to add a backend.
 
@@ -380,7 +380,7 @@ A disk is a standard virtio-blk device with a queue for each guest CPU. Each dis
 
 ```
 roomette            Run and its configuration; the disks (blk.go, overlay.go), the network (net.go, with dns.go, dhcp.go and forward.go), the balloon, entropy (rng.go)
-accel/              optional CPU execution interface and Capybara backend
+accel/              optional CPU execution interface, its backends for KVM and Capybara, and their choice (auto)
 vsock/              the guest's AF_VSOCK sockets: the virtio-vsock device, listeners and streams
 virtiofs/           shares: the virtio-fs device, its FUSE server, and a directory of the host
 zdisk/              a disk image kept compressed on the host; cmd/zdisk compresses one

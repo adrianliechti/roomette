@@ -324,6 +324,16 @@ func (c *CPU) Stored(page []byte) bool { return c.eng != nil && c.eng.stored(pag
 // none of its code is of bytes that changed.
 func (c *CPU) Changed(page []byte) bool { return c.eng != nil && c.eng.changed(page) }
 
+// Recheck tells the translator that something may have stored into any page
+// without its hearing of it, and that this is over: the guest's programs
+// that ran without translation. It compares each page of code with what its
+// blocks were made from before it runs from there again.
+func (c *CPU) Recheck() {
+	if c.eng != nil {
+		c.eng.recheck()
+	}
+}
+
 // A guest with several CPUs has a translator for each, and a page that one
 // of them keeps code from takes no store of another's translated code that
 // the one does not hear of.

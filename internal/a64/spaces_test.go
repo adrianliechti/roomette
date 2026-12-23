@@ -317,3 +317,39 @@ func TestTrim(t *testing.T) {
 		t.Errorf("tables still mapped after Close")
 	}
 }
+
+// Programs that ran without the engine may have stored anywhere. After a
+// Recheck it runs what the pages of every address space have, and keeps the
+// blocks of code that is what it was.
+func TestRecheck(t *testing.T) {
+	m := newMachine(t)
+	pgdB := m.next
+	m.next += 0x1000
+	m.mapIn(pgdB, codeVA, pteR|pteX)
+	spaces := [2]uint64{testPGD, pgdB}
+	program := func(v uint32) []uint32 { return []uint32{0xd2800000 | v<<5, svc} } // mov x0, #v
+	for i, pgd := range spaces {
+		m.codeIn(pgd, codeVA, program(uint32(i))...)
+		m.in(pgd, codeVA)
+	}
+	for changed, at := range spaces {
+		var blocks [2]*block
+		for i, pgd := range spaces {
+			blocks[i] = m.e.viewOf(m.ram[m.pageIn(pgd, codeVA):][:1<<12]).pg.block(0)
+		}
+		m.codeIn(at, codeVA, program(9)...)
+		m.e.Recheck()
+		for i, pgd := range spaces {
+			want := uint64(i)
+			if i <= changed {
+				want = 9
+			}
+			m.in(pgd, codeVA)
+			m.want("x0", m.reg(0), want)
+			b := m.e.viewOf(m.ram[m.pageIn(pgd, codeVA):][:1<<12]).pg.block(0)
+			if kept := b == blocks[i]; kept != (i != changed) {
+				t.Errorf("code of space %d changed: that of %d has its block still: %v", changed, i, kept)
+			}
+		}
+	}
+}

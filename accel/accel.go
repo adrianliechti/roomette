@@ -64,10 +64,11 @@ type VCPU interface {
 	Run(Entry) (Exit, error)
 	// Flush revokes cached translations before the next Run.
 	Flush(Invalidation) error
-	// Interrupt requests shutdown from another goroutine. It must wake
-	// a blocked Run and prevent a racing Run from blocking. A CPU with
-	// short, bounded slices can rely on its timer. Roomette waits for
-	// Interrupt to return before calling Close.
+	// Interrupt has a current Run return soon, with TimeSliceExpired, for
+	// a device or at the end of the guest. Another goroutine calls it, also
+	// while nothing runs. It must not leave a Run that starts meanwhile
+	// without an end. A CPU with short, bounded slices can rely on its
+	// timer for all of this. Roomette calls Close after it returns.
 	Interrupt()
 	Close() error
 }

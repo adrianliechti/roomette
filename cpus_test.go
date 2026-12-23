@@ -47,7 +47,7 @@ $B cat /probe.* | $B sort | $B uniq -c
 echo CPUS-DONE
 exec $B poweroff -f
 `
-	for _, cpus := range []int{1, 2, 4, MaxCPUs} {
+	for _, cpus := range testCPUs(1, 2, 4, MaxCPUs) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		var console bytes.Buffer
 		err := Run(ctx, Config{Kernel: Bundle, CPUs: cpus, Console: &console, InitFiles: map[string][]byte{
@@ -261,10 +261,10 @@ exec /bin/busybox poweroff -f
 		}
 		files["threads-"+name] = elf
 	}
-	for _, cpus := range []int{1, 2, 4, MaxCPUs} {
+	for _, cpus := range testCPUs(1, 2, 4, MaxCPUs) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 		var console bytes.Buffer
-		err := Run(ctx, Config{Kernel: Bundle, CPUs: cpus, Console: &console, InitFiles: files})
+		err := Run(ctx, Config{Kernel: Bundle, Accelerator: testAccelerator, CPUs: cpus, Console: &console, InitFiles: files})
 		cancel()
 		out := strings.ReplaceAll(console.String(), "\r", "")
 		if err != nil || strings.Count(out, "threads ok\n") != 11 || strings.Contains(out, "FAIL") || !strings.Contains(out, "THREADS-DONE") {
@@ -369,10 +369,10 @@ exec /bin/busybox poweroff -f
 	// One CPU runs the address space that a page moves in, and finds
 	// nothing that it kept of it changed; more than four take long on a
 	// host with four, and catch less.
-	for _, cpus := range []int{2, 4} {
+	for _, cpus := range testCPUs(2, 4) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 		var console bytes.Buffer
-		err := Run(ctx, Config{Kernel: Bundle, CPUs: cpus, Console: &console, InitFiles: files})
+		err := Run(ctx, Config{Kernel: Bundle, Accelerator: testAccelerator, CPUs: cpus, Console: &console, InitFiles: files})
 		cancel()
 		out := strings.ReplaceAll(console.String(), "\r", "")
 		if err != nil || strings.Count(out, "spaces ok\n") != 4 || strings.Contains(out, "FAIL") || !strings.Contains(out, "SPACES-DONE") {
@@ -404,7 +404,7 @@ while :; do :; done
 		r, w := io.Pipe()
 		done := make(chan error, 1)
 		go func() {
-			err := Run(ctx, Config{Kernel: Bundle, CPUs: 4, Console: w, InitFiles: map[string][]byte{"init": script}})
+			err := Run(ctx, Config{Kernel: Bundle, Accelerator: testAccelerator, CPUs: testCPUs(4)[0], Console: w, InitFiles: map[string][]byte{"init": script}})
 			w.Close()
 			done <- err
 		}()

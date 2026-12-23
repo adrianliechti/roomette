@@ -68,7 +68,7 @@ func TestAMD64Guest(t *testing.T) {
 	// parent then runs its own uname in the same kernel.
 	script := "#!/bin/busybox sh\n/probe\necho \" exit=$?\"\n/bin/busybox uname -m\nexec /bin/busybox poweroff -f\n"
 	var console bytes.Buffer
-	err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: map[string][]byte{
+	err := Run(ctx, Config{Kernel: Bundle, Accelerator: testAccelerator, Console: &console, InitFiles: map[string][]byte{
 		"init": []byte(script), "probe": amd64Probe,
 	}})
 	out := strings.ReplaceAll(console.String(), "\r", "")
@@ -103,7 +103,7 @@ exec /bin/busybox poweroff -f
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	var console bytes.Buffer
-	err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: files})
+	err := Run(ctx, Config{Kernel: Bundle, Accelerator: testAccelerator, Console: &console, InitFiles: files})
 	out := strings.ReplaceAll(console.String(), "\r", "")
 	if err != nil || !strings.Contains(out, "FAULTS-DONE") {
 		t.Fatalf("%v\n%s", err, out)
@@ -153,7 +153,7 @@ exec $B poweroff -f
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	var console bytes.Buffer
-	err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: files})
+	err := Run(ctx, Config{Kernel: Bundle, Accelerator: testAccelerator, Console: &console, InitFiles: files})
 	out := strings.ReplaceAll(console.String(), "\r", "")
 	if err != nil || !strings.Contains(out, "SECCOMP-DONE") {
 		t.Fatalf("%v\n%s", err, out)
@@ -192,7 +192,7 @@ exec /bin/busybox poweroff -f
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	var console bytes.Buffer
-	err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: files})
+	err := Run(ctx, Config{Kernel: Bundle, Accelerator: testAccelerator, Console: &console, InitFiles: files})
 	out := strings.ReplaceAll(console.String(), "\r", "")
 	if err != nil || !strings.Contains(out, "DEBUG-DONE") {
 		t.Fatalf("%v\n%s", err, out)
