@@ -214,8 +214,10 @@ func TestBalloonReclaimSettles(t *testing.T) {
 	}
 }
 
-// A slow release leaves the guest CPU free. The driver can reuse each
-// report's pages once the worker has released all its ranges.
+// A slow release leaves the guest CPU free. The driver sends each block of a
+// report as a chain of its own, which it gets back together, with one
+// interrupt, once the worker has released all of them; what it sends
+// meanwhile is the next report.
 func TestBalloonReports(t *testing.T) {
 	synctest.Test(t, testBalloonReports)
 }
@@ -229,28 +231,55 @@ func testBalloonReports(t *testing.T) {
 		releasing <- pages
 		<-resume
 	})
-	first := d.Add(balloonReports, nil, 3*balloonPage, balloonPage)
-	second := d.Add(balloonReports, nil, balloonPage)
-	if d.Kick(balloonReports) {
-		t.Error("a pending report interrupted the guest")
-	}
-	for _, req := range []*virtiotest.Request{first, second} {
-		for _, want := range req.In {
-			pages := <-releasing
-			if len(pages) != len(want) || &pages[0] != &want[0] {
-				t.Error("the reclaimer got the wrong pages")
-			}
-			if used := d.Used(balloonReports); len(used) != 0 {
-				t.Error("the driver got its pages back before the host released them")
-			}
-			resume <- struct{}{}
+	report := func(blocks ...[]int) []*virtiotest.Request {
+		var reqs []*virtiotest.Request
+		for _, sizes := range blocks {
+			reqs = append(reqs, d.Add(balloonReports, nil, sizes...))
 		}
+		if d.Kick(balloonReports) {
+			t.Error("a pending report interrupted the guest")
+		}
+		return reqs
+	}
+	released := func(want []byte) {
+		t.Helper()
+		pages := <-releasing
+		if len(pages) != len(want) || &pages[0] != &want[0] {
+			t.Error("the reclaimer got the wrong pages")
+		}
+		if used := d.Used(balloonReports); len(used) != 0 {
+			t.Error("the driver got its pages back before the host released them")
+		}
+	}
+	first := report([]int{3 * balloonPage, balloonPage}, []int{balloonPage}, []int{2 * balloonPage})
+	released(first[0].In[0])
+	second := report([]int{balloonPage}, []int{balloonPage})
+	resume <- struct{}{}
+	released(first[0].In[1])
+	resume <- struct{}{}
+	for _, req := range first[1:] {
+		released(req.In[0])
+		resume <- struct{}{}
+	}
+	for i, reqs := range [][]*virtiotest.Request{first, second} {
 		<-d.Woken
 		if !d.Poll() {
 			t.Error("a completed report did not interrupt")
 		}
-		if used := d.Used(balloonReports); len(used) != 1 || used[0].Head != req.Head {
-			t.Errorf("returned %v, want report %d", used, req.Head)
+		used := d.Used(balloonReports)
+		if len(used) != len(reqs) {
+			t.Fatalf("returned %v, want %d blocks", used, len(reqs))
+		}
+		for j, req := range reqs {
+			if used[j].Head != req.Head {
+				t.Errorf("returned %v, want block %d", used[j], req.Head)
+			}
+		}
+		if i == 0 {
+			for _, req := range second {
+				released(req.In[0])
+				resume <- struct{}{}
+			}
 		}
 	}
 	if bal.givenBytes() != 0 {
