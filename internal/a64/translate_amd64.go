@@ -1589,6 +1589,11 @@ func (t *translator) branch(inst uint32) (ok, end bool) {
 		t.mov16To(slot(slotFlags), rax)
 	case inst&0xffffffe0 == 0xd53b00e0: // mrs dczid_el0: 64 bytes
 		t.setConst(rt, 4)
+	case inst&0xffffffe0 == 0xd53be040 && t.e.clock != nil: // mrs cntvct_el0
+		// It goes on after the exit, with what Go put in the register.
+		t.flags = false
+		id := t.exit(exitDesc{kind: xClock, pc: t.pc, inst: inst, k: t.n})
+		t.e.exits.at(uint64(id)).resume = t.addr(len(t.b))
 	case inst&0xffffffe0 == 0xd53b0020: // mrs ctr_el0
 		t.setConst(rt, 0x8444c004)
 	case inst&0xffffffe0 == 0xd50b7420 && rt != 31: // dc zva

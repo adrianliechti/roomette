@@ -296,6 +296,7 @@ const (
 	xStep          // the instruction at pc is the reference's
 	xEvent         // the kernel gets event inst, with pc as the guest's
 	xICache        // the guest invalidated the instruction cache at the address in slotAux; continue at pc
+	xClock         // the instruction at pc reads the counter: into its register, and on at resume
 	xLookup        // the instruction at pc looked up a page for others too, which is not in the table
 )
 
@@ -307,7 +308,7 @@ type exitDesc struct {
 	inst   uint32
 	site   uintptr // xChain: the branch to redirect
 	stub   uintptr // xChain: where the branch goes while it leads to no block
-	resume uintptr // xMiss: the instruction's code
+	resume uintptr // xMiss: the instruction's code; xClock: that of what follows it
 	after  uintptr // xMiss: the code of what follows it
 	steps  int     // xStep: instructions for the reference, if more than one
 	// xLookup: the bytes looked up, from the instruction's own, and
@@ -376,6 +377,8 @@ type Engine struct {
 	// near says that a branch of the page's own code leads to the block
 	// to find.
 	near bool
+	// clock is what CNTVCT_EL0 reads: the interpreter's (SetClock).
+	clock func() uint64
 	// plain says that the block to find is the one without shared lookups.
 	plain bool
 	// linking says that the block that translate makes may branch
@@ -1561,6 +1564,11 @@ run:
 			}
 			took = false
 			d := e.exits.at(st.pre[slotInfo])
+			if d.kind == xClock {
+				e.setReg(regs, uint8(d.inst&31), e.clock())
+				entry = d.resume
+				continue
+			}
 			if d.kind == xLookup {
 				e.Stats.Misses++
 				if e.fillLookup(regs, d) {

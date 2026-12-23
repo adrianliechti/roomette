@@ -280,6 +280,10 @@ func (t *translator) system(inst uint32) bool {
 		// address has to be one that the guest may read.
 		resume := t.pos()
 		t.check(t.getReg(rt, rT0), 1, false, inst, resume)
+	case inst&0xffffffe0 == 0xd53be040 && t.e.clock != nil && !t.sv.on: // mrs cntvct_el0
+		// It goes on after the exit, with what Go put in the register.
+		id := t.exit(exitDesc{kind: xClock, pc: t.pc, inst: inst, k: t.n})
+		t.e.exits.at(uint64(id)).resume = t.hotBase + 4*uintptr(t.pos())
 	case inst&0xffffffe0 == 0xd50b7420 && rt != 31: // dc zva
 		resume := t.pos()
 		t.emit(0x927ae400 | t.getReg(rt, rT0)<<5 | rT0) // and x16, xt, #~63

@@ -488,7 +488,7 @@ func (t *translator) leadLookup(i int, b uint32, inst uint32, resume int, save b
 	}
 	t.emit(0x92740000 | (tlbBits-1)<<10 | src<<5 | rT1) // and x17, src, #(tlbSize-1)<<12
 	t.addImm(rT0, b, l.hi-1)
-	t.emit(0x8b401c00 | rT1<<16 | rSt<<5 | rT1)         // add x17, x27, x17, lsr #7
+	t.emit(0x8b401c00 | rT1<<16 | rSt<<5 | rT1) // add x17, x27, x17, lsr #7
 	off := int64(0)
 	if l.write {
 		off = 16

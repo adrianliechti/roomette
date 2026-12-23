@@ -111,3 +111,34 @@ func TestSharedLookupFaults(t *testing.T) {
 	m.want("the stored value", m.get(va+16), 6)
 	m.want("the budget at the end", binary.LittleEndian.Uint64(m.ram[testCPU+CPUBudget:]), budget-4)
 }
+
+// A read of the counter leaves translated code for the clock alone: the
+// block goes on after it, with everything else as it was.
+func TestCounter(t *testing.T) {
+	m := newMachine(t)
+	now := uint64(1000)
+	NewInterpreter(m.ram, m.e).SetClock(func() uint64 { now += 10; return now })
+	m.e.PGD = testPGD
+	m.setReg(1, dataVA+0x100)
+	m.put(dataVA+0x100, 7)
+	m.put(dataVA+0x108, 8)
+	m.setReg(9, 5)
+	n := m.run(
+		0xf1001529, // subs x9, x9, #5
+		ldrX2X1,
+		0xd53be040, // mrs x0, cntvct_el0
+		0xd53be04b, // mrs x11, cntvct_el0
+		0xd53be05f, // mrs xzr, cntvct_el0
+		ldrX3X1at8,
+		0x9a9f17ea, // cset x10, eq
+		svc)
+	m.want("instructions", n, 7)
+	m.want("x0", m.reg(0), 1010)
+	m.want("x11", m.reg(11), 1020)
+	m.want("x2", m.reg(2), 7)
+	m.want("x3", m.reg(3), 8)
+	m.want("x10", m.reg(10), 1)
+	if m.e.Stats.Enters > 6 || m.stepped != 0 {
+		t.Errorf("entered %d times, %d instructions for the interpreter", m.e.Stats.Enters, m.stepped)
+	}
+}
