@@ -78,6 +78,7 @@ type CPU struct {
 	cache                          [4096]decoded
 	inst                           *x.Inst
 	next, addr, detail, count, isa uint64
+	early                          bool // EndEarly
 	// clock is what RDTSC reads (SetClock).
 	clock  func() uint64
 	event  int
@@ -226,6 +227,11 @@ func New(ram []byte, mem Memory) *CPU {
 // the kernel's clocksource reads, in nanoseconds. The vDSO adds what
 // passed on it to the time that the kernel last took from it.
 func (c *CPU) SetClock(clock func() uint64) { c.clock = clock }
+
+// EndEarly has Run take a budget that does not cover a block for one that is
+// used up, instead of interpreting the instructions that are left: at most
+// maxBlock of them, and never those of a budget of one, which is a step.
+func (c *CPU) EndEarly() { c.early = true }
 
 // started is where the counter of a CPU without a clock of its host's
 // (SetClock) counts from.
@@ -471,12 +477,15 @@ func (c *CPU) Run(cpu, frame uint64) uint64 {
 			c.event = interrupt
 			break
 		}
-		if left == 0 {
-			c.event = EvBudget
+		if left == 0 || c.early && left > 1 && left < maxBlock && c.eng != nil && c.eng.usable(c.r) {
+			left, c.event = 0, EvBudget
 			break
 		}
 		if steps == 0 && left >= maxBlock && left < 1<<62 && c.eng != nil && c.eng.usable(c.r) {
 			steps = c.eng.run(&left, pending)
+			if c.early && steps == left && left > 1 && left < maxBlock {
+				steps = 0 // the budget does not cover the next block
+			}
 			continue
 		}
 		if steps > 0 {
