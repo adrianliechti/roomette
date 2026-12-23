@@ -1,27 +1,13 @@
-//go:build linux
+//go:build linux || darwin
 
-package kvm
+package vmm
 
 import (
-	"fmt"
-	"math/bits"
 	"unsafe"
 
 	"github.com/adrianliechti/roomette/accel"
 	"github.com/adrianliechti/roomette/internal/a64"
 	"github.com/adrianliechti/roomette/internal/hostcpu"
-)
-
-// From Linux's arch/arm64/include/uapi/asm/kvm.h.
-const (
-	kvmIRQLine            = 0x4008ae61
-	kvmGetOneReg          = 0x4010aeab
-	kvmSetOneReg          = 0x4010aeac
-	kvmARMVCPUInit        = 0x4020aeae
-	kvmARMPreferredTarget = 0x8020aeaf
-	capabilityAddressSize = 165 // KVM_CAP_ARM_VM_IPA_SIZE
-
-	exitMMIO = 6
 )
 
 // Shadow page table entries.
@@ -82,28 +68,6 @@ func supportedFeatures(features uint64) uint64 {
 	return hostcpu.Features(features &^ (a64.IsaSVE | a64.IsaPAuth))
 }
 
-func checkHost(uint64) error { return nil }
-
-// machineType is the size of the VM's physical addresses, which are those
-// up to end.
-func (v *vm) machineType(end uint64) (uintptr, error) {
-	const smallest, usual = 32, 40
-	size := uintptr(max(smallest, bits.Len64(end-1)))
-	if size <= usual {
-		// Hosts know the default without the capability.
-		if limit, err := ioctl(v.system, kvmCheckExtension, capabilityAddressSize); err != nil || limit == 0 || limit >= usual {
-			return 0, nil
-		} else if size <= limit {
-			return limit, nil
-		}
-	} else if limit, err := ioctl(v.system, kvmCheckExtension, capabilityAddressSize); err == nil && size <= limit {
-		return size, nil
-	}
-	return 0, fmt.Errorf("%w: the guest's memory takes addresses of %d bits", accel.ErrUnavailable, size)
-}
-
-func (v *vm) setup() error { return nil }
-
 type archState struct{}
 
 type monitorState struct {
@@ -155,70 +119,45 @@ const (
 	reasonBroken    = 2 // the monitor itself faulted
 )
 
+// A systemSetting is a register of EL1 that the monitor and user code run
+// with, by its encoding in MRS.
+type systemSetting struct{ register, value uint64 }
+
 func systemRegister(op0, op1, crn, crm, op2 uint64) uint64 {
-	return 0x6030_0000_0013_0000 | op0<<14 | op1<<11 | crn<<7 | crm<<3 | op2
+	return op0<<14 | op1<<11 | crn<<7 | crm<<3 | op2
 }
 
-func coreRegister(offset uint64) uint64 { return 0x6030_0000_0010_0000 | offset/4 }
-
-func (c *vcpu) setup() error {
-	var target struct {
-		target   uint32
-		features [7]uint32
-	}
-	if _, err := ioctl(c.vm.fd, kvmARMPreferredTarget, uintptr(unsafe.Pointer(&target))); err != nil {
-		return fmt.Errorf("find the CPU's type: %w", err)
-	}
-	if _, err := ioctl(c.fd, kvmARMVCPUInit, uintptr(unsafe.Pointer(&target))); err != nil {
-		return fmt.Errorf("initialize the CPU: %w", err)
-	}
-	granules := struct {
-		id      uint64
-		address uintptr
-	}{systemRegister(3, 0, 0, 7, 0), uintptr(unsafe.Pointer(&c.state.scale))} // ID_AA64MMFR0_EL1
-	if _, err := ioctl(c.fd, kvmGetOneReg, uintptr(unsafe.Pointer(&granules))); err != nil {
-		return fmt.Errorf("read the CPU's features: %w", err)
-	}
-	if c.state.scale>>28&15 == 15 {
-		return fmt.Errorf("%w: the CPU has no 4 KiB pages", accel.ErrUnavailable)
-	}
+func (c *vcpu) systemSettings() []systemSetting {
 	const (
 		// Translation, the caches, and what Linux lets user code do: DC ZVA,
-		// WFE, and reads of the cache type and maintenance by address.
+		// WFE, and maintenance of the caches by address. Reads of the cache
+		// type trap, for the translators' (accel.Switcher).
 		// Unaligned accesses and stack pointers are fine.
-		sctlr = 0x30d00800 | 1<<0 | 1<<2 | 1<<12 | 1<<14 | 1<<15 | 1<<18 | 1<<26
+		sctlr = 0x30d00800 | 1<<0 | 1<<2 | 1<<12 | 1<<14 | 1<<18 | 1<<26
 		// 48-bit addresses in 4 KiB pages, walked as normal memory. The top
 		// byte of a user address is the program's.
 		walk = 16 | 1<<8 | 1<<10 | 3<<12
 		tcr  = walk | walk<<16 | 2<<30 | 5<<32 | 1<<37
 	)
-	for _, register := range []struct{ id, value uint64 }{
-		{systemRegister(3, 0, 10, 2, 0), 0x00ff},                            // MAIR_EL1: normal memory, device
-		{systemRegister(3, 0, 2, 0, 2), tcr},                                // TCR_EL1
-		{systemRegister(3, 0, 2, 0, 0), c.rootOf(0)},                        // TTBR0_EL1
-		{systemRegister(3, 0, 2, 0, 1), monitorBase + rootPage*pageSize},    // TTBR1_EL1
-		{systemRegister(3, 0, 12, 0, 0), monitorVA + codePage*pageSize},     // VBAR_EL1
-		{systemRegister(3, 0, 1, 0, 2), 3 << 20},                            // CPACR_EL1: FP, no SVE
-		{systemRegister(3, 0, 14, 1, 0), 0},                                 // CNTKCTL_EL1: no counter
-		{systemRegister(3, 0, 1, 0, 0), sctlr},                              // SCTLR_EL1
-		{coreRegister(31*8 + 3*8), monitorVA + statePage*pageSize},          // SP_EL1
-		{coreRegister(32 * 8), monitorVA + codePage*pageSize + enterOffset}, // PC
-		{coreRegister(33 * 8), 0x3c5},                                       // PSTATE: EL1 on SP_EL1, all masked
-	} {
-		argument := struct {
-			id      uint64
-			address uintptr
-		}{register.id, uintptr(unsafe.Pointer(&register.value))}
-		if _, err := ioctl(c.fd, kvmSetOneReg, uintptr(unsafe.Pointer(&argument))); err != nil {
-			return fmt.Errorf("set register %#x: %w", register.id, err)
-		}
+	return []systemSetting{
+		{systemRegister(3, 0, 10, 2, 0), 0x00ff},                         // MAIR_EL1: normal memory, device
+		{systemRegister(3, 0, 2, 0, 2), tcr},                             // TCR_EL1
+		{systemRegister(3, 0, 2, 0, 0), c.rootOf(0)},                     // TTBR0_EL1
+		{systemRegister(3, 0, 2, 0, 1), monitorBase + rootPage*pageSize}, // TTBR1_EL1
+		{systemRegister(3, 0, 12, 0, 0), monitorVA + codePage*pageSize},  // VBAR_EL1
+		{systemRegister(3, 0, 1, 0, 2), 3 << 20},                         // CPACR_EL1: FP, no SVE
+		{systemRegister(3, 0, 14, 1, 0), 0},                              // CNTKCTL_EL1: no counter
+		{systemRegister(3, 0, 1, 0, 0), sctlr},                           // SCTLR_EL1
 	}
-	c.state.scale = scaleOf(counterFrequency())
-	c.newCode = true
-	return nil
 }
 
-const enterOffset = 0x800 // of the monitor's code
+// What the CPU has besides when it first enters the monitor.
+const (
+	enterOffset  = 0x800 // of the monitor's code
+	monitorEnter = monitorVA + codePage*pageSize + enterOffset
+	monitorStack = monitorVA + statePage*pageSize // SP_EL1
+	monitorFlags = 0x3c5                          // PSTATE: EL1 on SP_EL1, all masked
+)
 
 // Each space has its number, plus one, as its ASID.
 func (c *vcpu) rootOf(slot int) uint64 {
@@ -263,10 +202,6 @@ func (c *vcpu) prepare(slot int) {
 
 func (c *vcpu) resume() { c.state.vectors = 0 }
 
-func (c *vcpu) left() bool {
-	return c.run.exitReason == exitMMIO && c.run.exit[0] == doorbell && c.state.reason != reasonBroken
-}
-
 // decode says why the monitor left user code.
 func (c *vcpu) decode() accel.Exit {
 	s := c.state
@@ -304,41 +239,9 @@ func (c *vcpu) decode() accel.Exit {
 // untag drops the byte of a user address that TCR_EL1.TBI0 ignores.
 func untag(address uint64) uint64 { return address & uint64(int64(address<<8)>>8) }
 
-// An interruption brings the VM an interrupt, which the monitor takes.
-type interruption struct{ raised bool }
+// CanSwitch implements accel.Switcher.
+func (v *vm) CanSwitch() bool { return zeroBlock() == 4 } // 4<<4 bytes, and allowed
 
-func (i *interruption) line(c *vcpu, level uint32) error {
-	line := struct{ irq, level uint32 }{0, level} // the IRQ pin of CPU 0
-	if _, err := ioctl(c.vm.fd, kvmIRQLine, uintptr(unsafe.Pointer(&line))); err != nil {
-		return fmt.Errorf("interrupt: %w", err)
-	}
-	i.raised = level != 0
-	return nil
-}
-
-// raise needs no care for the monitor, which has interrupts masked.
-func (i *interruption) raise(c *vcpu) error {
-	if i.raised {
-		return nil
-	}
-	return i.line(c, 1)
-}
-
-func (i *interruption) lower(c *vcpu) error {
-	if !i.raised {
-		return nil
-	}
-	return i.line(c, 0)
-}
-
-// cleanCode writes a page back to where instruction fetches see it, unless
-// they see the data cache (CTR_EL0.IDC).
-func cleanCode(page []byte) {
-	if ctr := cacheType(); ctr>>28&1 == 0 {
-		cleanData(unsafe.Pointer(&page[0]), uintptr(len(page)), 4<<(ctr>>16&15))
-	}
-}
-
-func cacheType() uint64
+func zeroBlock() uint64
 func cleanData(at unsafe.Pointer, size, line uintptr)
 func counterFrequency() uint64

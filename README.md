@@ -71,7 +71,7 @@ hello from Linux 7.4.0+ aarch64
 | `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 128 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory, on Linux in huge pages of 2 MiB where the system has them free (which makes a guest that fills its memory a fifth faster), and those that it frees go back to the host within seconds. When the host's own memory runs short, it takes back what else the guest can spare, mostly its page cache, and the guest takes memory again as it needs it: below a tenth of the system's memory free on Linux, counting the limit of the process's cgroup and the page cache that the system can drop, the system's warning on macOS, and below a tenth of physical memory on Windows. The kernel touches about 1.6 % of them when it boots, for its record of every page: 2 GiB and a second for a guest of 128 GiB. |
 | `Monitor` | Optional. A `*Monitor` (its zero value is ready) through which `MemoryStats(ctx)` asks the running guest's kernel how it uses its memory: total, free and available memory, the page cache, page faults, OOM kills and allocation stalls, as its balloon driver reports them. It answers in a few milliseconds, and serves the next guest once this one ended. |
 | `CPUs` | Number of virtual CPUs, from 1 to 16. Zero selects one. Each CPU runs on a host thread. See [limitations](#limitations) for memory ordering and cases where CPUs take turns. |
-| `Accelerator` | Optional [execution backend](accel). The default (`nil`) uses Roomette's translators and interpreters. Direct execution currently requires one virtual CPU. |
+| `Accelerator` | Optional [execution backend](accel). The default (`nil`) uses Roomette's translators and interpreters, unless a [build tag](#optional-direct-execution) selects a backend. Direct execution currently requires one virtual CPU. |
 
 There are three places to hook into the boot:
 
@@ -81,9 +81,20 @@ There are three places to hook into the boot:
 
 ### Optional direct execution
 
-On a Linux host with KVM, and on [Capybara OS](https://github.com/adrianliechti/capybara), Linux applications built for the CPU running Roomette can execute directly on it. Set `cfg.Accelerator = auto.Open` from `github.com/adrianliechti/roomette/accel/auto` for the one that the host has. Code that computes gets faster, and system calls cost more with KVM: see [what it is good for](accel/README.md#what-it-is-good-for). Programs for the other architecture still use translation. The WebAssembly kernel handles system calls and page faults in both modes.
+On a Linux host with KVM, on a Mac with Apple silicon, and on [Capybara OS](https://github.com/adrianliechti/capybara), Linux applications built for the CPU running Roomette can execute directly on it. Set `cfg.Accelerator = auto.Open` from `github.com/adrianliechti/roomette/accel/auto` for the one that the host has. Code that computes gets faster, and system calls cost more with a hypervisor: see [what it is good for](accel/README.md#what-it-is-good-for). On ARM64 hosts with a hypervisor Roomette translates a program while it mostly calls Linux, and runs it directly while it computes. Programs for the other architecture still use translation. The WebAssembly kernel handles system calls and page faults in both modes.
 
-Roomette probes a backend only when a caller selects it. If it cannot start, `Run` returns an error. See the [experimental backend interface](accel/README.md) for the lifecycle, the memory and register layout, and how to add a backend.
+A build tag selects a backend without a change to the program, for every `Config` that leaves `Accelerator` unset:
+
+| Build | Runs on |
+| --- | --- |
+| `go build` | Every host, with the translators |
+| `go build -tags hvf` | macOS on Apple silicon, with Hypervisor.framework |
+| `go build -tags kvm` | Linux, with KVM |
+| `GOOS=linux go build -tags capybara` | Capybara OS, with its shadow page tables |
+
+A tag has no effect on other systems, so `-tags hvf,kvm` serves both. A program built with a tag for its system needs the backend and one virtual CPU: `Run` returns an error otherwise. macOS also needs the program [signed with an entitlement](accel/README.md#sign-a-program-for-macos).
+
+Roomette probes a backend only when a caller or a tag selects it. If it cannot start, `Run` returns an error. See the [experimental backend interface](accel/README.md) for the lifecycle, the memory and register layout, and how to add a backend.
 
 ## Examples
 
@@ -380,7 +391,7 @@ A disk is a standard virtio-blk device with a queue for each guest CPU. Each dis
 
 ```
 roomette            Run and its configuration; the disks (blk.go, overlay.go), the network (net.go, with dns.go, dhcp.go and forward.go), the balloon, entropy (rng.go)
-accel/              optional CPU execution interface, its backends for KVM and Capybara, and their choice (auto)
+accel/              optional CPU execution interface, its backends for KVM, macOS and Capybara, and their choice (auto)
 vsock/              the guest's AF_VSOCK sockets: the virtio-vsock device, listeners and streams
 virtiofs/           shares: the virtio-fs device, its FUSE server, and a directory of the host
 zdisk/              a disk image kept compressed on the host; cmd/zdisk compresses one
@@ -461,6 +472,7 @@ Both CPUs are checked against real hardware:
 | Variable | Effect |
 | --- | --- |
 | `ROOMETTE_NATIVE=0` | Run all guest user code in the Go interpreters. |
+| `ROOMETTE_SWITCH=0` | With an [accelerator](accel/README.md#programs-that-change-sides), run every program of the host's architecture directly, also one that is faster translated. |
 | `ROOMETTE_X64_NATIVE=0` | Interpret x86-64 code while still translating AArch64 code. |
 | `ROOMETTE_X64_LEVEL=v3`, `v4` | Offer x86-64 guests x86-64-v3, or x86-64-v4 as well, whatever the host has. Unset, they get x86-64-v4 where the host's processor has AVX-512 and x86-64-v3 elsewhere. `Run` fails for another value. |
 | `ROOMETTE_X64_ORDER=tso`, `scalar`, `relaxed`, `turns` | How x86-64 code on several CPUs of an ARM64 host orders its memory accesses. `tso`, the default, keeps x86-64's order. `scalar` keeps it for general registers and leaves the loads and stores of vector registers and of repeated MOVS and STOS without barriers, as FEX-Emu does by default: a program whose threads hand each other data through vectors may then see it out of order. `relaxed` orders only LOCK-prefixed instructions, XCHG and the fences, which breaks programs that release a lock with a plain store, and is there to measure. `turns` has a guest's CPUs take turns at x86-64 code on any host, which orders everything. `Run` fails for another value. |

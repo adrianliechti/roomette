@@ -302,6 +302,9 @@ func Run(parent context.Context, c Config) error {
 	if cpus > 1 && !smp {
 		return fmt.Errorf("roomette: %d CPUs: this kernel is for one", cpus)
 	}
+	if c.Accelerator == nil {
+		c.Accelerator = defaultAccelerator
+	}
 	if c.Accelerator != nil {
 		if err := checkAccelerator(cpus); err != nil {
 			return err
@@ -381,7 +384,13 @@ func Run(parent context.Context, c Config) error {
 	}
 	host.PreferHuge(reserved[:size])
 	mem := ram(reserved[:size])
-	bal.attach(mem, host.Reclaim)
+	release := host.Reclaim
+	if c.Accelerator != nil {
+		// A virtual machine of macOS keeps the pages that it was given:
+		// it would not see those that Reclaim puts in their place.
+		release = host.Discard
+	}
+	bal.attach(mem, release)
 	defer bal.detach()
 	go bal.watch(ctx)
 	m := &machine{mem: mem, disks: disks, boot: time.Now(), finished: make(chan error, 1)}

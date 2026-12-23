@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || darwin
 
 #include "textflag.h"
 
@@ -337,11 +337,6 @@ TEXT ·monitorCode(SB),NOSPLIT,$0-8
 	MOVD R0, ret+0(FP)
 	RET
 
-TEXT ·cacheType(SB),NOSPLIT,$0-8
-	MRS CTR_EL0, R0
-	MOVD R0, ret+0(FP)
-	RET
-
 TEXT ·cleanData(SB),NOSPLIT,$0-24
 	MOVD at+0(FP), R0
 	MOVD size+8(FP), R2
@@ -357,5 +352,10 @@ clean:
 
 TEXT ·counterFrequency(SB),NOSPLIT,$0-8
 	MRS CNTFRQ_EL0, R0
+	MOVD R0, ret+0(FP)
+	RET
+
+TEXT ·zeroBlock(SB),NOSPLIT,$0-8
+	MRS DCZID_EL0, R0
 	MOVD R0, ret+0(FP)
 	RET

@@ -286,6 +286,11 @@ func (c *CPU) EnableNative() {
 	}
 }
 
+// Translates reports whether programs with the features of the guest's CPU
+// (SetISA) are translated. Translated code takes all of SupportedISA for
+// granted: with fewer the interpreter runs everything.
+func (c *CPU) Translates() bool { return c.eng != nil && c.isa == SupportedISA }
+
 func (c *CPU) Close() {
 	if c.eng != nil {
 		c.eng.close()

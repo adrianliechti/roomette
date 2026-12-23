@@ -1,6 +1,6 @@
-//go:build linux
+//go:build linux || darwin
 
-package kvm
+package vmm
 
 import (
 	"encoding/binary"
@@ -31,6 +31,7 @@ var (
 		"HVC":     words(0xd4000002),
 		"WFI":     words(0xd503207f),
 		"ISAR0":   words(0xd5380600),
+		"CTR":     words(0xd53b0020),
 		"CNTPCT":  words(0xd53be020),
 		"CNTFRQ=": words(0xd51be000),
 		"SVE":     words(0x04bf5000), // RDVL X0, #0

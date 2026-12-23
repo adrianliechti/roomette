@@ -1,6 +1,6 @@
-//go:build linux && (amd64 || arm64)
+//go:build (linux && (amd64 || arm64)) || (darwin && arm64)
 
-package kvm
+package vmm
 
 import (
 	"encoding/binary"

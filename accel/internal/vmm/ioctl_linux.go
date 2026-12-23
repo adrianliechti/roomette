@@ -1,10 +1,9 @@
-//go:build linux && (amd64 || arm64)
+//go:build amd64 || arm64
 
-package kvm
+package vmm
 
 import (
 	"syscall"
-	"unsafe"
 )
 
 // From Linux's include/uapi/linux/kvm.h, for every architecture.
@@ -39,9 +38,3 @@ func ioctl(fd int, request, argument uintptr) (uintptr, error) {
 		}
 	}
 }
-
-func address(b []byte) uintptr { return uintptr(unsafe.Pointer(&b[0])) }
-
-// monitorCode is where the monitor is in the program. Its code does not
-// depend on its own address.
-func monitorCode() unsafe.Pointer

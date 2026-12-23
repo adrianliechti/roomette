@@ -1,6 +1,4 @@
-//go:build linux
-
-package kvm
+package vmm
 
 import (
 	"bytes"

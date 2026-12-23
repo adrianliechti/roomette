@@ -110,7 +110,9 @@ type Config struct {
 	CPUs int
 	// Accelerator optionally runs user code for the host's architecture
 	// directly. Other architectures still use Roomette's translators.
-	// The default is nil, with no host accelerator required or probed.
+	// The default is nil, with no host accelerator required or probed,
+	// unless the program is built with the tag hvf, kvm or capybara: nil
+	// then is that backend on the hosts that it is for.
 	// This experimental option currently requires one CPU. Run reports
 	// an error if the requested backend cannot start.
 	Accelerator accel.Backend

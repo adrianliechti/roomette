@@ -1,6 +1,4 @@
-//go:build linux
-
-package kvm
+package vmm
 
 import (
 	"errors"
@@ -74,6 +72,11 @@ func monitorPageEntry(address uint64, page int) uint64 {
 	return entry | noExec | writable
 }
 
+// CanSwitch implements accel.Switcher. CPUID is that of the translator, but
+// changes have not been tested on a processor yet: QEMU's lacks XSAVEC,
+// without which the translator leaves everything to the interpreter.
+func (v *vm) CanSwitch() bool { return false }
+
 func cleanCode([]byte) {} // instruction fetches see every store
 
 func supportedFeatures(features uint64) uint64 {
@@ -81,7 +84,7 @@ func supportedFeatures(features uint64) uint64 {
 	return hostcpu.Features(features &^ x64.V4ISA)
 }
 
-func checkHost(uint64) error {
+func checkHost() error {
 	if !cpu.X86.HasAVX || !cpu.X86.HasOSXSAVE {
 		return errors.New("the CPU has no AVX")
 	}

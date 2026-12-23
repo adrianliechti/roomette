@@ -36,7 +36,8 @@ type Config struct {
 	// Memory is the guest kernel's linear memory. Its address and size
 	// are stable until VM.Close returns. Only expose pages to user code
 	// with the permissions allowed by its current address space. Linux
-	// can release unused backing pages at any time.
+	// can release unused backing pages at any time, with madvise: the
+	// mapping itself is never replaced.
 	Memory []byte
 	// ClockNS reads the same monotonic nanosecond counter as Linux.
 	ClockNS func() uint64
@@ -52,6 +53,16 @@ type VM interface {
 	SupportedFeatures() uint64
 	NewVCPU(id int) (VCPU, error)
 	Close() error
+}
+
+// A Switcher is a VM whose programs Roomette may translate for a while and
+// then run directly again, whichever is faster for what they do. What a
+// program finds out about its CPU has to be the same both ways, as it may
+// keep it: on ARM64 a read of CTR_EL0 exits with InterpretOne, and DC ZVA
+// clears 64 bytes. Mapping an executable page has to clean the caches. The
+// programs of other VMs always run directly.
+type Switcher interface {
+	CanSwitch() bool
 }
 
 // A VCPU runs one virtual CPU. NewVCPU, Run, Flush and Close run on the

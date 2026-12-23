@@ -593,8 +593,7 @@ func (n *userCPU) runExclusive(f func()) {
 	s.exclusiveMu.Unlock()
 }
 
-// newUserCPU sets up the interpreters and translators. With direct
-// execution, only code for the other architecture needs a translator.
+// newUserCPU sets up the interpreters and translators.
 func newUserCPU(ram []byte, clock func() uint64, group *cpuGroup, direct bool) (*userCPU, error) {
 	n := &userCPU{
 		ram:               ram,
@@ -602,7 +601,7 @@ func newUserCPU(ram []byte, clock func() uint64, group *cpuGroup, direct bool) (
 		timed:             os.Getenv("ROOMETTE_NATIVE_STATS") != "",
 		started:           time.Now(),
 	}
-	if (!direct || hostIsAMD64) && os.Getenv("ROOMETTE_NATIVE") != "0" && nativeAvailable() {
+	if os.Getenv("ROOMETTE_NATIVE") != "0" && nativeAvailable() {
 		size := a64.CodeSize
 		if mib, err := strconv.Atoi(os.Getenv("ROOMETTE_NATIVE_CODE")); err == nil {
 			size = mib << 20
@@ -642,7 +641,8 @@ func newUserCPU(ram []byte, clock func() uint64, group *cpuGroup, direct bool) (
 	n.amd64.SetClock(clock)
 	if direct {
 		n.enableDirect()
-	} else if n.arm64JIT != nil {
+	}
+	if n.arm64JIT != nil {
 		n.amd64.EnableNative()
 		n.amd64.Timed(n.timed, os.Getenv("ROOMETTE_NATIVE_STATS") == "2")
 		// Each translator tracks writes to pages containing the other's
@@ -650,10 +650,14 @@ func newUserCPU(ram []byte, clock func() uint64, group *cpuGroup, direct bool) (
 		// AMD64 notifies ARM64 before writing and revokes write access
 		// when ARM64 wants to reuse the page as code.
 		n.arm64.SetForeign(n.amd64.Stored)
+		var said func([]byte, uint64)
+		if direct {
+			said = func([]byte, uint64) { n.direct.newCode = true }
+		}
 		n.arm64JIT.Watch(func(page []byte) bool {
 			n.amd64.Shut(page)
 			return true
-		}, nil, nil)
+		}, said, nil)
 		n.amd64.Watch(func(page []byte) bool {
 			n.arm64JIT.Stored(page)
 			return false

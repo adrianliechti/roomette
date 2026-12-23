@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/adrianliechti/roomette/accel"
 	"github.com/adrianliechti/roomette/internal/a64"
@@ -31,7 +32,8 @@ type directCPU struct {
 	ctx               context.Context
 	supportedFeatures uint64
 	ranDirect         bool   // since the translator last ran
-	recheck           func() // of the translator, or nil
+	recheck           func() // of the translators, or nil
+	switcher
 }
 
 func checkAccelerator(cpus int) error {
@@ -48,22 +50,16 @@ func checkAccelerator(cpus int) error {
 	return nil
 }
 
-// Only the foreign ISA needs a translator. Both interpreters remain
-// available for unsupported instructions, single steps and unusual frames.
+// enableDirect prepares both translators for programs that run without
+// their hearing of it: those of the other architecture always need one, and
+// those of the host's while they are faster translated (switcher).
 func (n *userCPU) enableDirect() {
-	d := &directCPU{}
-	n.direct = d
-	if hostIsAMD64 {
+	n.direct = &directCPU{recheck: func() {
 		if n.arm64JIT != nil {
-			d.recheck = n.arm64JIT.Recheck
+			n.arm64JIT.Recheck()
 		}
-	} else {
-		code := x64.NewCode(false)
-		n.amd64.ShareCode(code)
-		n.amd64.EnableNative()
-		n.arm64.SetForeign(n.amd64.Stored)
-		d.recheck = n.amd64.Recheck
-	}
+		n.amd64.Recheck()
+	}}
 }
 
 // open runs on the vCPU's locked thread after the kernel ABI check. The
@@ -97,6 +93,9 @@ func (d *directCPU) open(ctx context.Context, backend accel.Backend, m *machine,
 		return nil, errors.Join(fmt.Errorf("create vCPU %d: %w", id, err), vm.Close())
 	}
 	d.ctx, d.vcpu = ctx, vcpu
+	if s, ok := vm.(accel.Switcher); ok {
+		d.on = switching() && s.CanSwitch()
+	}
 	d.setOpen(true)
 	stop := context.AfterFunc(ctx, d.interrupt)
 	return func() error {
@@ -146,7 +145,7 @@ func (n *userCPU) runner(amd64 bool, fail func(error)) func(cpu, regs uint64) ui
 		}
 	}
 	return func(cpu, regs uint64) uint64 {
-		event, err := n.runDirect(cpu, regs)
+		event, err := n.runHostISA(cpu, regs, run)
 		if err != nil {
 			fail(err)
 		}
@@ -197,7 +196,14 @@ func (n *userCPU) runDirect(cpu, regs uint64) (uint64, error) {
 			return n.interpretHostISA(cpu, regs, entry.Budget), nil
 		}
 		n.arm64.ClearReservation()
+		var start time.Time
+		if d.on {
+			start = time.Now()
+		}
 		exit, err := d.vcpu.Run(entry)
+		if d.on && exit.Reason == accel.Syscall {
+			d.exited(time.Since(start))
+		}
 		if err != nil {
 			return 0, fmt.Errorf("run: %w", err)
 		}

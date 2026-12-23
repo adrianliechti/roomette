@@ -1,5 +1,3 @@
-//go:build linux
-
 #include "textflag.h"
 
 // The monitor runs in ring 0 of the VM, at monitorVA, copied from here. It
