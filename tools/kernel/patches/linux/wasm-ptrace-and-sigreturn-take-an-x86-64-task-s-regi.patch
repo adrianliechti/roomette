@@ -225,7 +225,23 @@ diff --git a/arch/wasm/kernel/x86_ptrace.c b/arch/wasm/kernel/x86_ptrace.c
 diff --git a/arch/wasm/kernel/x86_signal.c b/arch/wasm/kernel/x86_signal.c
 --- a/arch/wasm/kernel/x86_signal.c
 +++ b/arch/wasm/kernel/x86_signal.c
-@@ -77,8 +77,6 @@ static int restore_xstate_from_user(struct kw_x64_regs *r, const void __user *fp
+@@ -62,10 +62,11 @@ static int save_xstate_to_user(void __user *fp, const struct kw_x64_regs *r)
+  * As x86's check_xstate_in_sigframe() and what it restores then. A frame
+  * whose software-reserved bytes do not describe an XSAVE image has the
+  * FXSAVE image alone. One that does has FP_XSTATE_MAGIC2 after the image,
+- * which must be there to read, and a header that XRSTOR takes: of XCR0's
+- * features, in the standard format. A component that the frame's features
+- * or its XSTATE_BV leave out starts initial, x87's and SSE's too, and MXCSR
+- * has no reserved bit, as XRSTOR and FXRSTOR insist.
++ * which must be there to read, the components of its features that XCR0 has
++ * too, all of them, and a header that XRSTOR takes: of XCR0's features, in
++ * the standard format. A component that the frame's features or its
++ * XSTATE_BV leave out starts initial, x87's and SSE's too, and MXCSR has no
++ * reserved bit, as XRSTOR and FXRSTOR insist.
+  */
+ static int restore_xstate_from_user(struct kw_x64_regs *r, const void __user *fp)
+ {
+@@ -77,17 +78,17 @@ static int restore_xstate_from_user(struct kw_x64_regs *r, const void __user *fp
  	u8 *x;
  	int err;
  
@@ -234,7 +250,20 @@ diff --git a/arch/wasm/kernel/x86_signal.c b/arch/wasm/kernel/x86_signal.c
  	if (copy_from_user(&sw, &fp64->sw_reserved, sizeof(sw)))
  		return -EFAULT;
  	if (sw.magic1 == FP_XSTATE_MAGIC1 && sw.xstate_size >= 576 &&
-@@ -126,8 +124,12 @@ static int restore_xstate_from_user(struct kw_x64_regs *r, const void __user *fp
+-	    sw.xstate_size <= size && sw.xstate_size <= sw.extended_size) {
++	    sw.xstate_size <= size && sw.extended_size >= sw.xstate_size + sizeof(magic2)) {
+ 		if (get_user(magic2, (const u32 __user *)((const char __user *)fp + sw.xstate_size)))
+ 			return -EFAULT;
+ 		if (magic2 == FP_XSTATE_MAGIC2) {
+-			n = sw.xstate_size;
+ 			features = sw.xfeatures;
++			n = kw_xstate_size(features & r->xcr0);
++			if (sw.xstate_size < n)
++				return -EFAULT;
+ 		}
+ 	}
+ 
+@@ -126,8 +127,12 @@ static int restore_xstate_from_user(struct kw_x64_regs *r, const void __user *fp
  	return err;
  }
  
@@ -249,7 +278,7 @@ diff --git a/arch/wasm/kernel/x86_signal.c b/arch/wasm/kernel/x86_signal.c
  static void clear_signal_xstate(struct kw_x64_regs *r)
  {
  	r->mxcsr = 0x1f80;
-@@ -276,7 +278,9 @@ SYSCALL_DEFINE0(x86_rt_sigreturn)
+@@ -276,7 +281,9 @@ SYSCALL_DEFINE0(x86_rt_sigreturn)
  	regs->x86.ss = __USER_DS;
  	if (kw_reload_segment_caches(&regs->x86, 0x0f))
  		goto badframe;

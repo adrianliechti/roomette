@@ -12,7 +12,7 @@
 //	... --target=x86_64-linux-gnu -o spaces-amd64.elf spaces.c
 //
 // Its arguments, all optional, are the number of threads (4), of moves
-// (20000) and of forks (200):
+// (20000), of forks (200) and of blocks given back (20000):
 //
 //   - A page that moves: one thread puts a new page at one address again
 //     and again, each with a number one more than the one before, and then
@@ -21,6 +21,10 @@
 //   - Forks: threads store into a page while another forks. The child reads
 //     the page, lets others run for a while and reads it again: the parent's
 //     stores after the fork go to a copy, and the child's page stays.
+//   - Blocks of 2 MiB that go: one thread gives back their memory
+//     (MADV_DONTNEED), and the kernel their page tables with it, while the
+//     others store into pages of the same blocks. A thread reads from a page
+//     of its own what it stored there, or nothing.
 
 typedef unsigned long u64;
 
@@ -31,6 +35,7 @@ typedef unsigned long u64;
 #define SYS_sched_yield 124
 #define SYS_mmap 222
 #define SYS_mremap 216
+#define SYS_madvise 233
 #define SYS_clone 220
 #define SYS_wait4 260
 static long syscall6(long n, long a, long b, long c, long d, long e, long f) {
@@ -52,6 +57,7 @@ __asm__(".text\n.global start_thread\nstart_thread:\n"
 #define SYS_sched_yield 24
 #define SYS_mmap 9
 #define SYS_mremap 25
+#define SYS_madvise 28
 #define SYS_clone 56
 #define SYS_wait4 61
 static long syscall6(long n, long a, long b, long c, long d, long e, long f) {
@@ -188,6 +194,37 @@ static void fork(void *arg) {
 	__atomic_store_n(&forked, 1, __ATOMIC_RELEASE);
 }
 
+// The blocks that go, each what one page table maps. Every thread has every
+// sixteenth page.
+#define BLOCKS 0x400000000UL
+#define BLOCK (2UL << 20)
+static u64 drops = 20000;
+static int dropped;
+
+static void drop(void *arg) {
+	u64 me = (u64)arg;
+	if (me) {
+		for (u64 i = 1; !__atomic_load_n(&dropped, __ATOMIC_ACQUIRE); i++) {
+			volatile u64 *p = (volatile u64 *)(BLOCKS + i % 4 * BLOCK + (i * MAX + me) % 512 * 4096);
+			u64 mine = me << 56 | i;
+			*p = mine;
+			for (int k = 0; k < 4; k++) {
+				u64 got = *p;
+				if (got != mine && got != 0)
+					fail("a page of a block that went", got, mine);
+			}
+		}
+		return;
+	}
+	for (u64 i = 1; i <= drops; i++) {
+		if (syscall6(SYS_madvise, BLOCKS + i % 4 * BLOCK, BLOCK, 4, 0, 0, 0) != 0) // MADV_DONTNEED
+			fail("madvise", i, 0);
+		if (i % 32 == 0)
+			yield();
+	}
+	__atomic_store_n(&dropped, 1, __ATOMIC_RELEASE);
+}
+
 static u64 parse(const char *s) {
 	u64 v = 0;
 	while (*s >= '0' && *s <= '9')
@@ -204,12 +241,17 @@ void start(u64 *sp) {
 		moves = parse(argv[2]);
 	if (argc > 3)
 		forks = parse(argv[3]);
+	if (argc > 4)
+		drops = parse(argv[4]);
 	if (threads < 2 || threads > MAX)
 		fail("threads", (u64)threads, 4);
 	if (syscall6(SYS_mmap, AT, 4096, 3, 0x32, -1, 0) != (long)AT)
 		fail("mmap", 0, 0);
 	run(move);
 	run(fork);
+	if (syscall6(SYS_mmap, BLOCKS, 4 * BLOCK, 3, 0x32, -1, 0) != (long)BLOCKS)
+		fail("mmap", 0, 0);
+	run(drop);
 	print("spaces ok\n");
 	syscall6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
 }

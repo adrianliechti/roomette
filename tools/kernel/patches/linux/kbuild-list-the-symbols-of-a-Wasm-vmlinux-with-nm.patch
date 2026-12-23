@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Wed, 23 Dec 2026 09:10:57 +0000
+Subject: [PATCH] kbuild: list the symbols of a Wasm vmlinux with nm
+
+Linux 7.4 dropped scripts/mksysmap: scripts/kallsyms writes System.map now,
+from vmlinux itself, which it reads as an ELF file. A Wasm vmlinux is not
+one, and the link ended with "unrecognized ELF file". List its symbols with
+nm, as mksysmap did, without the absolute, undefined and weak ones.
+
+diff --git a/scripts/link-vmlinux.sh b/scripts/link-vmlinux.sh
+--- a/scripts/link-vmlinux.sh
++++ b/scripts/link-vmlinux.sh
+@@ -162,6 +162,11 @@ sysmap_and_kallsyms()
+ mksysmap()
+ {
+ 	info SYSMAP ${2}
++	# scripts/kallsyms reads ELF files, and a Wasm vmlinux is not one.
++	if is_enabled CONFIG_WASM; then
++		${NM} -n "${1}" | sed "/ [aNUw] /d" > "${2}"
++		return
++	fi
+ 	scripts/kallsyms --sysmap="${2}" "${1}"
+ }
+ 
