@@ -177,9 +177,10 @@ export class Store {
   }
 
   // stored is how long the file is, and free how much of it is blocks
-  // that the next writes use.
+  // that the next writes use. The file may end before count does: a new
+  // table block is in it only from the next flush on.
   info() {
-    return { format: "sparse", stored: this.count * BLOCK, free: (this.free.length + this.freed.length) * BLOCK };
+    return { format: "sparse", stored: this.file.getSize(), free: (this.free.length + this.freed.length) * BLOCK };
   }
 
   // grow gives the disk a capacity of size bytes, if that is more.

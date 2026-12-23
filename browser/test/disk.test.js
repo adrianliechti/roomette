@@ -113,6 +113,21 @@ test("blocks far apart take the space of themselves", () => {
   assert.ok(new Store(file.snapshot()).empty);
 });
 
+test("the size is the file's, also before a flush writes a new table", () => {
+  const file = new File();
+  const store = Store.create(file, 16 * 1024 * BLOCK);
+  store.write(new Uint8Array(BLOCK).fill(1), 0);
+  store.flush();
+  // The first block that the second table maps: the table has a place in
+  // the file, behind the block's, and is written by the flush.
+  store.write(new Uint8Array(BLOCK).fill(2), 1024 * BLOCK);
+  assert.equal(store.info().stored, (17 + 2 + 1) * BLOCK);
+  assert.equal(store.info().stored, file.getSize());
+  store.flush();
+  assert.equal(store.info().stored, (17 + 2 + 2) * BLOCK);
+  assert.equal(store.info().stored, file.getSize());
+});
+
 test("the file gives back what is discarded in its middle", () => {
   const file = new File();
   const store = Store.create(file, 1 << 30);

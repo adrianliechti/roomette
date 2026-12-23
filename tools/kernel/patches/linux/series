@@ -1,4 +1,5 @@
 NOMERGE-kbuild-Provide-Wasm-support-in-mk_elfconfig.patch
+kbuild-list-the-symbols-of-a-Wasm-vmlinux-with-nm.patch
 wasm-allow-building-with-stock-LLVM-no-WasmAsmParser.patch
 configs-the-kernel-s-configuration-in-a-Wasm-data-se.patch
 mm-add-VMALLOC_FLAT-a-vmalloc-that-returns-direct-ma.patch

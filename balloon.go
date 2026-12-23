@@ -169,10 +169,13 @@ type balloon struct {
 	pages []uint32
 	// +checklocks:mu
 	wake func()
-	// report is separate from the inflate and deflate chain. Its buffers
-	// belong to the worker until it closes reportDone.
+	// reports are the chains of the reports that the host works on, and
+	// reported what goes back to the driver for them. Their buffers belong
+	// to the worker until it closes reportDone.
 	// +checklocks:mu
-	report virtio.Chain
+	reports []virtio.Chain
+	// +checklocks:mu
+	reported []virtio.Used
 	// +checklocks:mu
 	reportDone <-chan struct{}
 	// target is how many pages the host asks for, and given how many the
@@ -262,7 +265,7 @@ func (b *balloon) Stop() {
 		<-b.reportDone
 		b.reportDone = nil
 	}
-	b.report = virtio.Chain{}
+	b.reports, b.reported = nil, nil
 	b.queues, b.wake, b.given = nil, nil, 0
 	clear(b.held)
 	b.holding, b.want = false, false
@@ -274,7 +277,7 @@ func (b *balloon) Stop() {
 	b.mu.Unlock()
 }
 
-// Serve returns a report that the host is done with, and the driver's
+// Serve returns the reports that the host is done with, and the driver's
 // buffer of statistics when the host wants new ones.
 func (b *balloon) Serve() {
 	b.mu.Lock()
@@ -288,10 +291,10 @@ func (b *balloon) Serve() {
 	select {
 	case <-b.reportDone:
 		q := b.queues[b.reportsQ]
-		q.Push(b.report.Head, 0)
+		q.PushAll(b.reported)
 		q.Interrupt()
 		b.reportDone = nil
-		b.nextReport(q)
+		b.takeReports(q)
 	default:
 	}
 }
@@ -336,7 +339,7 @@ func (b *balloon) Kick(i int) {
 	q := b.queues[i]
 	switch i {
 	case b.reportsQ:
-		b.nextReport(q)
+		b.takeReports(q)
 		return
 	case b.statsQ:
 		b.takeStats(q)
@@ -436,21 +439,43 @@ func (b *balloon) memoryStats(ctx context.Context) (MemoryStats, error) {
 	return b.stats, nil
 }
 
-// Release one report at a time off the guest CPU, so a slow host discard
-// lets the guest run. Only the CPU touches the ring. Serve returns the
-// buffers after the last discard and picks up any report already queued.
+// takeReports has the memory of every report that the driver sent released,
+// off the guest CPU, so a slow host discard lets the guest run. Only the CPU
+// touches the ring. Serve returns the buffers after the last discard and
+// takes the reports that came meanwhile.
+//
+// Since Linux 7.4 the driver sends each block of a report as a chain of its
+// own, up to 32 at once, and waits for all of them. They go back together:
+// each on its own would take a CPU of the guest out of idle once a block.
 //
 // +checklocks:b.mu
-func (b *balloon) nextReport(q *virtio.Queue) {
-	if b.reportDone != nil || !q.Pop(&b.report) {
+func (b *balloon) takeReports(q *virtio.Queue) {
+	if b.reportDone != nil {
+		return
+	}
+	b.reported = b.reported[:0]
+	// The driver has no more than its queue holds with the device.
+	for n := range balloonQueueSize {
+		if n == len(b.reports) {
+			b.reports = append(b.reports, virtio.Chain{})
+		}
+		c := &b.reports[n]
+		if !q.Pop(c) {
+			break
+		}
+		b.reported = append(b.reported, virtio.Used{Head: c.Head})
+	}
+	if len(b.reported) == 0 {
 		return
 	}
 	done := make(chan struct{})
 	b.reportDone = done
-	bufs, release, wake := b.report.In, b.release, b.wake
+	reports, release, wake := b.reports[:len(b.reported)], b.release, b.wake
 	go func() {
-		for _, free := range bufs {
-			release(free)
+		for _, c := range reports {
+			for _, free := range c.In {
+				release(free)
+			}
 		}
 		close(done)
 		wake()

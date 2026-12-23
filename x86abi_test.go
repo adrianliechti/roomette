@@ -24,7 +24,10 @@ import (
 //   - ptrace refuses a selector that the task cannot load with EIO and
 //     writes nothing then, struct user is 928 bytes, and NT_X86_XSTATE has
 //     a component that XSTATE_BV leaves out initial;
-//   - rt_sigreturn of a frame without FP state leaves the initial state;
+//   - rt_sigreturn of a frame without FP state leaves the initial state, of
+//     one with x87 and SSE alone the rest initial, and of one that is
+//     shorter than the features that it names kills the task, as since
+//     Linux 7.4;
 //   - a core dump's NT_PRSTATUS is x86-64's, 336 bytes.
 func TestAMD64ABI(t *testing.T) {
 	if testing.Short() {
@@ -37,7 +40,7 @@ func TestAMD64ABI(t *testing.T) {
 	files := map[string][]byte{"x86abi": elf, "init": []byte(`#!/bin/busybox sh
 B=/bin/busybox
 $B mount -t proc proc /proc
-for c in vsyscall vseccomp pipe2 fanotify restart regs fpstate xstate; do /x86abi $c; echo "$c exit=$?"; done
+for c in vsyscall vseccomp pipe2 fanotify restart regs fpstate frame xstate; do /x86abi $c; echo "$c exit=$?"; done
 $B mkdir -p /tmp
 echo /tmp/core > /proc/sys/kernel/core_pattern
 ulimit -c unlimited
@@ -85,6 +88,9 @@ exec $B poweroff -f
 		`peek off=928 ret=-5 v=-1`,
 		`poke dr7=0 dr4=-5 dr0=0 u912=-5`,
 		`fpstate xmm0=0 mxcsr=1f80`,
+		`frame compact ymm0=1111 ymm0=2222 ymm0=0 ymm0=0`,
+		`frame short signal=11`,
+		`frame noroom ymm0=1111 ymm0=2222 ymm0=0 ymm0=0`,
 		`getxstate ret=0\nsetxstate ret=0\nxstate xmm0=0 fcw=37f mxcsr=9f80`,
 		`crash exit=132`,
 		`core machine=62 prstatus=336 cursig=4 regs=1 orig_rax=-1 rip=1 cs=33 ss=2b fpvalid=1 prfpreg=512`,

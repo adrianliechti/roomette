@@ -359,14 +359,15 @@ func litmusLines(out string) string {
 // Programs whose mappings change while their threads run on other CPUs,
 // four at once on the guest's CPUs (testdata/spaces.c): no CPU goes on with
 // what it knew of an address space that changed, also not one that left
-// the address space for another and took it up again (kw_switch_pgd).
+// the address space for another and took it up again (kw_switch_pgd), nor
+// with a page table that the kernel freed (CONFIG_PT_RECLAIM).
 func TestGuestAddressSpaces(t *testing.T) {
 	if testing.Short() {
 		t.Skip("guest boot")
 	}
-	args := "4 20000 200" // threads, moves of a page, forks
+	args := "4 20000 200 20000" // threads, moves of a page, forks, blocks given back
 	if raceEnabled || testAccelerator != nil {
-		args = "4 2000 20"
+		args = "4 2000 20 2000"
 	}
 	files := map[string][]byte{"init": []byte(`#!/bin/busybox sh
 for p in arm64 amd64 arm64 amd64; do (/spaces-$p ` + args + ` || echo "FAILED $p: $?") & done

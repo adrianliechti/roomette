@@ -210,7 +210,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/panic.h            |   15 +
  arch/wasm/include/asm/park.h             |   77 ++
  arch/wasm/include/asm/pgalloc.h          |   42 +
- arch/wasm/include/asm/pgtable.h          |  535 ++++++++++
+ arch/wasm/include/asm/pgtable.h          |  526 ++++++++++
  arch/wasm/include/asm/processor.h        |  113 +++
  arch/wasm/include/asm/ptrace.h           |   77 ++
  arch/wasm/include/asm/random.h           |    8 +
@@ -258,7 +258,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/park.c                  | 1158 ++++++++++++++++++++++
  arch/wasm/kernel/process.c               |  500 ++++++++++
  arch/wasm/kernel/prof.c                  |  314 ++++++
- arch/wasm/kernel/ptrace.c                |  342 +++++++
+ arch/wasm/kernel/ptrace.c                |  343 +++++++
  arch/wasm/kernel/random.c                |   19 +
  arch/wasm/kernel/reboot.c                |   46 +
  arch/wasm/kernel/setup.c                 |   70 ++
@@ -284,7 +284,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10679 insertions(+)
+ 106 files changed, 10671 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -2213,7 +2213,7 @@ diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/pgtable.h
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,526 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_PGTABLE_H
@@ -2734,15 +2734,6 @@ new file mode 100644
 +{
 +	return __pte(pte_val(pte) & ~_PAGE_SWP_EXCLUSIVE);
 +}
-+
-+#define pte_ERROR(e) \
-+	pr_err("%s:%d: bad pte %016lx.\n", __FILE__, __LINE__, pte_val(e))
-+#define pmd_ERROR(e) \
-+	pr_err("%s:%d: bad pmd %016lx.\n", __FILE__, __LINE__, pmd_val(e))
-+#define pud_ERROR(e) \
-+	pr_err("%s:%d: bad pud %016lx.\n", __FILE__, __LINE__, pud_val(e))
-+#define pgd_ERROR(e) \
-+	pr_err("%s:%d: bad pgd %016lx.\n", __FILE__, __LINE__, pgd_val(e))
 +
 +#define kern_addr_valid(addr)	(1)
 +
@@ -8159,7 +8150,7 @@ diff --git a/arch/wasm/kernel/ptrace.c b/arch/wasm/kernel/ptrace.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/ptrace.c
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,343 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ptrace and core dump register sets in arm64's layouts (based on
@@ -8212,7 +8203,8 @@ new file mode 100644
 +
 +	if (syscall_get_nr(target, regs) == NO_SYSCALL)
 +		return;
-+	if (WARN_ON_ONCE(!info))
++	/* A group-stop of a tracee that was not seized has none. */
++	if (!info)
 +		return;
 +	if ((info->si_code & ~0x80) == SIGTRAP &&
 +	    target->ptrace_message == PTRACE_EVENTMSG_SYSCALL_EXIT)

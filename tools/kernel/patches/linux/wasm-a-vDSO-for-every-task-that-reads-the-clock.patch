@@ -148,25 +148,6 @@ new file mode 100644
 +#endif /* !__ASSEMBLER__ */
 +
 +#endif /* _ASM_WASM_VDSO_PROCESSOR_H */
-diff --git a/arch/wasm/include/asm/vdso/vsyscall.h b/arch/wasm/include/asm/vdso/vsyscall.h
-new file mode 100644
---- /dev/null
-+++ b/arch/wasm/include/asm/vdso/vsyscall.h
-@@ -0,0 +1,14 @@
-+/* SPDX-License-Identifier: GPL-2.0-only */
-+#ifndef _ASM_WASM_VDSO_VSYSCALL_H
-+#define _ASM_WASM_VDSO_VSYSCALL_H
-+
-+#ifndef __ASSEMBLER__
-+
-+#include <vdso/datapage.h>
-+
-+/* The generic update_vsyscall() as it is: the vDSOs read its data. */
-+#include <asm-generic/vdso/vsyscall.h>
-+
-+#endif /* !__ASSEMBLER__ */
-+
-+#endif /* _ASM_WASM_VDSO_VSYSCALL_H */
 diff --git a/arch/wasm/kernel/signal.c b/arch/wasm/kernel/signal.c
 --- a/arch/wasm/kernel/signal.c
 +++ b/arch/wasm/kernel/signal.c

@@ -8,6 +8,7 @@
 //	x86abi restart     syscall restart, also after a tracer moved rip
 //	x86abi regs        ptrace's writes of the registers and struct user
 //	x86abi fpstate     rt_sigreturn of a frame without FP state
+//	x86abi frame       rt_sigreturn of frames whose XSAVE image a handler changed
 //	x86abi xstate      ptrace's write of NT_X86_XSTATE and its XSTATE_BV
 //	x86abi crash       dies of SIGILL with known registers, for a core dump
 //	x86abi core FILE   the x86-64 core dump's NT_PRSTATUS
@@ -580,6 +581,63 @@ static void fpstate(void) {
 	out("\n");
 }
 
+// ---- the XSAVE image of a signal frame ----
+
+// What a handler makes of its frame's image, which begins with x87 and SSE
+// (512 bytes) and a header (64), and has AVX and more behind them. The
+// bytes from 464 say what the frame has: the magic number, the size with
+// the second magic number behind the image, the features, and the size.
+enum {
+	FRAME_COMPACT,	// x87 and SSE alone, as a frame may be: the rest is initial
+	FRAME_SHORT,	// AVX too, but no more bytes than for x87 and SSE
+	FRAME_NOROOM,	// no room for the second magic number: x87 and SSE alone
+};
+static volatile int frame_kind;
+
+static void on_usr1_frame(int sig, struct ksiginfo *si, void *uc) {
+	u8 *fp = (u8 *)UC_FPSTATE(uc);
+	u32 *extended = (u32 *)(fp + 468), *size = (u32 *)(fp + 480);
+	u64 *features = (u64 *)(fp + 472);
+
+	*size = 576;
+	*extended = 576 + (frame_kind == FRAME_NOROOM ? 0 : 4);
+	*features = frame_kind == FRAME_SHORT ? 7 : 3;
+	*(u32 *)(fp + 576) = 0x46505845; // FP_XSTATE_MAGIC2
+	__asm__ volatile("vzeroall" : : : "xmm0");
+}
+
+static void frame(void) {
+	static const char *const names[] = {"compact", "short", "noroom"};
+	for (int kind = FRAME_COMPACT; kind <= FRAME_NOROOM; kind++) {
+		long pid = sys0(SYS_fork);
+		if (pid == 0) {
+			u64 ymm[4] = {0x1111, 0x2222, 0x3333, 0x4444};
+			handle(SIGUSR1, on_usr1_frame, 0);
+			frame_kind = kind;
+			__asm__ volatile("vmovdqu %0, %%ymm0\n"
+					 "mov $62, %%eax\n"
+					 "syscall\n"
+					 "vmovdqu %%ymm0, %0\n"
+					 : "+m"(ymm)
+					 : "D"(sys0(SYS_getpid)), "S"((long)SIGUSR1)
+					 : "rax", "rcx", "r11", "xmm0", "memory");
+			out("frame ");
+			out(names[kind]);
+			for (int i = 0; i < 4; i++)
+				kx("ymm0", ymm[i]);
+			out("\n");
+			leave(0);
+		}
+		int status = waitstatus(pid);
+		if (status) {
+			out("frame ");
+			out(names[kind]);
+			kv("signal", status & 0x7f);
+			out("\n");
+		}
+	}
+}
+
 // ---- NT_X86_XSTATE ----
 
 static void xstate_child(void) {
@@ -731,6 +789,8 @@ void start(long *sp) {
 		regs();
 	else if (streq(cmd, "fpstate"))
 		fpstate();
+	else if (streq(cmd, "frame"))
+		frame();
 	else if (streq(cmd, "xstate"))
 		xstate();
 	else if (streq(cmd, "crash"))
