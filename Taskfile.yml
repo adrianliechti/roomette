@@ -14,6 +14,13 @@ tasks:
       - python3 tools/cpu/generate.py --min-coverage 90
       - go test -count=1 -run 'TestCPUConformance|TestAMD64Guest' -v .
 
+  hvf:test:
+    desc: Test the backend for macOS's hypervisor and boot guests with it, signed for that
+    dir: '{{.TASKFILE_DIR}}'
+    cmds:
+      - go test -count=1 -exec "$PWD/tools/hvf/exec.sh" ./accel/internal/vmm
+      - go test -count=1 -exec "$PWD/tools/hvf/exec.sh" -run 'TestGuestHypervisor' .
+
   browser:dist:
     desc: Write the browser example and the SDK for web pages, with the kernel and the guest CPU, to a directory (dist/browser, or the argument)
     dir: '{{.TASKFILE_DIR}}'

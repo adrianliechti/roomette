@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"github.com/adrianliechti/roomette/internal/hostcerts"
 )
 
 // HostCertificates returns the certificates that the host trusts to issue
@@ -26,7 +28,7 @@ import (
 //
 // Expired certificates are left out, and each certificate is there once.
 func HostCertificates() ([]*x509.Certificate, error) {
-	certs, err := hostCertificates()
+	certs, err := hostcerts.System()
 	if err != nil {
 		return nil, fmt.Errorf("the host's certificates: %w", err)
 	}
@@ -54,26 +56,6 @@ func distinct(certs []*x509.Certificate) []*x509.Certificate {
 		out[i] = k.cert
 	}
 	return out
-}
-
-// parseCertificates is the certificates of PEM data, skipping blocks of
-// other types and certificates that crypto/x509 cannot parse: a store of the
-// host may hold either.
-func parseCertificates(data []byte) []*x509.Certificate {
-	var certs []*x509.Certificate
-	for {
-		var block *pem.Block
-		block, data = pem.Decode(data)
-		if block == nil {
-			return certs
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		if c, err := x509.ParseCertificate(block.Bytes); err == nil {
-			certs = append(certs, c)
-		}
-	}
 }
 
 // certificateFiles are Config.Certificates as files of the initramfs, one

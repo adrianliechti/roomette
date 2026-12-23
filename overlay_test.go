@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/adrianliechti/roomette/internal/hostfile"
 )
 
 // testImage is an image of n bytes that are not zero, and its ID.
@@ -528,7 +530,7 @@ func BenchmarkOverlay(b *testing.B) {
 							b.Fatal(err)
 						}
 						if bench.written {
-							if err := writeZeros(f, 0, size); err != nil {
+							if err := hostfile.WriteZeros(f, 0, size); err != nil {
 								b.Fatal(err)
 							}
 						}
@@ -538,8 +540,8 @@ func BenchmarkOverlay(b *testing.B) {
 							b.Fatal(err)
 						}
 						if bench.written {
-							for at := int64(0); at < size; at += int64(len(zeros)) {
-								if err := o.writev([][]byte{zeros[:]}, at); err != nil {
+							for at := int64(0); at < size; at += int64(len(hostfile.Zeros)) {
+								if err := o.writev([][]byte{hostfile.Zeros[:]}, at); err != nil {
 									b.Fatal(err)
 								}
 							}
@@ -563,9 +565,9 @@ func BenchmarkOverlay(b *testing.B) {
 					var err error
 					switch {
 					case plain && bench.write:
-						err = writev(f, [][]byte{p}, at)
+						err = hostfile.Writev(f, [][]byte{p}, at)
 					case plain:
-						err = readv(f, [][]byte{p}, at)
+						err = hostfile.Readv(f, [][]byte{p}, at)
 					case bench.write:
 						err = o.writev([][]byte{p}, at)
 					default:

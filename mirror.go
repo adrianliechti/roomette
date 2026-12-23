@@ -10,7 +10,7 @@ import (
 // mirrorTier runs guest code the way the browser host does
 // (internal/guest): on the interpreters, with a copy of the kernel's memory
 // that a mirror keeps, fetched a page at a time and written back after each
-// call. ROOMETTE_MIRROR=1 selects it, to test that path on a native host.
+// call. ROOMETTE_DEBUG=interpret=mirror selects it, to test that path on a native host.
 type mirrorTier struct {
 	mem, copy []byte
 	mirror    *mmu.Mirror

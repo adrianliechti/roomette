@@ -25,6 +25,8 @@ import (
 	"github.com/adrianliechti/roomette/accel"
 	"github.com/adrianliechti/roomette/internal/host"
 	"github.com/adrianliechti/roomette/internal/kernel"
+	"github.com/adrianliechti/roomette/internal/settings"
+	"github.com/adrianliechti/roomette/internal/strace"
 	"github.com/adrianliechti/roomette/internal/x64"
 	"github.com/adrianliechti/roomette/vsock"
 )
@@ -263,7 +265,7 @@ func (v *vcpu) switchTo(t *kernel.Task, a []uint64) {
 // The kernel is a WebAssembly module. Run compiles it to the host's machine
 // code (internal/kernel) and serves what it imports: the devices, the clock
 // and the switch between Linux tasks.
-func Run(parent context.Context, c Config) error {
+func Run(parent context.Context, c Config) (failed error) {
 	size := c.Memory
 	if size == 0 {
 		size = DefaultMemory
@@ -271,13 +273,8 @@ func Run(parent context.Context, c Config) error {
 	if size < MinMemory || size > MaxMemory || size%(64<<10) != 0 {
 		return fmt.Errorf("roomette: memory of %d bytes: it must be a multiple of 64 KiB from %d MiB to %d GiB", size, MinMemory>>20, MaxMemory>>30)
 	}
-	if err := x64.CheckLevel(); err != nil {
-		return fmt.Errorf("roomette: %w", err)
-	}
-	if err := x64.CheckOrder(); err != nil {
-		return fmt.Errorf("roomette: %w", err)
-	}
-	if err := x64.CheckFlags(); err != nil {
+	set, err := settings.Read()
+	if err != nil {
 		return fmt.Errorf("roomette: %w", err)
 	}
 	ctx, cancel := context.WithCancel(parent)
@@ -301,11 +298,6 @@ func Run(parent context.Context, c Config) error {
 	}
 	if cpus > 1 && !smp {
 		return fmt.Errorf("roomette: %d CPUs: this kernel is for one", cpus)
-	}
-	if c.Accelerator != nil {
-		if err := checkAccelerator(cpus); err != nil {
-			return err
-		}
 	}
 	if !slices.ContainsFunc(mod.Imports, func(i kernel.Import) bool {
 		return i.Module == "roomette" && i.Name == "cpu_run" && i.Kind == kernel.KindFunc
@@ -381,11 +373,26 @@ func Run(parent context.Context, c Config) error {
 	}
 	host.PreferHuge(reserved[:size])
 	mem := ram(reserved[:size])
-	bal.attach(mem, host.Reclaim)
+	m := &machine{mem: mem, disks: disks, boot: time.Now(), finished: make(chan error, 1)}
+	vm, err := openVM(ctx, c.Accelerator, set, cpus, m)
+	if err != nil {
+		return err
+	}
+	release := host.Reclaim
+	if vm != nil {
+		defer func() {
+			if err := vm.Close(); err != nil {
+				failed = errors.Join(failed, fmt.Errorf("roomette: close accelerator: %w", err))
+			}
+		}()
+		// A virtual machine of macOS keeps the pages that it was given:
+		// it would not see those that Reclaim puts in their place.
+		release = host.Discard
+	}
+	bal.attach(mem, release)
 	defer bal.detach()
 	go bal.watch(ctx)
-	m := &machine{mem: mem, disks: disks, boot: time.Now(), finished: make(chan error, 1)}
-	trace, err := newTracer(mem)
+	trace, err := strace.New(set.Strace, mem)
 	if err != nil {
 		return err
 	}
@@ -427,13 +434,13 @@ func Run(parent context.Context, c Config) error {
 	w := &wasi{mem: mem, console: cons.out, args: []string{"vmlinux", cmdline},
 		initrd: append(bytes.Clone(initrd), initArchive(initFiles)...), open: map[uint32]int{}, next: 4}
 
-	// ROOMETTE_NATIVE_STATS also says how long the kernel's calls of the
+	// The setting stats also says how long the kernel's calls of the
 	// host took, by name: the idle loop is poll_oneoff, a device's requests
 	// served where they are sent wasm_mmio_write. The lines of
 	// the disks time every request, wherever it was served.
 	var spent map[string]*hostTime
 	var counted sync.Mutex
-	if os.Getenv("ROOMETTE_NATIVE_STATS") != "" {
+	if set.Stats != 0 {
 		spent = map[string]*hostTime{}
 		for _, d := range m.disks {
 			d.stats = new([4]hostTime)
@@ -500,7 +507,7 @@ func Run(parent context.Context, c Config) error {
 	}
 	// Linux runs on all CPUs concurrently. The translators coordinate
 	// access to code pages through cpuGroup. Interpreter-only and race
-	// builds serialize user execution. ROOMETTE_X64_ORDER=turns serializes
+	// builds serialize user execution. The setting x64order=turns serializes
 	// just AMD64 tasks. Otherwise x64.Ordering enforces the guest's
 	// memory model. Interrupts can wake a CPU waiting for its turn.
 	var (
@@ -527,16 +534,35 @@ func Run(parent context.Context, c Config) error {
 		go debug.FreeOSMemory()
 	})
 	// Link the compiled kernel directly to translated blocks when possible.
-	// Go must see every entry for tracing, profiling, serial execution and
-	// switching between translated and accelerated programs.
+	// Go must see every entry for tracing, profiling and serial execution.
+	// Beside an accelerator the links come and go (switcher).
 	var linkMu sync.Mutex
 	linksDisabled := false // under linkMu: the context is done
 	var linkedCPUs []*vcpu // under linkMu
 	linkTranslators := func(v *vcpu) {
-		if v.user.direct != nil || trace != nil || spent != nil || mt != nil || serial {
+		if trace != nil || spent != nil || mt != nil || serial {
 			return
 		}
 		user, inst := v.user, v.inst
+		if d := user.direct; d != nil {
+			d.setLinks = func(on bool) {
+				linkMu.Lock()
+				defer linkMu.Unlock()
+				var a64Code, a64Data, x64Code, x64Data uintptr
+				if on && !linksDisabled {
+					if user.arm64JIT != nil && user.canTranslateARM64 {
+						a64Code, a64Data = user.arm64JIT.Native()
+					}
+					x64Code, x64Data = user.amd64.Native()
+				}
+				inst.SetNative("roomette", "cpu_run", a64Code, a64Data)
+				inst.SetNative("roomette", "cpu_x64_run", x64Code, x64Data)
+			}
+			linkMu.Lock()
+			linkedCPUs = append(linkedCPUs, v)
+			linkMu.Unlock()
+			return
+		}
 		user.linkARM64 = func(on bool) {
 			linkMu.Lock()
 			defer linkMu.Unlock()
@@ -572,13 +598,17 @@ func Run(parent context.Context, c Config) error {
 		cpus := slices.Clone(linkedCPUs)
 		linkMu.Unlock()
 		for _, v := range cpus {
+			if d := v.user.direct; d != nil {
+				d.setLinks(false)
+				continue
+			}
 			v.user.linkARM64(false)
 			v.inst.SetNative("roomette", "cpu_x64_run", 0, 0)
 		}
 	})
 	defer stopLinking()
 	newCPU := func(id int) (*vcpu, error) {
-		user, err := newUserCPU(mem, m.monotonic, group, c.Accelerator != nil)
+		user, err := newUserCPU(mem, m.monotonic, group, vm, set)
 		if err != nil {
 			return nil, fmt.Errorf("guest CPU: %w", err)
 		}
@@ -654,9 +684,9 @@ func Run(parent context.Context, c Config) error {
 	}
 	vcpus = append(vcpus, first)
 	serial = cpus > 1 && (first.user.arm64JIT == nil || raceEnabled)
-	if os.Getenv("ROOMETTE_MIRROR") == "1" {
+	if set.Interpret == settings.InterpretMirror {
 		if cpus > 1 {
-			return errors.New("roomette: ROOMETTE_MIRROR is for a guest with one CPU")
+			return errors.New("roomette: ROOMETTE_DEBUG=interpret=mirror is for a guest with one CPU")
 		}
 		mt = newMirrorTier(mem, m.monotonic)
 	}
@@ -765,9 +795,9 @@ func Run(parent context.Context, c Config) error {
 				if trace != nil {
 					return adapt(ft, func(s []uint64) {
 						cpu, regs := s[0], s[1]
-						trace.resume(regs)
+						trace.Resume(regs)
 						s[0] = runUser(v, cpu, x86, func() uint64 { return run(cpu, regs) })
-						trace.left(cpu, regs, x86, s[0])
+						trace.Left(cpu, regs, x86, s[0])
 					})
 				}
 				return adapt(ft, func(s []uint64) {
@@ -926,7 +956,7 @@ func Run(parent context.Context, c Config) error {
 			m.raiseAt(word, irqVirtio)
 			first.inst.Notify(word, ^uint32(0))
 		}
-	} else if c.Accelerator != nil {
+	} else if vm != nil {
 		// The CPU looks once it is back in the kernel, and does not come
 		// back for a while where it runs user code itself.
 		interrupt = func(int) {
@@ -1018,7 +1048,7 @@ func Run(parent context.Context, c Config) error {
 		m.watchClock(ctx)
 	}()
 	// A kernel import ends this goroutine on poweroff or cancellation.
-	// A backend opens and closes on the same OS thread, even on Goexit.
+	// A vCPU opens and closes on the same OS thread, even on Goexit.
 	stopped := make(chan struct{})
 	var acceleratorCloseErr error
 	go func() {
@@ -1026,7 +1056,7 @@ func Run(parent context.Context, c Config) error {
 		if d := first.user.direct; d != nil {
 			runtime.LockOSThread()
 			defer runtime.UnlockOSThread()
-			release, err := d.open(ctx, c.Accelerator, m, first.id)
+			release, err := d.open(ctx, first.id)
 			if err != nil {
 				acceleratorFailed(err)
 			}

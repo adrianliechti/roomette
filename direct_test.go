@@ -17,6 +17,7 @@ import (
 	"github.com/adrianliechti/roomette/accel"
 	"github.com/adrianliechti/roomette/internal/a64"
 	"github.com/adrianliechti/roomette/internal/mmu"
+	"github.com/adrianliechti/roomette/internal/settings"
 	"github.com/adrianliechti/roomette/internal/x64"
 )
 
@@ -42,6 +43,8 @@ func (v *testVM) open(ctx context.Context, cfg accel.Config) (accel.VM, error) {
 	v.config = cfg
 	return v, nil
 }
+
+func (v *testVM) CanSwitch() bool { return false }
 
 func (v *testVM) SupportedFeatures() uint64 {
 	if hostIsAMD64 {
@@ -104,9 +107,8 @@ func (c *testVCPU) Close() error {
 
 func acceleratorConfig(t *testing.T, open accel.Backend) Config {
 	t.Helper()
-	t.Setenv("ROOMETTE_NATIVE", "")
-	t.Setenv("ROOMETTE_NATIVE_STATS", "")
-	t.Setenv("ROOMETTE_MIRROR", "")
+	t.Setenv("ROOMETTE_ACCEL", "")
+	t.Setenv("ROOMETTE_DEBUG", "")
 	return Config{
 		Kernel: Bundle, Accelerator: open, Memory: 128 << 20,
 		InitFiles: map[string][]byte{
@@ -150,22 +152,68 @@ func TestAcceleratorMixedGuest(t *testing.T) {
 }
 
 func TestAcceleratorConfig(t *testing.T) {
-	for _, option := range []string{"CPUs", "ROOMETTE_NATIVE", "ROOMETTE_NATIVE_STATS", "ROOMETTE_MIRROR"} {
+	for _, option := range []string{"CPUs", "interpret=all", "interpret=mirror", "stats=1"} {
 		t.Run(option, func(t *testing.T) {
-			var vm testVM
+			// It has no CPU to close before the VM.
+			vm := testVM{createErr: errors.New("no CPU")}
 			cfg := acceleratorConfig(t, vm.open)
-			switch option {
-			case "CPUs":
+			if option == "CPUs" {
 				cfg.CPUs = 2
-			case "ROOMETTE_NATIVE":
-				t.Setenv(option, "0")
-			default:
-				t.Setenv(option, "1")
+			} else {
+				t.Setenv("ROOMETTE_DEBUG", option)
 			}
-			if err := Run(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), "accelerator") || vm.config.Arch != "" {
-				t.Fatalf("invalid config opened a VM or returned %v", err)
+			if err := Run(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), "accelerator") || !vm.closed {
+				t.Fatalf("closed VM %t, returned %v", vm.closed, err)
 			}
 		})
+	}
+	t.Setenv("ROOMETTE_ACCEL", "maybe")
+	if err := Run(t.Context(), Config{Kernel: Bundle}); err == nil || !strings.Contains(err.Error(), "ROOMETTE_ACCEL=maybe") {
+		t.Errorf("a setting that does not exist: %v", err)
+	}
+}
+
+// Who may do without a backend: nobody who asked for one.
+func TestOpenVM(t *testing.T) {
+	missing := func(context.Context, accel.Config) (accel.VM, error) { return nil, accel.ErrUnavailable }
+	m := &machine{mem: make(ram, 64<<10)}
+	auto := settings.Settings{Accel: settings.AccelAuto}
+	on := settings.Settings{Accel: settings.AccelOn}
+	off := settings.Settings{Accel: settings.AccelOff}
+	stats := settings.Settings{Accel: settings.AccelAuto, Stats: 1}
+	var vm testVM
+	for _, c := range []struct {
+		name         string
+		backend      accel.Backend
+		set          settings.Settings
+		cpus         int
+		opens, fails bool
+	}{
+		{"several CPUs", nil, auto, 2, false, false},
+		{"statistics", nil, stats, 1, false, false},
+		{"none", accel.None, auto, 1, false, false},
+		{"none, several CPUs", accel.None, auto, 2, false, false},
+		{"none, statistics", accel.None, stats, 1, false, false},
+		{"named", vm.open, auto, 1, true, false},
+		{"named, several CPUs", vm.open, auto, 2, false, true},
+		{"named, unavailable", missing, auto, 1, false, true},
+		{"named, off", vm.open, off, 1, false, false},
+		{"on, unavailable", missing, on, 1, false, true},
+		{"on, several CPUs", nil, on, 2, false, true},
+	} {
+		got, err := openVM(t.Context(), c.backend, c.set, c.cpus, m)
+		if (got != nil) != c.opens || (err != nil) != c.fails {
+			t.Errorf("%s: %v, %v", c.name, got, err)
+		}
+	}
+}
+
+func TestCheckAccelerator(t *testing.T) {
+	if err := checkAccelerator(1, maxDirectMemory, settings.Settings{}); err != nil {
+		t.Error(err)
+	}
+	if checkAccelerator(1, maxDirectMemory+64<<10, settings.Settings{}) == nil {
+		t.Error("a guest with more memory than backends map")
 	}
 }
 

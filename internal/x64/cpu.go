@@ -286,6 +286,23 @@ func (c *CPU) EnableNative() {
 	}
 }
 
+// Translates reports whether programs with the features of the guest's CPU
+// (SetISA) are translated.
+func (c *CPU) Translates() bool { return c.eng != nil && Translatable(c.isa) }
+
+// Translatable reports whether there is a translator for a CPU with the
+// features isa. Translated code takes all of SupportedISA for granted, but
+// for AVX-512 where that is the host's own (hidesV4): an accelerator may not
+// have it. With fewer features the interpreter runs everything.
+func Translatable(isa uint64) bool {
+	return isa == SupportedISA || isa == SupportedISA&^V4ISA && hidesV4()
+}
+
+// Pending says whether translated code that the kernel's code ran stopped at
+// an exit that Run is to take (Native): Run is to be called next, as with
+// a64.Engine.Pending.
+func (c *CPU) Pending() bool { return c.eng != nil && c.eng.pending }
+
 func (c *CPU) Close() {
 	if c.eng != nil {
 		c.eng.close()
@@ -432,7 +449,13 @@ func (c *CPU) Translated() *Stats {
 }
 
 func (c *CPU) SetISA(mask uint64) uint64 {
-	c.isa = isaClosure(mask & SupportedISA)
+	isa := isaClosure(mask & SupportedISA)
+	if isa != c.isa && c.eng != nil {
+		// Which instructions a block leaves to the interpreter depends
+		// on the features. The kernel sets them before any program runs.
+		c.eng.renew()
+	}
+	c.isa = isa
 	return c.isa
 }
 

@@ -3,13 +3,13 @@ package roomette
 import (
 	"encoding/binary"
 	"fmt"
-	"io"
 	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/adrianliechti/roomette/internal/hostfile"
 	"github.com/adrianliechti/roomette/internal/virtio"
 )
 
@@ -60,7 +60,7 @@ type disk struct {
 	unsynced atomic.Bool // written since the last flush began
 	noPunch  atomic.Bool // the host's file system frees no part of File
 	timing   sync.Mutex
-	stats    *[4]hostTime // with ROOMETTE_NATIVE_STATS: reads, writes, flushes, discards and write-zeroes
+	stats    *[4]hostTime // with ROOMETTE_DEBUG=stats: reads, writes, flushes, discards and write-zeroes
 
 	queues []*virtio.Queue
 	wake   func()
@@ -123,7 +123,7 @@ func (d *disk) Features() uint64 {
 		return f | blkReadOnly
 	}
 	f |= blkFlushes | blkWritesZeroes
-	if canPunch {
+	if hostfile.CanPunch {
 		f |= blkDiscards
 	}
 	return f
@@ -362,17 +362,17 @@ func (d *disk) serve(r *blkRequest) uint8 {
 	case blkIn:
 		switch {
 		case d.Image != nil:
-			return blkStatus(readAll(d.Image, r.bufs, r.off))
+			return blkStatus(hostfile.ReadAll(d.Image, r.bufs, r.off))
 		case d.Overlay != nil:
 			return blkStatus(d.Overlay.readv(r.bufs, r.off))
 		}
-		return blkStatus(readv(d.File, r.bufs, r.off))
+		return blkStatus(hostfile.Readv(d.File, r.bufs, r.off))
 	case blkOut:
 		var err error
 		if d.Overlay != nil {
 			err = d.Overlay.writev(r.bufs, r.off)
 		} else {
-			err = writev(d.File, r.bufs, r.off)
+			err = hostfile.Writev(d.File, r.bufs, r.off)
 		}
 		d.unsynced.Store(true)
 		return blkStatus(err)
@@ -402,7 +402,7 @@ func (d *disk) serve(r *blkRequest) uint8 {
 		if d.Overlay != nil {
 			return blkStatus(d.Overlay.zero(r.off, r.length, false))
 		}
-		if d.punch(r.off, r.length) != nil && writeZeros(d.File, r.off, r.length) != nil {
+		if d.punch(r.off, r.length) != nil && hostfile.WriteZeros(d.File, r.off, r.length) != nil {
 			return blkIOError
 		}
 	}
@@ -422,18 +422,4 @@ func blkStatus(err error) uint8 {
 		return blkIOError
 	}
 	return blkOK
-}
-
-// readAll reads bufs from an image at off, one after the other, and zeroes
-// what lies past its end.
-func readAll(image io.ReaderAt, bufs [][]byte, off int64) error {
-	for _, b := range bufs {
-		n, err := image.ReadAt(b, off)
-		if err != nil && err != io.EOF {
-			return err
-		}
-		clear(b[n:])
-		off += int64(len(b))
-	}
-	return nil
 }

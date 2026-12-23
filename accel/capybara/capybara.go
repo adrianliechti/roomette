@@ -1,6 +1,6 @@
 // Package capybara runs Linux user code on Capybara OS using its shadow
 // page tables. The Go target is linux because Capybara implements that
-// syscall ABI. Only an explicit call to Open probes the private syscall.
+// syscall ABI. Other kernels answer the private syscall with an error.
 package capybara
 
 import (
@@ -13,11 +13,12 @@ import (
 	"github.com/adrianliechti/roomette/accel"
 )
 
-// Capybara's kernel/shadow.go implements this ABI. Version 2 accepts the
-// register frames defined by version 7 of the Roomette kernel ABI.
+// Capybara's kernel/shadow.go implements this ABI. Version 3 accepts the
+// register frames defined by version 7 of the Roomette kernel ABI, and
+// answers reads of CTR_EL0 as the translator does.
 const (
 	sysShadow     = 0x4342
-	shadowVersion = 0x43420002
+	shadowVersion = 0x43420003
 	frameVersion  = 7
 
 	shadowProbe = 0
@@ -66,6 +67,8 @@ type vm struct {
 }
 
 func (v *vm) SupportedFeatures() uint64 { return v.features }
+
+func (v *vm) CanSwitch() bool { return canSwitch() }
 
 func (v *vm) NewVCPU(id int) (accel.VCPU, error) {
 	if id != 0 {

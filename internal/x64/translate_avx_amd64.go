@@ -58,6 +58,19 @@ var opmaskOps = []x.Op{
 	x.KSHIFTRB, x.KSHIFTRW, x.KSHIFTRD, x.KSHIFTRQ,
 }
 
+// isMaskOp reports whether an instruction is one of AVX-512's with a VEX
+// prefix: those of the opmask registers.
+func isMaskOp(i *x.Inst, p *parsed) bool {
+	if !p.vex || !IsVEX(i) {
+		return false
+	}
+	switch vexFeature(i) {
+	case vexAVX512F, vexAVX512DQ, vexAVX512BW:
+		return true
+	}
+	return false
+}
+
 // classifyAVX checks an instruction of AVX for the translator: one with a
 // memory operand has it in its ModRM byte, and writes it if it is the
 // first. What the host has no instruction for is the interpreter's.

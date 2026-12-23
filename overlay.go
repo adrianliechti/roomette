@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/adrianliechti/roomette/internal/hostfile"
 	"github.com/adrianliechti/roomette/internal/virtio"
 )
 
@@ -134,7 +135,7 @@ func NewOverlay(delta *os.File, base OverlayBase, size int64) (*Overlay, error) 
 	if err := delta.Truncate(0); err != nil {
 		return nil, err
 	}
-	if err := growSparse(delta, o.dataAt+size); err != nil {
+	if err := hostfile.GrowSparse(delta, o.dataAt+size); err != nil {
 		return nil, err
 	}
 	if _, err := delta.WriteAt(h, 0); err != nil {
@@ -224,7 +225,7 @@ func (b OverlayBase) samples() ([32]byte, error) {
 	for i := range n {
 		off := overlayBlock * (i * (blocks - 1) / max(n-1, 1))
 		p := buf[:min(overlayBlock, b.Size-off)]
-		if err := readAll(b.Image, [][]byte{p}, off); err != nil {
+		if err := hostfile.ReadAll(b.Image, [][]byte{p}, off); err != nil {
 			return [32]byte{}, fmt.Errorf("roomette: read the image: %w", err)
 		}
 		h.Write(p)
@@ -324,7 +325,7 @@ func (o *Overlay) readv(bufs [][]byte, off int64) error {
 		}
 		var err error
 		if in {
-			err = readv(o.f, part, o.dataAt+at)
+			err = hostfile.Readv(o.f, part, o.dataAt+at)
 		} else {
 			err = o.readImage(part, at)
 		}
@@ -350,9 +351,9 @@ func (o *Overlay) readImage(bufs [][]byte, off int64) error {
 		bufs = span(bufs, 0, inside)
 	}
 	if o.file != nil {
-		return readv(o.file, bufs, off)
+		return hostfile.Readv(o.file, bufs, off)
 	}
-	return readAll(o.image, bufs, off)
+	return hostfile.ReadAll(o.image, bufs, off)
 }
 
 // writev writes bufs to the disk at off. A block that the delta does not
@@ -366,7 +367,7 @@ func (o *Overlay) writev(bufs [][]byte, off int64) error {
 	end := off + n
 	first, last := off/overlayBlock, (end-1)/overlayBlock
 	if o.all(first, last) {
-		return writev(o.f, bufs, o.dataAt+off)
+		return hostfile.Writev(o.f, bufs, o.dataAt+off)
 	}
 	o.copying.lock(first, last)
 	defer o.copying.unlock(first, last)
@@ -397,7 +398,7 @@ func (o *Overlay) writev(bufs [][]byte, off int64) error {
 	if tail != nil {
 		out = append(out, tail)
 	}
-	if err := writev(o.f, out, o.dataAt+at); err != nil {
+	if err := hostfile.Writev(o.f, out, o.dataAt+at); err != nil {
 		return err
 	}
 	o.mark(first, last)
@@ -440,8 +441,8 @@ func (o *Overlay) zero(off, n int64, discard bool) error {
 	if !discard {
 		for _, r := range [][2]int64{{off, from}, {to, end}} {
 			for at := r[0]; at < r[1]; {
-				k := min(r[1]-at, int64(len(zeros)))
-				if err := o.writev([][]byte{zeros[:k]}, at); err != nil {
+				k := min(r[1]-at, int64(len(hostfile.Zeros)))
+				if err := o.writev([][]byte{hostfile.Zeros[:k]}, at); err != nil {
 					return err
 				}
 				at += k
@@ -458,7 +459,7 @@ func (o *Overlay) zero(off, n int64, discard bool) error {
 		if discard {
 			return nil
 		}
-		if err := writeZeros(o.f, o.dataAt+from, to-from); err != nil {
+		if err := hostfile.WriteZeros(o.f, o.dataAt+from, to-from); err != nil {
 			return err
 		}
 	}
@@ -470,10 +471,10 @@ func (o *Overlay) zero(off, n int64, discard bool) error {
 // why not.
 func (o *Overlay) punch(off, n int64) error {
 	if o.noPunch.Load() {
-		return errNoPunch
+		return hostfile.ErrNoPunch
 	}
-	err := punchHole(o.f, off, n)
-	if errors.Is(err, errNoPunch) {
+	err := hostfile.Punch(o.f, off, n)
+	if errors.Is(err, hostfile.ErrNoPunch) {
 		o.noPunch.Store(true)
 	}
 	return err

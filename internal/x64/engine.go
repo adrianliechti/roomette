@@ -5,13 +5,13 @@ package x64
 import (
 	"bytes"
 	"fmt"
-	"os"
 	"slices"
 	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"github.com/adrianliechti/roomette/internal/host"
+	"github.com/adrianliechti/roomette/internal/settings"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -360,7 +360,7 @@ type engine struct {
 }
 
 func newEngine(c *CPU) *engine {
-	if !hostOK() || os.Getenv("ROOMETTE_X64_NATIVE") == "0" {
+	if !hostOK() || settings.Get().Interpret == settings.InterpretX64 {
 		return nil
 	}
 	return &engine{c: c}
@@ -444,6 +444,13 @@ const (
 func (e *engine) reset() {
 	e.Code.reset()
 	e.check()
+}
+
+// renew drops all code, if there is any that this engine alone runs.
+func (e *engine) renew() {
+	if e.tables != nil && !e.c.shared {
+		e.reset()
+	}
 }
 
 // check forgets what the engine knew of the code if it started again since.
@@ -1652,7 +1659,7 @@ func (e *engine) running(pg *page) bool {
 func (e *engine) usable(r *registers) bool {
 	// Every exception of SSE masked, as translated code runs with, no
 	// single stepping, and strings that go forwards.
-	return e.c.isa == SupportedISA && e.tables != nil && r.compat == 0 && r.mxcsr&0x1f80 == 0x1f80 && r.flags&(0x100|DF) == 0 && hostUsable(r)
+	return Translatable(e.c.isa) && e.tables != nil && r.compat == 0 && r.mxcsr&0x1f80 == 0x1f80 && r.flags&(0x100|DF) == 0 && hostUsable(r)
 }
 
 // run executes guest code from the frame's rip until an instruction is the

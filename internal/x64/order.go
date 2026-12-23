@@ -1,11 +1,10 @@
 package x64
 
 import (
-	"fmt"
-	"os"
 	"runtime"
 
 	"github.com/adrianliechti/roomette/internal/host"
+	"github.com/adrianliechti/roomette/internal/settings"
 )
 
 // An Ordering is how the memory accesses of x86-64 code that runs on
@@ -42,32 +41,10 @@ const (
 	OrderTurns
 )
 
-// Order is what ROOMETTE_X64_ORDER asks for: tso, scalar, relaxed or
-// turns. Unset it is tso.
-var Order, orderOK = orderOf(os.Getenv("ROOMETTE_X64_ORDER"))
-
-func orderOf(s string) (Ordering, bool) {
-	switch s {
-	case "", "tso":
-		return OrderTSO, true
-	case "scalar":
-		return OrderScalar, true
-	case "relaxed":
-		return OrderRelaxed, true
-	case "turns":
-		return OrderTurns, true
-	}
-	return OrderTSO, false
-}
-
-// CheckOrder reports a ROOMETTE_X64_ORDER that names no ordering, which
-// Order takes for tso.
-func CheckOrder() error {
-	if !orderOK {
-		return fmt.Errorf("ROOMETTE_X64_ORDER=%s: the orderings are tso, scalar, relaxed and turns", os.Getenv("ROOMETTE_X64_ORDER"))
-	}
-	return nil
-}
+// Order is what the setting x64order asks for. Unset it is tso.
+var Order = map[string]Ordering{
+	"tso": OrderTSO, "scalar": OrderScalar, "relaxed": OrderRelaxed, "turns": OrderTurns,
+}[settings.Get().X64Order]
 
 // TakesTurns reports whether x86-64 code takes turns among a guest's
 // CPUs.

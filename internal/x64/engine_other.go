@@ -30,6 +30,9 @@ func (*engine) native() (uintptr, uintptr)  { return 0, 0 }
 
 func (*engine) flushSpace(base, pgd, start, end uint64) {}
 
+func (*engine) renew() {}
+func hidesV4() bool    { return false }
+
 // hostV4ISA: no host but an x86-64 one with AVX-512 has guests offered
 // x86-64-v4 (SupportedISA).
 func hostV4ISA() uint64 { return 0 }

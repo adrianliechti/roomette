@@ -17,7 +17,7 @@ import (
 )
 
 // testAccelerator is what the guests of some tests run with, if it is set
-// (TestGuestKVM).
+// (TestGuestHypervisor).
 var testAccelerator accel.Backend
 
 // testCPUs is the numbers of CPUs that such a test has its guests run on:

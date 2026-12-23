@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/adrianliechti/roomette/internal/hostcerts"
 )
 
 // testCA is a self-signed certificate authority named name, valid until
@@ -99,7 +101,7 @@ func TestCertificateFiles(t *testing.T) {
 			t.Errorf("%s differs with the order of the certificates", name)
 		}
 	}
-	if got := parseCertificates(append(files["kw/certificates/0000.crt"], files["kw/certificates/0001.crt"]...)); len(got) != 2 {
+	if got := hostcerts.Parse(append(files["kw/certificates/0000.crt"], files["kw/certificates/0001.crt"]...)); len(got) != 2 {
 		t.Errorf("the files hold %d certificates, want 2", len(got))
 	}
 }

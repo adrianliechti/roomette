@@ -106,13 +106,21 @@ type Config struct {
 	// instead where the host has no translator for them. Those for x86-64
 	// keep x86-64's order of memory accesses on an ARM64 host, whose
 	// processors keep less of it, with ordered accesses and barriers
-	// (ROOMETTE_X64_ORDER).
+	// (ROOMETTE_DEBUG=x64order).
 	CPUs int
-	// Accelerator optionally runs user code for the host's architecture
-	// directly. Other architectures still use Roomette's translators.
-	// The default is nil, with no host accelerator required or probed.
-	// This experimental option currently requires one CPU. Run reports
-	// an error if the requested backend cannot start.
+	// Accelerator is what runs programs for the host's architecture
+	// directly on its CPU, where that is faster. Those for the other
+	// architecture, and all with accel.None, use Roomette's translators.
+	//
+	// nil is automatic: a backend that the host has (auto.Open) for a
+	// guest that it can run, with one CPU and up to 4 GiB of memory, and
+	// else the translators. With a backend that is named here, such as
+	// auto.Open, Run fails instead where it cannot start. The user of the
+	// program has the last word, with ROOMETTE_ACCEL.
+	//
+	// With a backend the guest sees fewer CPU features than with the
+	// translators alone: those of the host's CPU, and no SVE, pointer
+	// authentication or AVX-512.
 	Accelerator accel.Backend
 }
 

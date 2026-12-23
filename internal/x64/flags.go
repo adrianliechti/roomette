@@ -1,30 +1,17 @@
 package x64
 
 import (
-	"fmt"
-	"os"
-
+	"github.com/adrianliechti/roomette/internal/settings"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
-// ExactFlags is ROOMETTE_X64_FLAGS=exact: where translated code stops at a
+// ExactFlags is the setting x64flags=exact: where translated code stops at a
 // fault, the program's flags are what its processor would have left, also
 // those that the instructions after it set before any reads them (dead
 // flags). Otherwise, which "fast" asks for too, translated code keeps dead
 // flags for nobody, and a signal handler or a debugger that looks at them
 // there finds others. The program itself cannot tell.
-var ExactFlags = os.Getenv("ROOMETTE_X64_FLAGS") == "exact"
-
-// CheckFlags reports a ROOMETTE_X64_FLAGS that names no way to keep flags,
-// which ExactFlags takes for fast.
-func CheckFlags() error {
-	switch flags := os.Getenv("ROOMETTE_X64_FLAGS"); flags {
-	case "", "fast", "exact":
-		return nil
-	default:
-		return fmt.Errorf("ROOMETTE_X64_FLAGS=%s: flags are fast or exact", flags)
-	}
-}
+var ExactFlags = settings.Get().X64Exact
 
 // The six status flags, as the translators count them.
 const (
