@@ -4,12 +4,26 @@ package x64
 
 import "testing"
 
-// A fault leaves the flags that the guest had before the instruction, also
-// where translated code finds them dead and changes the host's: a look at
-// the table, the charge of the budget, the checks before a division
-// (translator.fs). Each program runs on the interpreter and translated, and
-// both have to stop the same way.
+// exactFlags sets ExactFlags for the code that a test translates from here on.
+func exactFlags(t *testing.T, exact bool) {
+	was := ExactFlags
+	ExactFlags = exact
+	t.Cleanup(func() { ExactFlags = was })
+}
+
+// With ExactFlags a fault leaves the flags that the guest had before the
+// instruction, also where translated code finds them dead and changes the
+// host's: a look at the table, the charge of the budget, the checks before a
+// division (translator.valid). Each program runs on the interpreter and
+// translated, and both have to stop the same way. Without, all but the
+// flags is the same.
 func TestEngineFaultFlags(t *testing.T) {
+	t.Run("exact", func(t *testing.T) { testFaultFlags(t, true) })
+	t.Run("fast", func(t *testing.T) { testFaultFlags(t, false) })
+}
+
+func testFaultFlags(t *testing.T, exact bool) {
+	exactFlags(t, exact)
 	const flags = 0x202 | CF | PF | AF | ZF | SF | OF
 	hlt := []byte{0xf4}
 	for _, tc := range []struct {
@@ -56,6 +70,9 @@ func TestEngineFaultFlags(t *testing.T) {
 			r.gpr[4], r.gpr[6], r.gpr[7] = tc.rsp, 0x2000, tc.rdi
 			ev := run(c, 128)
 			got[k] = result{ev, r.rip, r.flags, c.addr, r.gpr}
+			if !exact && ev != gpf { // HLT's comes after flags that are not dead
+				got[k].flags &^= ArithmeticFlags
+			}
 			if native && c.NativeInstructions == 0 && tc.code[0] == 0x48 && tc.code[1] == 0x8b {
 				t.Errorf("%s: nothing translated", tc.name)
 			}
@@ -63,6 +80,15 @@ func TestEngineFaultFlags(t *testing.T) {
 		}
 		if got[0] != got[1] {
 			t.Errorf("%s:\ninterpreted %+v\ntranslated  %+v", tc.name, got[0], got[1])
+		}
+	}
+}
+
+func TestCheckFlags(t *testing.T) {
+	for flags, ok := range map[string]bool{"": true, "fast": true, "exact": true, "1": false} {
+		t.Setenv("ROOMETTE_X64_FLAGS", flags)
+		if err := CheckFlags(); (err == nil) != ok {
+			t.Errorf("ROOMETTE_X64_FLAGS=%s: %v", flags, err)
 		}
 	}
 }

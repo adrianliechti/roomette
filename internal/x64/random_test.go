@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
-	"runtime"
 	"strconv"
 	"testing"
 
@@ -1144,6 +1143,54 @@ func (p *randomPair) load(code *randomProgram, seed uint64) {
 // is how many, and ROOMETTE_RANDOM_SEED the first of them.
 func TestRandomPrograms(t *testing.T) { randomPrograms(t, 4000) }
 
+// The programs that end early leave the interpreter's flags as well.
+func TestRandomProgramsExactFlags(t *testing.T) {
+	exactFlags(t, true)
+	randomPrograms(t, 2000)
+}
+
+// The pages of data are not there until the translated program reaches
+// them, as a kernel maps memory. That changes nothing about how the program
+// ends, whatever the flags are at those faults.
+func TestRandomProgramsPaged(t *testing.T) {
+	defer func() { pagedRandom = false }()
+	pagedRandom = true
+	for _, exact := range []bool{false, true} {
+		t.Run(fmt.Sprintf("exact=%v", exact), func(t *testing.T) {
+			exactFlags(t, exact)
+			randomPrograms(t, 2000)
+		})
+	}
+}
+
+// pagedRandom has randomRun take the pages of data from the translator's CPU
+// before each run.
+var pagedRandom bool
+
+// runPaged is run without the pages of data, each of which it maps when the
+// program faults there: for reading at first, if that is what the fault was.
+func runPaged(c *CPU, m *testMemory, left uint64) uint64 {
+	access := m.access
+	defer func() {
+		m.access = access
+		c.Flush(0, 0)
+	}()
+	for i := 2; i < len(access); i++ {
+		m.access[i] = 0
+	}
+	c.Flush(0, 0)
+	ev := run(c, left)
+	for ev == fault {
+		page, bit := c.addr>>12, uint8(1)<<c.access
+		if page >= uint64(len(access)) || access[page]&bit == 0 || m.access[page]&bit != 0 {
+			break // the program's own fault
+		}
+		m.access[page] |= bit | 1
+		ev = c.Run(0, 128) // with what is left
+	}
+	return ev
+}
+
 func randomPrograms(t *testing.T, programs uint64) { randomProgramsOf(t, programs, randomCode) }
 
 // randomProgramsOf runs programs that gen makes.
@@ -1254,7 +1301,12 @@ func randomRun(pair *randomPair, seed uint64, gen func(seed, at uint64, count in
 			r.flags = 0x202 | seed>>1&0x8d5
 			randomVectors(r, rand.New(rand.NewPCG(seed, 3)), seed)
 		}
-		ei, en := run(ci, 100000), run(cn, 100000)
+		ei, en := run(ci, 100000), uint64(0)
+		if pagedRandom {
+			en = runPaged(cn, mn, 100000)
+		} else {
+			en = run(cn, 100000)
+		}
 		if ei == illegal {
 			return code, fmt.Sprintf("round %d: the interpreter has no such instruction at %#x", round, ri.rip)
 		}
@@ -1267,10 +1319,10 @@ func randomRun(pair *randomPair, seed uint64, gen func(seed, at uint64, count in
 		if !known {
 			undefined = ArithmeticFlags
 		}
-		// An x86-64 host does not keep flags for a fault that the
-		// instructions after it set before they read them: a program
-		// that ends early has the flags of the translator's own code.
-		if runtime.GOARCH == "amd64" && ri.rip != code.at+uint64(len(code.b)) {
+		// Translated code keeps no flags for a fault that the
+		// instructions after it set before they read them, unless it is
+		// asked to: a program that ends early has any there.
+		if !ExactFlags && ri.rip != code.at+uint64(len(code.b)) {
 			undefined = ArithmeticFlags
 		}
 		ri.flags &^= undefined

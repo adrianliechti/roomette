@@ -12,7 +12,22 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/adrianliechti/roomette/accel"
 )
+
+// testAccelerator is what the guests of some tests run with, if it is set
+// (TestGuestKVM).
+var testAccelerator accel.Backend
+
+// testCPUs is the numbers of CPUs that such a test has its guests run on:
+// one, with an accelerator.
+func testCPUs(cpus ...int) []int {
+	if testAccelerator != nil {
+		return []int{1}
+	}
+	return cpus
+}
 
 // The guest has as many CPUs as Config.CPUs asks for, if its kernel is for
 // several, and its programs run on all of them: of both architectures, and

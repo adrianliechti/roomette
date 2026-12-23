@@ -2807,9 +2807,10 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 // liveness sets what each instruction has to compute of the flags.
 // Whatever follows the block may read them: also what a call or a return
 // leads to, although the calling convention leaves them undefined there.
-// So may whoever handles a fault: an instruction that may fault needs
-// every flag as it is before it. An access of a group whose leader found
-// its page cannot fault: safe says which instruction makes one, if any.
+// With ExactFlags so may whoever handles a fault: an instruction that may
+// fault needs every flag as it is before it. An access of a group whose
+// leader found its page cannot fault: safe says which instruction makes
+// one, if any.
 func liveness(insts []tinst, safe func(int) bool) {
 	live := uint8(fAll)
 	for i := len(insts) - 1; i >= 0; i-- {
@@ -2817,7 +2818,7 @@ func liveness(insts []tinst, safe func(int) bool) {
 		reads, writes, kills := flagEffects(&ti.inst)
 		ti.live, ti.need = live, writes&live
 		live = reads | live&^kills
-		if mayFault(&ti.inst) && (safe == nil || !safe(i)) {
+		if ExactFlags && mayFault(&ti.inst) && (safe == nil || !safe(i)) {
 			live = fAll
 		}
 	}

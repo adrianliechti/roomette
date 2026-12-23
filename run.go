@@ -277,6 +277,9 @@ func Run(parent context.Context, c Config) error {
 	if err := x64.CheckOrder(); err != nil {
 		return fmt.Errorf("roomette: %w", err)
 	}
+	if err := x64.CheckFlags(); err != nil {
+		return fmt.Errorf("roomette: %w", err)
+	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	mod, err := kernel.Decode(c.Kernel)

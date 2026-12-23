@@ -1,6 +1,30 @@
 package x64
 
-import x "golang.org/x/arch/x86/x86asm"
+import (
+	"fmt"
+	"os"
+
+	x "golang.org/x/arch/x86/x86asm"
+)
+
+// ExactFlags is ROOMETTE_X64_FLAGS=exact: where translated code stops at a
+// fault, the program's flags are what its processor would have left, also
+// those that the instructions after it set before any reads them (dead
+// flags). Otherwise, which "fast" asks for too, translated code keeps dead
+// flags for nobody, and a signal handler or a debugger that looks at them
+// there finds others. The program itself cannot tell.
+var ExactFlags = os.Getenv("ROOMETTE_X64_FLAGS") == "exact"
+
+// CheckFlags reports a ROOMETTE_X64_FLAGS that names no way to keep flags,
+// which ExactFlags takes for fast.
+func CheckFlags() error {
+	switch flags := os.Getenv("ROOMETTE_X64_FLAGS"); flags {
+	case "", "fast", "exact":
+		return nil
+	default:
+		return fmt.Errorf("ROOMETTE_X64_FLAGS=%s: flags are fast or exact", flags)
+	}
+}
 
 // The six status flags, as the translators count them.
 const (
@@ -155,8 +179,8 @@ func countMask(i *x.Inst) x.Imm {
 }
 
 // mayFault reports whether instruction i may stop with a fault, or leave a
-// block for the interpreter, which may: the guest's handler of the fault
-// sees every flag as the guest's processor would have left it.
+// block for the interpreter, which may: with ExactFlags the guest's handler
+// of the fault sees every flag as the guest's processor would have left it.
 func mayFault(i *x.Inst) bool {
 	switch i.Op {
 	case x.LEA, x.NOP, x.PREFETCHT0, x.PREFETCHT1, x.PREFETCHT2, x.PREFETCHNTA, x.PREFETCHW:

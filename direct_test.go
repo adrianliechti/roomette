@@ -22,19 +22,6 @@ import (
 
 // A backend that leaves all instructions to Roomette, unless the test
 // supplies a particular exit. It needs no host hypervisor or privileges.
-// testAccelerator is what the guests of some tests run with, if it is set
-// (TestGuestKVM).
-var testAccelerator accel.Backend
-
-// testCPUs is the numbers of CPUs that such a test has its guests run on:
-// one, with an accelerator.
-func testCPUs(cpus ...int) []int {
-	if testAccelerator != nil {
-		return []int{1}
-	}
-	return cpus
-}
-
 type testVM struct {
 	cpu                 testVCPU
 	config              accel.Config
