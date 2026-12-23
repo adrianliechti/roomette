@@ -81,18 +81,16 @@ There are three places to hook into the boot:
 
 ### Optional direct execution
 
-On a Linux host with KVM, on a Mac with Apple silicon, and on [Capybara OS](https://github.com/adrianliechti/capybara), Linux applications built for the CPU running Roomette can execute directly on it. Set `cfg.Accelerator = auto.Open` from `github.com/adrianliechti/roomette/accel/auto` for the one that the host has. Code that computes gets faster, and system calls cost more with a hypervisor: see [what it is good for](accel/README.md#what-it-is-good-for). On ARM64 hosts with a hypervisor Roomette translates a program while it mostly calls Linux, and runs it directly while it computes. Programs for the other architecture still use translation. The WebAssembly kernel handles system calls and page faults in both modes.
+On a Linux host with KVM, on a Mac with Apple silicon, and on [Capybara OS](https://github.com/adrianliechti/capybara), Linux applications built for the CPU running Roomette can execute directly on it. Set `cfg.Accelerator = auto.Open` from `github.com/adrianliechti/roomette/accel/auto` for the one that the host has. Code that computes gets faster, and system calls cost more with a hypervisor: see [what it is good for](accel/README.md#what-it-is-good-for). On ARM64 Roomette translates a program while it mostly calls Linux, and runs it directly while it computes. Programs for the other architecture still use translation. The WebAssembly kernel handles system calls and page faults in both modes.
 
-A build tag selects a backend without a change to the program, for every `Config` that leaves `Accelerator` unset:
+The build tag `accel` does the same without a change to the program, for every `Config` that leaves `Accelerator` unset:
 
 | Build | Runs on |
 | --- | --- |
 | `go build` | Every host, with the translators |
-| `go build -tags hvf` | macOS on Apple silicon, with Hypervisor.framework |
-| `go build -tags kvm` | Linux, with KVM |
-| `GOOS=linux go build -tags capybara` | Capybara OS, with its shadow page tables |
+| `go build -tags accel` | macOS on Apple silicon with Hypervisor.framework, Linux with KVM, and Capybara OS (`GOOS=linux`) with its shadow page tables |
 
-A tag has no effect on other systems, so `-tags hvf,kvm` serves both. A program built with a tag for its system needs the backend and one virtual CPU: `Run` returns an error otherwise. macOS also needs the program [signed with an entitlement](accel/README.md#sign-a-program-for-macos).
+The tag has no effect on other systems. On these a program built with it needs the backend and one virtual CPU: `Run` returns an error otherwise. macOS also needs the program [signed with an entitlement](accel/README.md#sign-a-program-for-macos).
 
 Roomette probes a backend only when a caller or a tag selects it. If it cannot start, `Run` returns an error. See the [experimental backend interface](accel/README.md) for the lifecycle, the memory and register layout, and how to add a backend.
 

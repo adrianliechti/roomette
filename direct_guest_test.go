@@ -56,17 +56,18 @@ func hypervisor(t *testing.T) accel.Backend {
 // those of the other are translated beside them.
 //
 // The programs run directly throughout, on the side that Roomette chooses,
-// and with a change of sides every few runs.
+// and with a change of sides every few runs, without and with the kernel's
+// links to translated code in between.
 func TestGuestHypervisor(t *testing.T) {
 	open := hypervisor(t)
 	for _, mode := range []struct {
 		name, allow string
-		every       int
-	}{{"Direct", "0", 0}, {"Chosen", "", 0}, {"Alternating", "", 3}} {
+		every, link int
+	}{{"Direct", "0", 0, switchRuns}, {"Chosen", "", 0, switchRuns}, {"Alternating", "", 3, switchRuns}, {"Linked", "", 5, 2}} {
 		t.Run(mode.name, func(t *testing.T) {
 			t.Setenv("ROOMETTE_SWITCH", mode.allow)
-			testAccelerator, switchEvery = open, mode.every
-			defer func() { testAccelerator, switchEvery = nil, 0 }()
+			testAccelerator, switchEvery, linkAfter = open, mode.every, mode.link
+			defer func() { testAccelerator, switchEvery, linkAfter = nil, 0, switchRuns }()
 			testHypervisorGuests(t)
 		})
 	}

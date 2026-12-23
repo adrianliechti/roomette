@@ -5,6 +5,7 @@ package roomette
 import (
 	"encoding/binary"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/adrianliechti/roomette/accel"
@@ -29,9 +30,20 @@ import (
 // long that is. A translated one has its instructions counted, which costs
 // less and leaves out the time in which its code is translated.
 type switcher struct {
-	on       bool
-	exitCost time.Duration // of the shortest direct run to a system call, or 0
-	newCode  bool          // translated code said that there is new code (IC IVAU)
+	on bool
+	// What the shortest direct run to a system call and to a page fault
+	// took, or 0, and what the backend's runs of this entry took and cost.
+	exitCost, faultCost time.Duration
+	took, cost          time.Duration
+	newCode             bool // translated code said that there is new code (IC IVAU)
+
+	// While no program runs directly, the compiled kernel calls translated
+	// code without Go (setLinks, linkTranslators). Direct stores go past the
+	// translators, so the links go before a direct run. They also go after
+	// a while, for Go to see which programs compute.
+	setLinks func(on bool) // or nil
+	linked   atomic.Bool   // the timer that ends the links clears it, too
+	quiet    int           // translated runs since the last direct one, or since the links
 
 	programs map[accel.AddressSpace]*program
 	space    accel.AddressSpace // of last
@@ -43,7 +55,7 @@ type switcher struct {
 type program struct {
 	direct       bool
 	runs         int
-	busy         time.Duration // of these runs, if direct
+	busy, cost   time.Duration // of these runs, if direct, and of that for the exits
 	instructions uint64        // of these runs, if translated
 }
 
@@ -62,6 +74,11 @@ const (
 	usualExit = time.Microsecond
 
 	maxPrograms = 1024
+
+	// How long the links stay. Counting a window after each takes a few
+	// percent of that. A program that begins to compute waits this long to
+	// run directly.
+	linkTime = 10 * time.Millisecond
 )
 
 // switching says whether the user allows it: ROOMETTE_SWITCH=0 has every
@@ -85,12 +102,28 @@ func (s *switcher) program(space accel.AddressSpace) *program {
 	return p
 }
 
-// exited learns what an exit costs from a system call's, which has the least
-// besides: the shortest has next to no code of the program's.
-func (s *switcher) exited(took time.Duration) {
-	if s.exitCost == 0 || took < s.exitCost {
-		s.exitCost = max(took, 1)
+// exited adds a run of the backend that took so long to those of this entry.
+// The shortest run to a system call has next to no code of the program's:
+// that is what the exit costs. One to a page fault costs more, as the
+// backend also maps the page then. Each kind is learned by itself, or a
+// program that only touches memory would look like one that computes.
+func (s *switcher) exited(reason accel.ExitReason, took time.Duration) {
+	cost := s.exit()
+	switch reason {
+	case accel.Syscall:
+		cost = shortest(&s.exitCost, took)
+	case accel.PageFault:
+		cost = shortest(&s.faultCost, took)
 	}
+	s.took += took
+	s.cost += cost
+}
+
+func shortest(known *time.Duration, took time.Duration) time.Duration {
+	if *known == 0 || took < *known {
+		*known = max(took, 1)
+	}
+	return *known
 }
 
 func (s *switcher) exit() time.Duration {
@@ -104,10 +137,39 @@ func (s *switcher) exit() time.Duration {
 // sides after so many runs.
 var switchEvery int
 
+// linkAfter is how many translated runs in a row it takes for the links.
+// The tests change it.
+var linkAfter = switchRuns
+
+// ranTranslated counts a run of a translator for either architecture.
+func (s *switcher) ranTranslated() {
+	if s.setLinks == nil || !s.on || s.linked.Load() {
+		return
+	}
+	if s.quiet++; s.quiet < linkAfter {
+		return
+	}
+	s.quiet = 0
+	s.linked.Store(true)
+	s.setLinks(true)
+	time.AfterFunc(linkTime, s.unlink)
+}
+
+// unlink has every entry to user code come to Go again. The kernel's code
+// runs on the caller's thread, or sees the change at its next entry.
+func (s *switcher) unlink() {
+	if s.setLinks != nil && s.linked.Load() {
+		s.setLinks(false)
+		s.linked.Store(false)
+	}
+}
+
 // countDirect counts a run of a direct program, which may change sides.
-func (s *switcher) countDirect(p *program, took time.Duration) {
+func (s *switcher) countDirect(p *program) {
 	p.runs++
-	p.busy += took
+	p.busy += s.took
+	p.cost += s.cost
+	s.took, s.cost = 0, 0
 	if switchEvery != 0 {
 		p.direct = p.runs%switchEvery != 0
 		return
@@ -115,11 +177,11 @@ func (s *switcher) countDirect(p *program, took time.Duration) {
 	if p.runs < switchRuns {
 		return
 	}
-	if p.busy/time.Duration(p.runs) < s.exit()*3/2 {
+	if p.busy < p.cost*3/2 {
 		p.direct = false
 		s.toTranslated++
 	}
-	p.runs, p.busy = 0, 0
+	p.runs, p.busy, p.cost = 0, 0, 0
 }
 
 // countTranslated counts a run of a translated program, and reports whether
@@ -153,7 +215,11 @@ func (n *userCPU) runHostISA(cpu, regs uint64, translate func(cpu, regs uint64) 
 	}
 	space := n.addressSpace(cpu)
 	p := d.program(space)
-	if p.direct {
+	// An exit of translated code that the kernel's code ran is the
+	// translator's to finish, whatever side the program is on.
+	if p.direct && !n.pendingExit() {
+		d.unlink()
+		d.quiet = 0
 		if d.newCode {
 			// Translated programs clean no caches of the host. The backend
 			// does when it maps a page.
@@ -162,20 +228,31 @@ func (n *userCPU) runHostISA(cpu, regs uint64, translate func(cpu, regs uint64) 
 				return 0, err
 			}
 		}
-		start := time.Now()
 		event, err := n.runDirect(cpu, regs)
-		d.countDirect(p, time.Since(start))
+		d.countDirect(p)
 		return event, err
 	}
 	d.handOver()
 	retired := n.ram[cpu+a64.CPUICount:][:8]
 	before := binary.LittleEndian.Uint64(retired)
+	// With the links Go only sees the runs that need it, which are longer
+	// than the others: they say nothing of the program.
+	all := !d.linked.Load()
 	event := translate(cpu, regs)
+	d.ranTranslated()
+	if p.direct || !all {
+		return event, nil
+	}
 	if d.countTranslated(p, binary.LittleEndian.Uint64(retired)-before) {
 		// The program may have been in the middle of making code.
 		return event, d.vcpu.Flush(accel.Invalidation{Space: space, End: ^uint64(0)})
 	}
 	return event, nil
+}
+
+// pendingExit says whether a translator has to run next (Engine.Native).
+func (n *userCPU) pendingExit() bool {
+	return n.arm64JIT != nil && n.arm64JIT.Pending() || n.amd64.Pending()
 }
 
 // translatesHostISA says whether there is another side to change to: not

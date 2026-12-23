@@ -4,6 +4,7 @@ package roomette
 
 import (
 	"encoding/binary"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,9 +17,11 @@ func TestSwitcher(t *testing.T) {
 	var s switcher
 	space := accel.AddressSpace{PageTableRoot: 4096}
 	p := s.program(space)
+	reason := accel.Syscall
 	direct := func(runs int, took time.Duration) {
 		for range runs {
-			s.countDirect(p, took)
+			s.exited(reason, took)
+			s.countDirect(p)
 		}
 	}
 	translated := func(runs int, instructions uint64) {
@@ -37,9 +40,7 @@ func TestSwitcher(t *testing.T) {
 	want("system calls", false, 0)
 	translated(switchInstructions/200_000+1, 200_000)
 	want("computing, before a window of runs", true, 1)
-	s.exited(2 * time.Microsecond)
-	s.exited(time.Microsecond)
-	s.exited(3 * time.Microsecond)
+	s.exitCost = time.Microsecond
 	direct(10*switchRuns, 10*time.Microsecond)
 	want("computing", true, 1)
 	// Between the thresholds a program stays where it is.
@@ -50,13 +51,20 @@ func TestSwitcher(t *testing.T) {
 	translated(10*switchRuns, 3000)
 	want("some of both, translated", false, 2)
 
+	// Page faults cost more than system calls: that is not computing.
+	translated(switchInstructions/200_000+1, 200_000)
+	want("computing again", true, 3)
+	reason = accel.PageFault
+	direct(switchRuns, 4*time.Microsecond)
+	want("page faults", false, 4)
+
 	// An exit that costs more takes more computing to pay.
 	s.exitCost = 10 * time.Microsecond
 	translated(switchRuns, 20_000)
-	want("computing, with slow exits", false, 2)
+	want("computing, with slow exits", false, 4)
 	s.exitCost = time.Millisecond
 	translated(2*(switchInstructions/200_000+1), 200_000) // a window may have begun
-	want("nothing but computing, with slow exits", true, 3)
+	want("nothing but computing, with slow exits", true, 5)
 
 	if s.program(accel.AddressSpace{PageTableRoot: 8192}) == p || s.program(space) != p {
 		t.Error("address spaces share a program")
@@ -130,5 +138,73 @@ func TestSwitchCoherence(t *testing.T) {
 	step(1)
 	if vcpu.runs != 3 || rechecks != 1 {
 		t.Fatalf("%d direct runs, %d rechecks", vcpu.runs, rechecks)
+	}
+}
+
+// The kernel's links to translated code come after a while without direct
+// runs, and are gone before the next one and after a time.
+func TestSwitchLinks(t *testing.T) {
+	user, _ := directFixture(t)
+	d, vcpu := user.direct, &flushingVCPU{}
+	d.vcpu, d.on = vcpu, true
+	var links atomic.Bool
+	d.setLinks = func(on bool) { links.Store(on) }
+	vcpu.run = func(accel.Entry) (accel.Exit, error) {
+		if links.Load() {
+			t.Error("a direct run with links")
+		}
+		return accel.Exit{Reason: accel.Syscall}, nil
+	}
+	if hostIsAMD64 {
+		user.amd64.EnableNative()
+		user.amd64.SetISA(x64.SupportedISA)
+	} else {
+		jit, err := a64.New(user.ram, 1<<20)
+		if err != nil {
+			t.Skip(err)
+		}
+		t.Cleanup(jit.Close)
+		user.arm64JIT = jit
+		user.arm64.SetISA(a64.SupportedISA)
+	}
+	if !user.translatesHostISA() {
+		t.Skip("this host does not translate")
+	}
+	step := func(runs int) {
+		t.Helper()
+		for range runs {
+			if _, err := user.runHostISA(0, 4096, func(cpu, regs uint64) uint64 { return a64.EvSyscall }); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	step(linkAfter - 1)
+	if links.Load() {
+		t.Fatal("links too early")
+	}
+	step(1)
+	if !links.Load() {
+		t.Fatal("no links")
+	}
+	p := d.program(user.addressSpace(0))
+	before := *p
+	step(1)
+	if links.Load() && *p != before {
+		t.Fatal("a run beside the links counts")
+	}
+	p.direct = true
+	step(1)
+	if links.Load() || vcpu.runs != 1 {
+		t.Fatalf("links %t after %d direct runs", links.Load(), vcpu.runs)
+	}
+	p.direct = false
+	step(linkAfter)
+	if !links.Load() {
+		t.Fatal("no links again")
+	}
+	for deadline := time.Now().Add(5 * time.Second); links.Load(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the links stay")
+		}
 	}
 }

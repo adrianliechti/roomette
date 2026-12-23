@@ -240,8 +240,7 @@ func (c *vcpu) decode() accel.Exit {
 func untag(address uint64) uint64 { return address & uint64(int64(address<<8)>>8) }
 
 // CanSwitch implements accel.Switcher.
-func (v *vm) CanSwitch() bool { return zeroBlock() == 4 } // 4<<4 bytes, and allowed
+func (v *vm) CanSwitch() bool { return hostcpu.TranslatedZeroBlock() }
 
-func zeroBlock() uint64
 func cleanData(at unsafe.Pointer, size, line uintptr)
 func counterFrequency() uint64

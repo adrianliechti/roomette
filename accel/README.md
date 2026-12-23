@@ -32,7 +32,7 @@ func runLinux(ctx context.Context, cfg roomette.Config) error {
 | [`hvf.Open`](hvf) | macOS on Apple silicon, for a program [signed with an entitlement](#sign-a-program-for-macos). A process can run one such guest at a time. |
 | [`auto.Open`](auto) | The first of these that the host has. |
 
-The build tags `hvf`, `kvm` and `capybara` make that backend the default for a `Config` that leaves the field unset, on the system that the backend is for. Without a tag an unset field means the translators.
+The build tag `accel` makes `auto.Open` the default for a `Config` that leaves the field unset, on the systems that have a backend. Without the tag an unset field means the translators.
 
 Only an explicit request, in the field or by a tag, probes the host. `Run` returns startup failures to the caller, before the guest starts. Every backend needs a guest with one vCPU and up to 4 GiB of memory. They leave out ARM64 SVE and pointer authentication, and AMD64 AVX-512.
 
@@ -41,11 +41,11 @@ Only an explicit request, in the field or by a tag, probes the host. `Run` retur
 macOS gives a virtual machine only to a program with the entitlement `com.apple.security.hypervisor`. An ad hoc signature is enough on the Mac that built it:
 
 ```sh
-go build -tags hvf -o app .
+go build -tags accel -o app .
 codesign --sign - --force --entitlements tools/hvf/entitlements.plist app
 ```
 
-Sign again after each build. [`tools/hvf/exec.sh`](../tools/hvf/exec.sh) does it for `go run` and `go test`: `go run -tags hvf -exec "$PWD/tools/hvf/exec.sh" ./examples/hello`. Without the signature `hvf.Open` returns `accel.ErrUnavailable`.
+Sign again after each build. [`tools/hvf/exec.sh`](../tools/hvf/exec.sh) does it for `go run` and `go test`: `go run -tags accel -exec "$PWD/tools/hvf/exec.sh" ./examples/hello`. Without the signature `hvf.Open` returns `accel.ErrUnavailable`.
 
 ### What it is good for
 
@@ -67,19 +67,19 @@ On an Apple M4 with macOS 27.3, the median of three runs of [`examples/bench`](.
 
 | Workload | Translated | `hvf` alone | `hvf` |
 | --- | ---: | ---: | ---: |
-| `loop` | 0.770 | 0.239 | 0.243 |
-| `sort` | 0.170 | 0.071 | 0.073 |
-| `gzip` | 0.202 | 0.071 | 0.072 |
-| `sha256` | 0.274 | 0.158 | 0.162 |
-| `spawn x300` | 0.013 | 0.025 | 0.015 |
-| `syscall x600k` | 0.049 | 0.660 | 0.126 |
-| `ping-pong x20k` | 0.339 | 1.578 | 0.470 |
+| `loop` | 0.749 | 0.240 | 0.241 |
+| `sort` | 0.168 | 0.071 | 0.072 |
+| `gzip` | 0.198 | 0.070 | 0.071 |
+| `sha256` | 0.272 | 0.157 | 0.160 |
+| `spawn x300` | 0.014 | 0.024 | 0.016 |
+| `syscall x600k` | 0.048 | 0.646 | 0.068 |
+| `ping-pong x20k` | 0.326 | 1.554 | 0.366 |
 
 ### Programs that change sides
 
-On ARM64 hosts with a hypervisor Roomette translates a program while it calls Linux every microsecond or so, and runs it directly while it computes. A program starts translated, and Roomette [looks again](../direct_switch.go) every few hundred entries. `ROOMETTE_SWITCH=0` has every program of the host's architecture run directly.
+On ARM64 Roomette translates a program while it calls Linux every microsecond or so, and runs it directly while it computes. A program starts translated, and Roomette [looks again](../direct_switch.go) every few hundred entries. While no program runs directly, Linux calls translated code without Go in between, as it does without a backend. `ROOMETTE_SWITCH=0` has every program of the host's architecture run directly.
 
-A backend takes part if its VM implements `accel.Switcher`. What a program learns of its CPU must be the same on both sides, and the backend has to clean the caches when it maps an executable page. KVM on AMD64 and Capybara do not take part yet: there these programs always run directly.
+A backend takes part if its VM implements `accel.Switcher`. What a program learns of its CPU must be the same on both sides, and the backend has to clean the caches when it maps an executable page. AMD64 does not take part yet, with KVM or on Capybara: there these programs always run directly.
 
 ### How the hypervisor backends work
 

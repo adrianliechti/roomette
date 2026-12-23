@@ -823,8 +823,11 @@ func reportX64(s *x64.Stats) {
 
 func (n *userCPU) setARM64ISA(mask uint64) uint64 {
 	n.enter(0)
-	if n.direct != nil && !hostIsAMD64 {
-		mask &= n.direct.supportedFeatures
+	if n.direct != nil {
+		n.direct.unlink() // the next links go by the new features
+		if !hostIsAMD64 {
+			mask &= n.direct.supportedFeatures
+		}
 	}
 	mask = n.arm64.SetISA(mask)
 	n.canTranslateARM64 = a64.Translates(mask)

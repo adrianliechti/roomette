@@ -536,16 +536,35 @@ func Run(parent context.Context, c Config) error {
 		go debug.FreeOSMemory()
 	})
 	// Link the compiled kernel directly to translated blocks when possible.
-	// Go must see every entry for tracing, profiling, serial execution and
-	// switching between translated and accelerated programs.
+	// Go must see every entry for tracing, profiling and serial execution.
+	// Beside an accelerator the links come and go (switcher).
 	var linkMu sync.Mutex
 	linksDisabled := false // under linkMu: the context is done
 	var linkedCPUs []*vcpu // under linkMu
 	linkTranslators := func(v *vcpu) {
-		if v.user.direct != nil || trace != nil || spent != nil || mt != nil || serial {
+		if trace != nil || spent != nil || mt != nil || serial {
 			return
 		}
 		user, inst := v.user, v.inst
+		if d := user.direct; d != nil {
+			d.setLinks = func(on bool) {
+				linkMu.Lock()
+				defer linkMu.Unlock()
+				var a64Code, a64Data, x64Code, x64Data uintptr
+				if on && !linksDisabled {
+					if user.arm64JIT != nil && user.canTranslateARM64 {
+						a64Code, a64Data = user.arm64JIT.Native()
+					}
+					x64Code, x64Data = user.amd64.Native()
+				}
+				inst.SetNative("roomette", "cpu_run", a64Code, a64Data)
+				inst.SetNative("roomette", "cpu_x64_run", x64Code, x64Data)
+			}
+			linkMu.Lock()
+			linkedCPUs = append(linkedCPUs, v)
+			linkMu.Unlock()
+			return
+		}
 		user.linkARM64 = func(on bool) {
 			linkMu.Lock()
 			defer linkMu.Unlock()
@@ -581,6 +600,10 @@ func Run(parent context.Context, c Config) error {
 		cpus := slices.Clone(linkedCPUs)
 		linkMu.Unlock()
 		for _, v := range cpus {
+			if d := v.user.direct; d != nil {
+				d.setLinks(false)
+				continue
+			}
 			v.user.linkARM64(false)
 			v.inst.SetNative("roomette", "cpu_x64_run", 0, 0)
 		}

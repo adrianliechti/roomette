@@ -291,6 +291,11 @@ func (c *CPU) EnableNative() {
 // granted: with fewer the interpreter runs everything.
 func (c *CPU) Translates() bool { return c.eng != nil && c.isa == SupportedISA }
 
+// Pending says whether translated code that the kernel's code ran stopped at
+// an exit that Run is to take (Native): Run is to be called next, as with
+// a64.Engine.Pending.
+func (c *CPU) Pending() bool { return c.eng != nil && c.eng.pending }
+
 func (c *CPU) Close() {
 	if c.eng != nil {
 		c.eng.close()

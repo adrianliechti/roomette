@@ -141,7 +141,9 @@ func (n *userCPU) runner(amd64 bool, fail func(error)) func(cpu, regs uint64) ui
 	if amd64 != hostIsAMD64 {
 		return func(cpu, regs uint64) uint64 {
 			n.direct.handOver()
-			return run(cpu, regs)
+			event := run(cpu, regs)
+			n.direct.ranTranslated()
+			return event
 		}
 	}
 	return func(cpu, regs uint64) uint64 {
@@ -201,8 +203,8 @@ func (n *userCPU) runDirect(cpu, regs uint64) (uint64, error) {
 			start = time.Now()
 		}
 		exit, err := d.vcpu.Run(entry)
-		if d.on && exit.Reason == accel.Syscall {
-			d.exited(time.Since(start))
+		if d.on {
+			d.exited(exit.Reason, time.Since(start))
 		}
 		if err != nil {
 			return 0, fmt.Errorf("run: %w", err)
