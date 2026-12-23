@@ -73,6 +73,10 @@ type state struct {
 	tlb  pageTable
 	jc   [jcSize]jcEntry
 	ring callRing // where the returns of the calls that translated code made go
+	// On an x86-64 host without AVX-512, the low halves of the frame's ZMM0
+	// to ZMM15 as they were at a fault of translated code: of the registers
+	// that a block had borrowed, they are the guest's (engine.giveBack).
+	lent [16][32]byte
 }
 
 // A block is the code of one place in a physical page, whatever address the

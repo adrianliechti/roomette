@@ -67,8 +67,10 @@ type translator struct {
 	asm
 	// Where the code has the budget in the stack pointer: where the block
 	// looks at the budget's region, and the exit of a fault there.
-	budgetAt int
-	budgetID uint32
+	// budgetSig is the signature of the halves that it has in registers there.
+	budgetAt  int
+	budgetID  uint32
+	budgetSig uint64
 
 	e      *engine
 	base   uintptr // host address of b[0]
@@ -1585,7 +1587,7 @@ func (e *engine) place(t *translator) uintptr {
 		hot, cold = t.b[:t.coldAt], t.b[t.coldAt:]
 	}
 	if e.faulting {
-		e.sites = append(e.sites, budgetSite{at: t.addr(t.budgetAt), id: t.budgetID})
+		e.sites = append(e.sites, budgetSite{at: t.addr(t.budgetAt), id: t.budgetID, sig: t.budgetSig})
 	}
 	entry := e.install(hot)
 	e.stubsAt = nil
@@ -1812,6 +1814,9 @@ func (e *engine) emitBlock(b *block, insts []tinst, mem []byte, joined bool) (*t
 		t.lea(true, hRSP, xm(hRSP, -1))
 		charge = len(t.b) - 1
 		t.budgetAt = len(t.b)
+		if t.mapped {
+			t.budgetSig = t.z.sig()
+		}
 		t.mov(true, hB, xm(hRSP, 0))
 	}
 	upper := slices.ContainsFunc(t.z.clean[:], func(m uint64) bool { return m != 0 })

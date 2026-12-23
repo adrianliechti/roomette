@@ -3,6 +3,7 @@ package x64
 import (
 	"cmp"
 	"fmt"
+	"math/bits"
 	"slices"
 	"sync/atomic"
 	"unsafe"
@@ -242,6 +243,20 @@ func (e *Code) emitStubs() {
 	var faulted int
 	if e.faulting {
 		a.movImm(false, slot(slotInfo), faultInfo)
+		if lowZMM() {
+			// The way out stores the host's registers over the frame's,
+			// which has the guest's values of those that the block may have
+			// borrowed (engine.giveBack). hC is free where a block looks at
+			// the budget, as it is for unmap.
+			lent := int32(unsafe.Offsetof(state{}.lent))
+			a.mov(true, hC, slot(slotRegs))
+			a.movdqy(0x7f, 0, xm(hSt, lent))
+			for i := range int32(15) {
+				a.movdqy(0x6f, 0, xm(hC, frameXMM+64*(i+1)))
+				a.movdqy(0x7f, 0, xm(hSt, lent+32*(i+1)))
+			}
+			a.movdqy(0x6f, 0, xm(hSt, lent))
+		}
 		faulted = a.jmp()
 	}
 	resolver := len(a.b)
@@ -505,17 +520,39 @@ func (e *engine) budgetFault() *exitDesc {
 	pc := uintptr(e.st.slot[slotFault])
 	e.lock()
 	i, ok := slices.BinarySearchFunc(e.sites, pc, func(s budgetSite, pc uintptr) int { return cmp.Compare(s.at, pc) })
-	var id uint32
+	var site budgetSite
 	if ok {
-		id = e.sites[i].id
+		site = e.sites[i]
 	}
 	e.unlock()
 	if !ok {
 		panic(fmt.Sprintf("x64: translated code faulted at %#x, at address %#x", pc, e.st.slot[slotFault+1]))
 	}
-	d := e.exits.at(uint64(id))
+	if site.sig != 0 {
+		e.giveBack(site.sig)
+	}
+	d := e.exits.at(uint64(site.id))
 	e.st.slot[slotBudget] += uint64(d.k)
 	return d
+}
+
+// giveBack is translator.unmap for a block that left by a fault with halves
+// of ZMM registers in host registers, whose plan has signature sig: the way
+// out stored those registers as the guest's. The halves go to their places
+// in the frame, and the guest's values of the registers, which the fault's
+// code kept, back to theirs. XMM0 is no block's to borrow.
+func (e *engine) giveBack(sig uint64) {
+	r := e.c.r
+	regs := uint16(sig)
+	for h := sig &^ 0xffff; h != 0; h &= h - 1 {
+		n := bits.TrailingZeros64(h)
+		copy(r.zmm[n&31][32*(n>>5):][:32], r.zmm[bits.TrailingZeros16(regs)][:32])
+		regs &= regs - 1
+	}
+	for b := uint16(sig); b != 0; b &= b - 1 {
+		g := bits.TrailingZeros16(b)
+		copy(r.zmm[g][:32], e.st.lent[g][:])
+	}
 }
 
 // begin readies what the engine has of its own for its code.

@@ -11,7 +11,18 @@ import (
 // general instructions between them, run as random_test.go runs its own,
 // in loops too. On a host without AVX-512 the translator computes them with
 // AVX2 (translate_evex_amd64.go), and a host with it does both.
-func TestRandomEVEXPrograms(t *testing.T) {
+func TestRandomEVEXPrograms(t *testing.T) { randomEVEXPrograms(t) }
+
+// With the budget in slices, which end in the loops: a block that has halves
+// of ZMM registers in host registers then leaves by a fault, and the frame
+// gets the halves and the guest's own values of those registers.
+func TestRandomEVEXSliced(t *testing.T) {
+	defer func() { slicedRandom = false }()
+	slicedRandom = true
+	randomEVEXPrograms(t)
+}
+
+func randomEVEXPrograms(t *testing.T) {
 	withV4(t)
 	hosts := []bool{false}
 	if hostZMM() {

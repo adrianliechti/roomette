@@ -21,12 +21,14 @@ import (
 // instruction that needs them, mapIn puts the guest's values of those
 // registers in the frame and loads the halves, and every way out of the
 // block after it (unmap) stores the halves that the block writes and loads
-// the guest's registers again. A branch to the block's own start keeps
-// them as they are (lateSelf), and a block that would end where another
-// starts goes on past it (emitPast), as loops are made of one block where
-// they can be; else a block that takes the same halves in the same
-// registers gets them as they are (translate_carry_amd64.go). The same
-// registers are the temporaries of the instructions that need some.
+// the guest's registers again; where the budget does not cover the block it
+// leaves by a fault, and the engine does so (giveBack). A branch to the
+// block's own start keeps them as they are (lateSelf), and a block that
+// would end where another starts goes on past it (emitPast), as loops are
+// made of one block where they can be; else a block that takes the same
+// halves in the same registers gets them as they are
+// (translate_carry_amd64.go). The same registers are the temporaries of the
+// instructions that need some.
 //
 // An EVEX instruction of 128 or 256 bits clears the upper half of its
 // destination, and so does a VEX instruction: slotUpper has a byte for each

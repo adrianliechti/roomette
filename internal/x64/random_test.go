@@ -1163,6 +1163,13 @@ func TestRandomProgramsPaged(t *testing.T) {
 	}
 }
 
+// The programs with the budget in slices, which end in their loops.
+func TestRandomProgramsSliced(t *testing.T) {
+	defer func() { slicedRandom = false }()
+	slicedRandom = true
+	randomPrograms(t, 2000)
+}
+
 // pagedRandom has randomRun take the pages of data from the translator's CPU
 // before each run.
 var pagedRandom bool
@@ -1272,6 +1279,22 @@ func randomVectors(r *registers, rng *rand.Rand, seed uint64) {
 	}
 }
 
+// slicedRandom has the translator run the programs a few instructions at a
+// time, so that the budget ends in their loops.
+var slicedRandom bool
+
+// runSliced is run with the budget in slices, and leaves what is left of all
+// of it where run does.
+func runSliced(c *CPU, left, slice uint64) (event uint64) {
+	for event = EvBudget; event == EvBudget && left != 0; {
+		given := min(left, slice)
+		event = run(c, given)
+		left -= given - le.Uint64(c.ram[24:])
+	}
+	le.PutUint64(c.ram[24:], left)
+	return event
+}
+
 func randomRun(pair *randomPair, seed uint64, gen func(seed, at uint64, count int) *randomProgram) (code *randomProgram, problem string) {
 	at := []uint64{0, 0x40, 0xf80, 0xfc8}[seed%4]
 	code = gen(seed, at, 6+int(seed%29))
@@ -1302,9 +1325,12 @@ func randomRun(pair *randomPair, seed uint64, gen func(seed, at uint64, count in
 			randomVectors(r, rand.New(rand.NewPCG(seed, 3)), seed)
 		}
 		ei, en := run(ci, 100000), uint64(0)
-		if pagedRandom {
+		switch {
+		case pagedRandom:
 			en = runPaged(cn, mn, 100000)
-		} else {
+		case slicedRandom:
+			en = runSliced(cn, 100000, 5+seed*7%90)
+		default:
 			en = run(cn, 100000)
 		}
 		if ei == illegal {

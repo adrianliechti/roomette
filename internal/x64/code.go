@@ -95,10 +95,13 @@ type Code struct {
 }
 
 // A budgetSite is where a block of an x86-64 host looks at the budget's
-// region, and the exit that a fault there takes (Code.faulting).
+// region, and the exit that a fault there takes (Code.faulting). Where the
+// block has halves of ZMM registers in host registers by then, sig is the
+// signature of its plan (zplan.sig), else zero.
 type budgetSite struct {
-	at uintptr
-	id uint32
+	at  uintptr
+	id  uint32
+	sig uint64
 }
 
 // faultInfo is what slotInfo has after a fault of translated code: no exit's
