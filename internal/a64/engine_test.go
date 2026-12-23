@@ -845,7 +845,8 @@ func TestChangedBesideCode(t *testing.T) {
 	}
 }
 
-// A loop of directly linked blocks still sees a pending interrupt.
+// A loop of directly linked blocks still sees an interrupt that another CPU
+// raises.
 func TestInterruptInLoop(t *testing.T) {
 	// The goroutine raising the interrupt needs to run while the other
 	// goroutine is in translated code, where Go cannot preempt it.
@@ -853,6 +854,7 @@ func TestInterruptInLoop(t *testing.T) {
 		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(2))
 	}
 	m := newMachine(t)
+	m.e.Share()
 	m.code(codeVA,
 		0x91000400, // add x0, x0, #1
 		0x14000002, // b over the next, into another block

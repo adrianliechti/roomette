@@ -16,7 +16,10 @@ type late struct {
 	k      int    // the block's instructions retired before the stub runs
 	pc     uint64 // lateTaken, lateChain: the target; else the instruction
 	inst   uint32
-	resume int  // lateMiss: where the instruction's code starts
+	resume int   // lateMiss: where the instruction's code starts
+	reg    uint8 // lateLookup: the host register that has the address
+	look   lookup
+	plain  bool // lateChain: the target is the block without shared lookups
 	after  int  // lateMiss: where it ends, if the access may span two pages
 	linked bool // lateChain: the jump already goes to the target's block
 }
@@ -30,6 +33,7 @@ const (
 	lateJump          // the target, in rax, is not in the jump cache
 	lateStep          // the instruction is the reference's after all
 	lateMissAt        // lateMiss of an access whose guest address is in rax: SVE's
+	lateLookup        // lateMiss of a lookup that several accesses share
 )
 
 // xcc is the host's condition for each of the guest's, given the flags as
@@ -56,6 +60,13 @@ type translator struct {
 	exits []int // the block's entries in e.exits
 
 	fpChecked bool // the block has checked the guest's FPCR: fpDefault
+
+	// The lookups that several accesses share. RSI has the host address
+	// that lookup held found for the base register as it was, if held is
+	// not negative. saved says which are in their slots too.
+	sharer
+	held  int
+	saved [lookups]bool
 
 	// The block's stubs, from coldAt in b on, go to the stubs' segment
 	// (Code.cold) at coldBase, and the path before them to hotBase; base
@@ -252,7 +263,15 @@ func (t *translator) probe() {
 }
 
 // jump continues at a guest pc that is known now.
-func (t *translator) jump(target uint64) {
+func (t *translator) jump(target uint64) { t.jumpTo(target, false) }
+
+// jumpTo is jump, with plain to the block that shares no lookups there,
+// which is one of this page.
+func (t *translator) jumpTo(target uint64, plain bool) {
+	off := target & 0xfff
+	if plain {
+		off |= 1
+	}
 	if target>>12 != t.start>>12 {
 		// Another page may be mapped differently by the time this
 		// runs, so the cache of the current mappings decides.
@@ -260,16 +279,16 @@ func (t *translator) jump(target uint64) {
 		t.probe()
 		return
 	}
-	if b := t.page.block(target & 0xfff); b != nil && b.entry != 0 && t.e.linking {
+	if b := t.page.block(off); b != nil && b.entry != 0 && t.e.linking {
 		// Straight there, like a jump that link redirects later: it
 		// has a way back to the engine too, for when the page's code
 		// may have changed.
 		at := t.chain()
 		binary.LittleEndian.PutUint32(t.b[at:], uint32(int64(b.entry)-int64(t.base)-int64(at)-4))
-		t.late = append(t.late, late{kind: lateChain, at: at, pc: target, linked: true})
+		t.late = append(t.late, late{kind: lateChain, at: at, pc: target, linked: true, plain: plain})
 		return
 	}
-	t.late = append(t.late, late{kind: lateChain, at: t.chain(), pc: target})
+	t.late = append(t.late, late{kind: lateChain, at: t.chain(), pc: target, plain: plain})
 }
 
 // chain is jmp for a jump that link redirects later. In code that several
@@ -333,6 +352,56 @@ func (t *translator) checkAt(a uint8, disp int32, size int, write bool, inst uin
 	return xmi(rax, a, 0, disp)
 }
 
+// leadLookup looks up the bytes of l for the accesses that share it: a is the
+// host register with the guest address, without what an instruction adds to
+// it.
+func (t *translator) leadLookup(i int, a uint8, inst uint32, resume int) {
+	l := t.looks[i]
+	t.lea(true, rcx, xm(a, int32(l.hi)-1))
+	t.shift(xShr, true, xr(rcx), 12)
+	t.lea(true, rdx, xm(a, int32(l.lo)))
+	t.shift(xShr, true, xr(rdx), 7)
+	t.aluImm(xAnd, false, xr(rdx), (tlbSize-1)<<5)
+	off := int32(0)
+	if l.write {
+		off = 16
+	}
+	t.alu(xCmp, true, rcx, xmi(xSt, rdx, 0, off))
+	t.late = append(t.late, late{kind: lateLookup, at: t.jcc(ccNE), k: t.n, pc: t.pc, inst: inst, resume: resume, reg: a, look: l})
+	t.mov(true, rsi, xmi(xSt, rdx, 0, off+8))
+	t.lea(true, rsi, xmi(rsi, a, 0, 0))
+	t.held, t.saved[i], t.rsi = i, false, false
+}
+
+// keep puts what RSI has in its slot, if an access after this one uses it
+// and it is not there yet.
+func (t *translator) keep() {
+	if i := t.held; i >= 0 && !t.saved[i] && t.looks[i].live && t.looks[i].last > t.pc {
+		t.movTo(true, slot(slotLookup+i), rsi)
+		t.saved[i], t.rsi = true, false
+	}
+}
+
+// hold makes RSI have what lookup i found.
+func (t *translator) hold(i int) {
+	if t.held != i {
+		t.keep()
+		t.mov(true, rsi, slot(slotLookup+i))
+		t.held, t.rsi = i, false
+	}
+}
+
+// did follows an instruction that was translated, for the lookups.
+func (t *translator) did(inst uint32) {
+	if t.rsi {
+		if t.held >= 0 && !t.saved[t.held] {
+			t.looks[t.held].live = false
+		}
+		t.held, t.rsi = -1, false
+	}
+	t.ran(inst)
+}
+
 // loadSized reads 1, 2, 4 or 8 bytes with the rest of dst clear.
 func (t *translator) loadSized(dst uint8, src opnd, bytes uint8) {
 	switch bytes {
@@ -366,9 +435,19 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 	if m.Prefetch {
 		return true
 	}
+	share, leads := t.share(t.pc, t.n, &m)
+	if leads {
+		if t.held == share {
+			t.held = -1 // what it had is of no more use
+		}
+		t.keep()
+	}
 	resume := len(t.b)
 	first, checked := xm(rax, 0), false // where the host has the first byte
 	switch {
+	case share >= 0 && !leads:
+		t.hold(share)
+		first, checked = xm(rsi, int32(t.looks[share].moved+m.Disp)), true
 	case m.Kind == MLiteral:
 		t.pcConst(rax, t.pc+uint64(m.Lit))
 	case m.Regoff && m.Option&3 == 3 && m.Shift <= 3 && pinOf[m.Base] != 0 && m.Rm != 31 && pinOf[m.Rm] != 0:
@@ -401,9 +480,19 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 		} else {
 			t.load(true, rax, m.Base, true)
 		}
+		if leads {
+			t.leadLookup(share, a, inst, resume)
+			first, checked = xm(rsi, int32(m.Disp)), true
+			break
+		}
 		first, checked = t.checkAt(a, int32(m.Disp), int(m.Total), m.Store, inst, resume), true
 	}
-	if !checked {
+	switch {
+	case checked:
+	case leads:
+		t.leadLookup(share, rax, inst, resume)
+		first = xm(rsi, 0)
+	default:
 		t.check(int(m.Total), m.Store, inst, resume)
 	}
 	el := func(off int32) opnd {
@@ -1613,6 +1702,9 @@ func (e *Engine) translate(pc uint64, pg *page) *block {
 	ppn := pg.ppn
 	phys := ppn<<12 | pc&0xfff
 	b := &block{key: blockKey(phys), page: pg}
+	if e.plain {
+		b.key |= 1
+	}
 	pg.insert(b)
 	if !e.reserve(hotRoom, stubRoom) {
 		e.Stats.Untranslated++
@@ -1627,10 +1719,16 @@ func (e *Engine) translate(pc uint64, pg *page) *block {
 	// the block is compared with later, and not from what it has now:
 	// another CPU of the guest may be storing into it.
 	code := pg.was[pc&0xfff:]
+	t.held = -1
+	if !e.plain {
+		t.code, t.from = code, pc
+	}
 
-	t.mov(true, rax, slot(slotIRQ))
-	t.aluImm(xCmp, false, xm(rax, 0), 0)
-	t.late = append(t.late, late{kind: lateIRQ, at: t.jcc(ccNE), pc: pc})
+	if e.shared {
+		t.mov(true, rax, slot(slotIRQ))
+		t.aluImm(xCmp, false, xm(rax, 0), 0)
+		t.late = append(t.late, late{kind: lateIRQ, at: t.jcc(ccNE), pc: pc})
+	}
 	// The block is charged in full before it runs.
 	t.aluImm(xSub, true, xr(xLeft), 1)
 	charge := len(t.b) - 1
@@ -1638,7 +1736,8 @@ func (e *Engine) translate(pc uint64, pg *page) *block {
 
 	ended := false
 	for t.n < maxBlock && t.pc>>12 == pc>>12 && len(t.b) < pathEnd {
-		ok, end := t.one(binary.LittleEndian.Uint32(code[t.pc-pc:]))
+		inst := binary.LittleEndian.Uint32(code[t.pc-pc:])
+		ok, end := t.one(inst)
 		if !ok {
 			break
 		}
@@ -1646,6 +1745,7 @@ func (e *Engine) translate(pc uint64, pg *page) *block {
 			ended = true
 			break
 		}
+		t.did(inst)
 		t.n++
 		t.pc += 4
 	}
@@ -1720,7 +1820,7 @@ func (t *translator) stub(l late) {
 		// The jump itself is what gets patched later, to a block
 		// and back to here.
 		stub := t.base + uintptr(len(t.b))
-		id := t.exit(exitDesc{kind: xChain, pc: l.pc, site: t.addr(l.at) - 1, stub: stub, k: t.n})
+		id := t.exit(exitDesc{kind: xChain, pc: l.pc, site: t.addr(l.at) - 1, stub: stub, k: t.n, plain: l.plain})
 		if l.linked {
 			t.page.links = append(t.page.links, uint64(id))
 		}
@@ -1733,6 +1833,19 @@ func (t *translator) stub(l late) {
 			d.after = t.addr(l.after)
 		}
 		t.exit(d)
+	case lateLookup:
+		// The page may be missing, or the bytes in two pages: those
+		// are for the block without shared lookups.
+		m, _ := DecodeMem(l.inst)
+		t.lea(true, rax, xm(l.reg, int32(l.look.lo)))
+		t.shift(xShr, true, xr(rax), 12)
+		t.alu(xCmp, true, rax, xr(rcx))
+		two := t.jcc(ccNE)
+		t.exit(exitDesc{kind: xLookup, pc: l.pc, inst: l.inst, resume: t.addr(l.resume), k: l.k,
+			from: int32(l.look.lo - m.Disp), to: int32(l.look.hi - m.Disp), write: l.look.write})
+		t.bind(two)
+		t.aluImm(xAdd, true, xr(xLeft), int32(t.n-l.k))
+		t.jumpTo(l.pc, true)
 	case lateStep:
 		t.exit(exitDesc{kind: xStep, pc: l.pc, k: l.k})
 	case lateIRQ:

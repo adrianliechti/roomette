@@ -173,8 +173,8 @@ func emptySet(i uint64) jcEntry { return jcEntry{pc: noPC(i), pc2: noPC(i)} }
 type blockKey uint64
 
 type block struct {
-	key   blockKey
-	entry uintptr // 0: its first instruction is not translated
+	key   blockKey // one more for a plain block
+	entry uintptr  // 0: its first instruction is not translated
 	n     int
 	steps int    // without an entry: how many instructions in a row are not
 	span  uint16 // the bytes of the page, from where it starts, that it was made from
@@ -266,7 +266,8 @@ func (pg *page) at(off uint64) int {
 	return i
 }
 
-// block returns the block that starts at offset off of the page, or nil.
+// block returns the block that starts at offset off of the page, or nil: for
+// an offset plus one, the plain one there (lookup.go).
 func (pg *page) block(off uint64) *block {
 	if i := pg.at(off); i < len(pg.blocks) && uint64(pg.blocks[i].key)&0xfff == off {
 		return pg.blocks[i]
@@ -295,6 +296,7 @@ const (
 	xStep          // the instruction at pc is the reference's
 	xEvent         // the kernel gets event inst, with pc as the guest's
 	xICache        // the guest invalidated the instruction cache at the address in slotAux; continue at pc
+	xLookup        // the instruction at pc looked up a page for others too, which is not in the table
 )
 
 type exitDesc struct {
@@ -308,6 +310,11 @@ type exitDesc struct {
 	resume uintptr // xMiss: the instruction's code
 	after  uintptr // xMiss: the code of what follows it
 	steps  int     // xStep: instructions for the reference, if more than one
+	// xLookup: the bytes looked up, from the instruction's own, and
+	// whether the page has to take stores.
+	from, to int32
+	write    bool
+	plain    bool // xChain: continue in the block without shared lookups
 }
 
 // Stats counts what the engine did.
@@ -369,6 +376,8 @@ type Engine struct {
 	// near says that a branch of the page's own code leads to the block
 	// to find.
 	near bool
+	// plain says that the block to find is the one without shared lookups.
+	plain bool
 	// linking says that the block that translate makes may branch
 	// straight to the other blocks of its page.
 	linking bool
@@ -879,7 +888,7 @@ func (e *Engine) Opened(page []byte) {
 func (e *Engine) refresh(pg *page, now []byte) bool {
 	now = e.snapshot(now)
 	for _, b := range pg.blocks {
-		from := uint64(b.key) & 0xfff
+		from := uint64(b.key) & 0xffc
 		to := min(from+uint64(b.span), 1<<12)
 		if !bytes.Equal(now[from:to], pg.was[from:to]) {
 			return false
@@ -972,7 +981,7 @@ func (e *Engine) revalidate(v *view, now []byte) {
 	e.unlink(pg)
 	kept := pg.blocks[:0]
 	for _, b := range pg.blocks {
-		from := uint64(b.key) & 0xfff
+		from := uint64(b.key) & 0xffc
 		to := min(from+uint64(b.span), 1<<12)
 		if bytes.Equal(now[from:to], pg.was[from:to]) {
 			kept = append(kept, b)
@@ -1014,7 +1023,7 @@ func (e *Engine) icache(va uint64) {
 // translated instructions and the ahead after them that it leaves to the
 // reference by name, which are worth another look when they change.
 func (e *Engine) extent(b *block, n, ahead int) {
-	b.span = uint16(min(4*uint64(n+ahead), 1<<12-uint64(b.key)&0xfff))
+	b.span = uint16(min(4*uint64(n+ahead), 1<<12-uint64(b.key)&0xffc))
 }
 
 // unmap takes guest page vpn out of what says where code is, so that code
@@ -1088,6 +1097,24 @@ func (e *Engine) find(pc uint64) (b *block, once bool) {
 	return b, once
 }
 
+// findPlain is find for the block without shared lookups (lookup.go), which
+// only the other block there leads to.
+func (e *Engine) findPlain(pc uint64) (b *block, once bool) {
+	e.near, e.plain = true, true
+	b, once = e.find(pc)
+	e.near, e.plain = false, false
+	return b, once
+}
+
+// offset is what the page of pc has the block at pc under that find is to
+// return.
+func (e *Engine) offset(pc uint64) uint64 {
+	if e.plain {
+		return pc&0xfff | 1
+	}
+	return pc & 0xfff
+}
+
 // quick is find without the code's lock, which the engines of a guest whose
 // programs start take turns for: another one may have it for as long as it
 // makes a block. It returns a block of the page's far, if this engine may
@@ -1114,7 +1141,7 @@ func (e *Engine) findIn(pc uint64, v *view, fresh, keep bool) (b *block, once bo
 	// the code there, and says so only where it changed code.
 	// If only other bytes than those of its blocks changed, that is all.
 	now := e.PageBytes(ppn)
-	b = pg.block(pc & 0xfff)
+	b = pg.block(e.offset(pc))
 	if fresh || v.loose || v.gen != pg.gen.Load() || b == nil && !bytes.Equal(now, pg.was) && !e.refresh(pg, now) {
 		e.Stats.Sums++
 		if v.loose && !keep {
@@ -1138,7 +1165,7 @@ func (e *Engine) findIn(pc uint64, v *view, fresh, keep bool) (b *block, once bo
 		e.xput(vpn, ppn)
 		v.note(vpn)
 		e.lead(v, pc)
-		b = pg.block(pc & 0xfff)
+		b = pg.block(e.offset(pc))
 	} else if v.led != e.jcGen {
 		// The jump cache was emptied since, and the executable pages
 		// were not (a switch to an address space that the engine kept).
@@ -1224,7 +1251,7 @@ func (e *Engine) findLoose(pc uint64, v *view) *block {
 	pg := v.pg
 	now, off := e.PageBytes(pg.ppn), pc&0xfff
 	for range 2 {
-		b := pg.block(off)
+		b := pg.block(e.offset(pc))
 		if b == nil {
 			if !bytes.Equal(now, pg.was) {
 				e.revalidate(v, now)
@@ -1334,6 +1361,18 @@ func (e *Engine) fill(regs []byte, d *exitDesc) uintptr {
 	return 0
 }
 
+// fillLookup makes the table hold the page of a lookup that several accesses
+// share, and reports whether it does: not if their bytes are in two pages,
+// or the page is not one that they may all reach. The accesses then look up
+// their own, and whatever has to happen for one of them does there.
+func (e *Engine) fillLookup(regs []byte, d *exitDesc) bool {
+	va := e.address(regs, e.access(d.inst), e.pcOf(d))
+	from, to := va+uint64(int64(d.from)), va+uint64(int64(d.to))
+	ok := from>>12 == (to-1)>>12 && e.fillPage(memOp{Store: d.write}, from, d.inst)
+	e.faulted = false
+	return ok
+}
+
 func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 	vpn := va >> 12
 	i := uint32(vpn & (tlbSize - 1))
@@ -1425,16 +1464,14 @@ func (e *Engine) Run(cpu, regsAt uint64, fresh bool) (steps uint64, event int) {
 	}
 	st := e.st // the address space's
 	budget := e.U64(uint64(cpu) + CPUBudget)
+	// Slot zero stays zero and supplies the value for a null IRQ pointer.
+	irqWord := (*uint32)(unsafe.Pointer(&st.pre[0]))
+	if irq := e.U64(uint64(cpu) + 16); irq != 0 {
+		irqWord = (*uint32)(unsafe.Pointer(&e.RAM[irq:][:4][0]))
+	}
 	if !took {
 		st.pre[slotBudget] = budget
-		irq := e.U64(uint64(cpu) + 16)
-		// Slot zero stays zero and supplies the value for a null IRQ
-		// pointer.
-		st.pre[slotIRQ] = uint64(uintptr(unsafe.Pointer(&st.pre[0])))
-		if irq != 0 {
-			word := e.RAM[irq:][:4]
-			st.pre[slotIRQ] = uint64(uintptr(unsafe.Pointer(&word[0])))
-		}
+		st.pre[slotIRQ] = uint64(uintptr(unsafe.Pointer(irqWord)))
 		e.syncIn(regs)
 		if fresh {
 			// Every return from the kernel clears the monitor.
@@ -1456,18 +1493,35 @@ func (e *Engine) Run(cpu, regsAt uint64, fresh bool) (steps uint64, event int) {
 	}
 
 	chained := false // the exit was a branch of the page's own code
+	plain := false   // the block to run is the one without shared lookups
 run:
 	for {
 		var entry uintptr
 		if !took {
+			// With one CPU nothing raises an interrupt while translated
+			// code runs, and its blocks do not look for one.
+			if !e.shared && *irqWord != 0 {
+				event = evInterrupt
+				break run
+			}
 			// A branch to a tagged address leaves the code through its
 			// probe of the jump cache, which has no such address.
 			pc = untag(pc)
 			i := jcIndex(pc)
-			switch j := &st.jc[i]; pc {
-			case j.pc:
+			switch j := &st.jc[i]; {
+			case plain:
+				b, once := e.findPlain(pc)
+				if b == nil || b.entry == 0 {
+					e.Stats.Why[0]++
+					break run
+				}
+				if once {
+					e.markRan(pc >> 12)
+				}
+				entry = b.entry
+			case pc == j.pc:
 				entry = uintptr(j.host)
-			case j.pc2:
+			case pc == j.pc2:
 				entry = uintptr(j.host2)
 			default:
 				e.near = chained
@@ -1492,7 +1546,7 @@ run:
 			}
 			st.pre[slotPage] = pc &^ 0xfff
 		}
-		chained = false
+		chained, plain = false, false
 		for {
 			if !took {
 				st.pre[slotResume] = uint64(entry)
@@ -1507,13 +1561,24 @@ run:
 			}
 			took = false
 			d := e.exits.at(st.pre[slotInfo])
+			if d.kind == xLookup {
+				e.Stats.Misses++
+				if e.fillLookup(regs, d) {
+					entry = d.resume
+					e.Stats.Fills++
+					continue
+				}
+				st.pre[slotBudget] += d.refund
+				pc, plain = e.pcOf(d), true
+				break
+			}
 			if d.kind != xMiss {
 				switch pc = e.pcOf(d); d.kind {
 				case xJump:
 					pc = st.pre[slotAux]
 				case xChain:
 					e.link(st.pre[slotInfo])
-					chained = true
+					chained, plain = true, d.plain
 				case xICache:
 					e.icache(st.pre[slotAux])
 				case xBudget:
@@ -1650,9 +1715,9 @@ func (e *Engine) pcOf(d *exitDesc) uint64 { return e.st.pre[slotPage] + d.pc }
 func (e *Engine) link(id uint64) {
 	d := e.exits.at(id)
 	site, pc, resets := d.site, e.pcOf(d), e.resets
-	e.near = true
+	e.near, e.plain = true, d.plain
 	b, once := e.find(pc)
-	e.near = false
+	e.near, e.plain = false, false
 	if b == nil || b.entry == 0 || once {
 		return
 	}

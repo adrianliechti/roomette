@@ -24,6 +24,8 @@ type late struct {
 	store bool
 	disp  int64
 	code  func() // lateCode: emits the stub
+	look  lookup
+	plain bool // lateChain: the target is the block without shared lookups
 }
 
 const (
@@ -39,6 +41,7 @@ const (
 	lateChain         // the target's block is not known yet
 	lateJump          // the target, in rT0, is not in the jump cache
 	lateStack         // an access through the stack pointer is not in the stack's page
+	lateLookup        // lateMiss of a lookup that several accesses share, with the last byte's address in rT0
 )
 
 type translator struct {
@@ -60,7 +63,19 @@ type translator struct {
 	coldOn, inCold    bool
 	hot, coldW        []uint32
 	hotBase, coldBase uintptr
+
+	// The lookups that several accesses share, in blocks without SVE. rT1
+	// has the host address that lookup held found for the base register as
+	// it was, if held is not negative, and so have the lookups' slots.
+	// The words up to own leave it there, whatever they look like.
+	sharer
+	held, own int
 }
+
+// lookupSlots are where a block has what its lookups found. The first is
+// SVE's otherwise, and the others a store exclusive's, after which no lookup
+// is good any more.
+var lookupSlots = [lookups]int{slotStraddle, slotSpare, slotSpare2}
 
 // toCold has the words that follow go to the stubs' segment, and toHot to
 // the path's.
@@ -241,21 +256,25 @@ func (t *translator) jump(target uint64) {
 		t.probe()
 		return
 	}
-	t.chain(target, 0)
+	t.chain(target, 0, false)
 }
 
 // chain emits a branch to target, in the block's page: B, or BL if link is
-// 1<<31.
-func (t *translator) chain(target uint64, link uint32) {
-	if b := t.page.block(target & 0xfff); b != nil && b.entry != 0 && t.e.linking {
+// 1<<31. plain says that it is to the block there that shares no lookups.
+func (t *translator) chain(target uint64, link uint32, plain bool) {
+	off := target & 0xfff
+	if plain {
+		off |= 1
+	}
+	if b := t.page.block(off); b != nil && b.entry != 0 && t.e.linking {
 		// Straight there, like a branch that link redirects later: it
 		// has a way back to the engine too, for when the page's code
 		// may have changed.
-		t.late = append(t.late, late{kind: lateChain, branch: t.pos(), pc: target, linked: true})
+		t.late = append(t.late, late{kind: lateChain, branch: t.pos(), pc: target, linked: true, plain: plain})
 		t.emit(bAbs(t.base, t.pos(), b.entry) | link)
 		return
 	}
-	t.late = append(t.late, late{kind: lateChain, branch: t.pos(), pc: target})
+	t.late = append(t.late, late{kind: lateChain, branch: t.pos(), pc: target, plain: plain})
 	t.emit(0x14000000 | link)
 }
 
@@ -457,6 +476,82 @@ func (t *translator) stackStub(l late) {
 	t.emit(bAbs(t.base, t.pos(), t.at(l)+4))
 }
 
+// leadLookup looks up the bytes of t.looks[i] for the accesses that share it, and
+// leaves the host's address for the guest's in b in rT1: b is a guest
+// register's, or rT0. save says that rT1 will not do for all of them.
+func (t *translator) leadLookup(i int, b uint32, inst uint32, resume int, save bool) {
+	l := t.looks[i]
+	src := b
+	if l.lo != 0 {
+		t.addImm(rT1, b, l.lo)
+		src = rT1
+	}
+	t.emit(0x92740000 | (tlbBits-1)<<10 | src<<5 | rT1) // and x17, src, #(tlbSize-1)<<12
+	t.addImm(rT0, b, l.hi-1)
+	t.emit(0x8b401c00 | rT1<<16 | rSt<<5 | rT1)         // add x17, x27, x17, lsr #7
+	off := int64(0)
+	if l.write {
+		off = 16
+	}
+	t.ldpX(rT2, rT1, rT1, off)
+	t.emit(0xca400000 | rT0<<16 | 12<<10 | rT2<<5 | rT2) // eor x26, x26, x16, lsr #12
+	t.late = append(t.late, late{kind: lateLookup, branch: t.cbnz(rT2), k: t.n, pc: t.pc, inst: inst, resume: resume, look: l})
+	if b == rT0 {
+		t.addImm(rT0, rT0, 1-l.hi)
+	}
+	t.emit(0x8b000000 | b<<16 | rT1<<5 | rT1) // add x17, x17, b
+	if save {
+		t.storeSlot(rT1, lookupSlots[i])
+	}
+	t.held = i
+}
+
+// reaches says whether an access has a form for d bytes from its base.
+func (m *memOp) reaches(d int64) bool {
+	e := int64(m.Elem)
+	if m.Kind == MPair {
+		return d%e == 0 && d >= -64*e && d < 64*e
+	}
+	return d%e == 0 && d >= 0 && d < 4096*e || d >= -256 && d < 256
+}
+
+// near makes the access m, which is inst, d bytes from the host address in
+// rT1. rt and rt2 are the host's data registers.
+func (t *translator) near(inst uint32, m memOp, d int64, rt, rt2 uint32) {
+	if !m.reaches(d) {
+		t.addImm(rT1, rT1, d)
+		t.held, d = -1, 0
+	}
+	e := int64(m.Elem)
+	switch op := inst & (3<<30 | 1<<26 | 3<<22); {
+	case m.Kind == MPair:
+		op = inst & (3<<30 | 1<<26 | 1<<22)
+		t.emit(0x29000000 | op | uint32(d/e)&0x7f<<15 | rt2<<10 | rT1<<5 | rt)
+	case d >= 0 && d%e == 0:
+		t.emit(0x39000000 | op | uint32(d/e)<<10 | rT1<<5 | rt)
+	default:
+		t.emit(0x38000000 | op | uint32(d)&0x1ff<<12 | rT1<<5 | rt)
+	}
+}
+
+// did follows an instruction that was translated, for the lookups. mark and
+// lates are what the block had before it: rT1 is good for the next one if
+// no word can have changed it, nor a stub that comes back to the path.
+func (t *translator) did(inst uint32, mark, lates int) {
+	for _, w := range t.w[max(mark, t.own):] {
+		if w&31 == rT1 || w>>5&31 == rT1 || w>>10&31 == rT1 || w>>16&31 == rT1 {
+			t.held = -1
+			break
+		}
+	}
+	for _, l := range t.late[lates:] {
+		if l.kind != lateTaken && l.kind != lateLookup {
+			t.held = -1
+		}
+	}
+	t.ran(inst)
+}
+
 // mem translates a load or store.
 func (t *translator) mem(inst uint32, m memOp) bool {
 	if m.Prefetch {
@@ -474,10 +569,26 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 	default:
 		base = func(scratch uint32) uint32 { return t.getReg(m.Base, scratch) }
 	}
+	share, leads := t.share(t.pc, t.n, &m)
+	if leads {
+		l := t.looks[share]
+		save := l.last != t.pc+4 || !m.reaches(m.Disp)
+		b := uint32(rT0)
+		if m.Regoff {
+			t.emit(0x8b200000 | t.getReg(m.Rm, rT1)<<16 | uint32(m.Option)<<13 | uint32(m.Shift)<<10 | base(rT0)<<5 | rT0)
+		} else {
+			b = base(rT0)
+		}
+		t.leadLookup(share, b, inst, resume, save)
+	} else if share >= 0 && t.held != share {
+		t.loadSlot(rT1, lookupSlots[share])
+		t.held = share
+	}
 	rm := uint32(rZR)
 	direct := uint32(rZR) // the register with the guest address, if the access can use it
 	dataScratch := [...]uint32{rT0, rT2}
 	switch {
+	case share >= 0:
 	case m.Regoff:
 		// add x16, base, rm, extend #shift
 		rm = t.getReg(m.Rm, rT1)
@@ -502,10 +613,10 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 			direct = b
 		}
 	}
-	if direct == rZR {
+	if direct == rZR && share < 0 {
 		t.emit(0x8b000000 | base(rT0)<<16 | rT1<<5 | rT1) // add x17, x17, base
 	}
-	if m.Regoff {
+	if m.Regoff && share < 0 {
 		// The index again, now that rT1 is the base.
 		rm = t.getReg(m.Rm, rT0)
 		inst = inst&^(31<<16) | rm<<16
@@ -533,14 +644,16 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 		}
 	}
 
-	switch m.Kind {
-	case MLiteral:
+	switch {
+	case share >= 0:
+		t.near(inst, m, t.looks[share].moved+m.Disp, rt, rt2)
+	case m.Kind == MLiteral:
 		op := [...]uint32{0xb9400000, 0xf9400000, 0xb9800000}[inst>>30]
 		if m.Vec {
 			op = [...]uint32{0xbd400000, 0xfd400000, 0x3dc00000}[inst>>30]
 		}
 		t.emit(op | rT1<<5 | rt)
-	case MPair:
+	case m.Kind == MPair:
 		w := inst&^(31<<10|31<<5|31) | rt2<<10 | rT1<<5 | rt
 		if form := inst >> 23 & 3; form&1 != 0 {
 			w = w&^(3<<23) | 2<<23 // signed offset
@@ -583,6 +696,9 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 			t.addImm(uint32(gmap[m.Base]), uint32(gmap[m.Base]), m.Wdisp)
 		}
 	}
+	if share >= 0 {
+		t.own = t.pos()
+	}
 	return true
 }
 
@@ -623,7 +739,7 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 				t.n++
 				t.call(func() {
 					if target>>12 == t.start>>12 {
-						t.chain(target, 1<<31)
+						t.chain(target, 1<<31, false)
 						return
 					}
 					t.pcConst(rT0, target, rT1)
@@ -749,6 +865,7 @@ func (t *translator) pass(code []byte, limit, words int, count bool) (ended, ful
 			return false, true
 		}
 		inst := binary.LittleEndian.Uint32(code[t.pc-t.start:])
+		mark, lates := t.pos(), len(t.late)
 		ok, end := t.one(inst)
 		if !ok {
 			break
@@ -759,6 +876,7 @@ func (t *translator) pass(code []byte, limit, words int, count bool) (ended, ful
 		if end {
 			return true, false
 		}
+		t.did(inst, mark, lates)
 		t.n++
 		t.pc += 4
 	}
@@ -801,6 +919,9 @@ func (e *Engine) translate(pc uint64, pg *page) *block {
 	ppn := pg.ppn
 	phys := ppn<<12 | pc&0xfff
 	b := &block{key: blockKey(phys), page: pg}
+	if e.plain {
+		b.key |= 1
+	}
 	pg.insert(b)
 	if !e.reserve(pathRoom+4*stubBound, stubRoom) {
 		e.Stats.Untranslated++
@@ -825,12 +946,18 @@ func (e *Engine) translate(pc uint64, pg *page) *block {
 		t.base = e.codeBase + uintptr(e.pos)
 	} else {
 		t.coldOn, t.coldBase, t.coldW = true, e.codeBase+uintptr(e.cold), e.coldWords[:0]
+		if !e.plain {
+			t.code, t.from = code, pc
+		}
 	}
+	t.held = -1
 	t.hotBase = t.base
 
-	t.loadSlot(rT0, slotIRQ)
-	t.ldrW(rT0, rT0, 0)
-	t.late = append(t.late, late{kind: lateIRQ, branch: t.cbnz(rT0), pc: pc})
+	if e.shared {
+		t.loadSlot(rT0, slotIRQ)
+		t.ldrW(rT0, rT0, 0)
+		t.late = append(t.late, late{kind: lateIRQ, branch: t.cbnz(rT0), pc: pc})
+	}
 	// The block is charged in full before it runs.
 	charge := t.pos()
 	t.emit(0xd1000000 | rBudget<<5 | rBudget) // sub x29, x29, #n
@@ -932,7 +1059,7 @@ func (t *translator) stub(l late) {
 		if !l.linked {
 			t.bindLate(l)
 		}
-		id := t.exit(exitDesc{kind: xChain, pc: l.pc, site: t.at(l), stub: stub, k: t.n})
+		id := t.exit(exitDesc{kind: xChain, pc: l.pc, site: t.at(l), stub: stub, k: t.n, plain: l.plain})
 		if l.linked {
 			t.page.links = append(t.page.links, uint64(id))
 		}
@@ -946,6 +1073,19 @@ func (t *translator) stub(l late) {
 			d.after = t.hotBase + 4*uintptr(l.after)
 		}
 		t.exit(d)
+	case lateLookup:
+		// The page may be missing, or the bytes in two pages: those
+		// are for the block without shared lookups.
+		m, _ := DecodeMem(l.inst)
+		t.addImm(rT1, rT0, l.look.lo+1-l.look.hi)
+		t.emit(0xca000000 | rT0<<16 | rT1<<5 | rT1) // eor x17, x17, x16
+		t.emit(0xd34cfc00 | rT1<<5 | rT1)           // lsr x17, x17, #12
+		two := t.cbnz(rT1)
+		t.exit(exitDesc{kind: xLookup, pc: l.pc, inst: l.inst, resume: t.hotBase + 4*uintptr(l.resume), k: l.k,
+			from: int32(l.look.lo - m.Disp), to: int32(l.look.hi - m.Disp), write: l.look.write})
+		t.bind(two)
+		t.addImm(rBudget, rBudget, int64(t.n-l.k))
+		t.chain(l.pc, 0, true)
 	case lateStack:
 		t.stackStub(l)
 	case lateStep:
