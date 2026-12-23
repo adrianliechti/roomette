@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/adrianliechti/roomette/accel"
 )
 
 // A guest prints the same on translated code as on the Go interpreter: integer and
@@ -32,21 +34,21 @@ $B awk 'BEGIN { for (i = 1; i <= 20000; i++) s += sqrt(i) * 1.5 / (i % 7 + 1); p
 i=0; while [ $i -lt 20 ]; do $B true; i=$((i+1)); done; echo "spawned $i"
 exec $B poweroff -f
 `
-	boot := func(native string) string {
-		t.Setenv("ROOMETTE_NATIVE", native)
+	boot := func(debug string) string {
+		t.Setenv("ROOMETTE_DEBUG", debug)
 		// The interpreted checksum workload takes over three minutes under -race.
 		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 		defer cancel()
 		var console bytes.Buffer
-		err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: map[string][]byte{"init": []byte(script)}})
+		err := Run(ctx, Config{Kernel: Bundle, Accelerator: accel.None, Console: &console, InitFiles: map[string][]byte{"init": []byte(script)}})
 		if err != nil {
-			t.Fatalf("ROOMETTE_NATIVE=%q: %v\n%s", native, err, console.String())
+			t.Fatalf("ROOMETTE_DEBUG=%q: %v\n%s", debug, err, console.String())
 		}
 		// The kernel's own last line has a time in it.
 		out, _, _ := strings.Cut(console.String(), "[ ")
 		return out
 	}
-	want, got := boot("0"), boot("")
+	want, got := boot("interpret=all"), boot("")
 	if !strings.Contains(want, "spawned 20") {
 		t.Fatalf("the guest did not finish:\n%s", want)
 	}
@@ -90,18 +92,18 @@ func TestNativeInstructions(t *testing.T) {
 	}
 	script.WriteString("exec $B poweroff -f\n")
 	files["init"] = []byte(script.String())
-	boot := func(native string) string {
-		t.Setenv("ROOMETTE_NATIVE", native)
+	boot := func(debug string) string {
+		t.Setenv("ROOMETTE_DEBUG", debug)
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 		defer cancel()
 		var console bytes.Buffer
-		if err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: files}); err != nil {
-			t.Fatalf("ROOMETTE_NATIVE=%q: %v\n%s", native, err, console.String())
+		if err := Run(ctx, Config{Kernel: Bundle, Accelerator: accel.None, Console: &console, InitFiles: files}); err != nil {
+			t.Fatalf("ROOMETTE_DEBUG=%q: %v\n%s", debug, err, console.String())
 		}
 		out, _, _ := strings.Cut(console.String(), "[ ")
 		return out
 	}
-	want, got := boot("0"), boot("")
+	want, got := boot("interpret=all"), boot("")
 	if strings.Count(want, "status 0") != len(names) {
 		t.Fatalf("the tests did not all pass on the reference:\n%s", want)
 	}

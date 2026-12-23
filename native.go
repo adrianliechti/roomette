@@ -9,7 +9,6 @@ import (
 	"os"
 	"slices"
 	"sort"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +17,7 @@ import (
 	"github.com/adrianliechti/roomette/accel"
 	"github.com/adrianliechti/roomette/internal/a64"
 	"github.com/adrianliechti/roomette/internal/host"
+	"github.com/adrianliechti/roomette/internal/settings"
 	"github.com/adrianliechti/roomette/internal/x64"
 )
 
@@ -95,7 +95,7 @@ type cpuGroup struct {
 	// The compiled kernel checks exclusiveWaiters before entering user code.
 	exclusiveMu      sync.Mutex
 	exclusiveWaiters atomic.Int32
-	// CPUs share translated code by default (ROOMETTE_NATIVE_SHARE).
+	// CPUs share translated code by default (ROOMETTE_DEBUG=sharecode).
 	arm64Code *a64.Code
 	amd64Code *x64.Code
 }
@@ -593,21 +593,22 @@ func (n *userCPU) runExclusive(f func()) {
 	s.exclusiveMu.Unlock()
 }
 
-// newUserCPU sets up the interpreters and translators.
-func newUserCPU(ram []byte, clock func() uint64, group *cpuGroup, direct bool) (*userCPU, error) {
+// newUserCPU sets up the interpreters and translators, and direct execution
+// where there is a VM for it.
+func newUserCPU(ram []byte, clock func() uint64, group *cpuGroup, vm accel.VM, set settings.Settings) (*userCPU, error) {
 	n := &userCPU{
 		ram:               ram,
 		canTranslateARM64: true,
-		timed:             os.Getenv("ROOMETTE_NATIVE_STATS") != "",
+		timed:             set.Stats != 0,
 		started:           time.Now(),
 	}
-	if os.Getenv("ROOMETTE_NATIVE") != "0" && nativeAvailable() {
+	if set.Interpret != settings.InterpretAll && nativeAvailable() {
 		size := a64.CodeSize
-		if mib, err := strconv.Atoi(os.Getenv("ROOMETTE_NATIVE_CODE")); err == nil {
-			size = mib << 20
+		if set.CodeCache != 0 {
+			size = set.CodeCache << 20
 		}
 		var err error
-		if group == nil || !shareCode() {
+		if group == nil || !set.ShareCode {
 			n.arm64JIT, err = a64.New(ram, size)
 		} else {
 			if group.arm64Code == nil {
@@ -624,13 +625,13 @@ func newUserCPU(ram []byte, clock func() uint64, group *cpuGroup, direct bool) (
 		if n.timed {
 			n.arm64JIT.Stats.Steps = map[uint32]uint64{}
 		}
-		if os.Getenv("ROOMETTE_NATIVE_STATS") == "2" {
+		if set.Stats == 2 {
 			n.arm64JIT.Stats.StepWords = map[uint32]uint64{}
 		}
 	}
 	n.arm64 = a64.NewInterpreter(ram, n.arm64JIT)
 	n.amd64 = x64.New(ram, n.arm64.Space())
-	if n.arm64JIT != nil && group != nil && shareCode() {
+	if n.arm64JIT != nil && group != nil && set.ShareCode {
 		if group.amd64Code == nil {
 			group.amd64Code = x64.NewCode(true)
 		}
@@ -639,19 +640,19 @@ func newUserCPU(ram []byte, clock func() uint64, group *cpuGroup, direct bool) (
 	n.amd64.EndEarly()
 	n.arm64.SetClock(clock)
 	n.amd64.SetClock(clock)
-	if direct {
-		n.enableDirect()
+	if vm != nil {
+		n.enableDirect(vm, set)
 	}
 	if n.arm64JIT != nil {
 		n.amd64.EnableNative()
-		n.amd64.Timed(n.timed, os.Getenv("ROOMETTE_NATIVE_STATS") == "2")
+		n.amd64.Timed(n.timed, set.Stats == 2)
 		// Each translator tracks writes to pages containing the other's
 		// code. ARM64 delegates conflicting writes to the interpreter.
 		// AMD64 notifies ARM64 before writing and revokes write access
 		// when ARM64 wants to reuse the page as code.
 		n.arm64.SetForeign(n.amd64.Stored)
 		var said func([]byte, uint64)
-		if direct {
+		if vm != nil {
 			said = func([]byte, uint64) { n.direct.newCode = true }
 		}
 		n.arm64JIT.Watch(func(page []byte) bool {
@@ -665,9 +666,6 @@ func newUserCPU(ram []byte, clock func() uint64, group *cpuGroup, direct bool) (
 	}
 	return n, nil
 }
-
-// shareCode enables one translation cache per architecture for the VM.
-func shareCode() bool { return os.Getenv("ROOMETTE_NATIVE_SHARE") != "0" }
 
 // trim releases an idle CPU's cached address translations.
 func (n *userCPU) trim() {

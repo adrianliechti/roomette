@@ -1,4 +1,4 @@
-package roomette
+package hostfile
 
 import (
 	"os"
@@ -6,12 +6,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// A flush is fdatasync: what the guest wrote, and what it takes to find it
+// Sync is fdatasync: what the guest wrote, and what it takes to find it
 // again, reaches the drive, but not the file's times.
-func syncFile(f *os.File, mode SyncMode) error {
-	if mode == SyncNone {
-		return nil
-	}
+func Sync(f *os.File) error {
 	c, err := f.SyscallConn()
 	if err != nil {
 		return err

@@ -1,4 +1,4 @@
-package roomette
+package hostcerts
 
 import (
 	"bytes"
@@ -15,10 +15,10 @@ import (
 	"sync"
 )
 
-// hostCertificates reads certificates and trust settings with security(1).
+// System reads certificates and trust settings with security(1).
 // Trust settings apply to a CA as an issuer. Evaluating the CA itself as
 // a TLS server would impose end-entity EKU and certificate lifetime rules.
-func hostCertificates() ([]*x509.Certificate, error) {
+func System() ([]*x509.Certificate, error) {
 	roots, err := keychain("/System/Library/Keychains/SystemRootCertificates.keychain")
 	if err != nil {
 		return nil, err
@@ -43,7 +43,7 @@ func keychain(path string) ([]*x509.Certificate, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseCertificates(out), nil
+	return Parse(out), nil
 }
 
 type darwinTrust []map[string][]darwinPlistDict

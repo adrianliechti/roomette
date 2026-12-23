@@ -12,9 +12,12 @@ import (
 )
 
 // Open implements accel.Backend with the first of Roomette's backends that
-// is available: Capybara's shadow MMU, KVM, or macOS's hypervisor. Without one the error is
-// accel.ErrUnavailable. Any other error is that of a backend which the host
-// has and which did not start.
+// is available: Capybara's shadow MMU, KVM, or macOS's hypervisor. Without
+// one the error is accel.ErrUnavailable. Any other error is that of a
+// backend which the host has and which did not start.
+//
+// A nil roomette.Config.Accelerator means the same, but has the translators
+// run the guest after any error.
 func Open(ctx context.Context, cfg accel.Config) (accel.VM, error) {
 	return first(ctx, cfg, capybara.Open, kvm.Open, hvf.Open)
 }

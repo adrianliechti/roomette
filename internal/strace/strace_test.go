@@ -1,6 +1,6 @@
 //go:build arm64 || amd64
 
-package roomette
+package strace
 
 import (
 	"bufio"
@@ -9,12 +9,12 @@ import (
 	"testing"
 )
 
-// TestTracer has the tracer print calls of both guest architectures from
+// TestTracer has the Tracer print calls of both guest architectures from
 // register frames that it is given, as a guest's CPU leaves them.
 func TestTracer(t *testing.T) {
 	ram := make([]byte, 1<<16)
 	var out strings.Builder
-	tr := &tracer{w: bufio.NewWriter(&out), ram: ram, calls: map[uint64]*traced{}, tasks: map[uint64]int{}}
+	tr := &Tracer{w: bufio.NewWriter(&out), ram: ram, calls: map[uint64]*traced{}, tasks: map[uint64]int{}}
 	put := func(at uint64, v uint64) { binary.LittleEndian.PutUint64(ram[at:], v) }
 	minus := func(n int64) uint64 { return uint64(n) }
 	atFDCWD, enoent := minus(-100), minus(-2)
@@ -27,28 +27,28 @@ func TestTracer(t *testing.T) {
 	put(a64+a64X0+8, 0x400000)
 	put(a64+a64X0+16, 0)
 	put(a64+a64PC, 0x4004)
-	tr.left(cpu, a64, false, kwSyscall)
+	tr.Left(cpu, a64, false, kwSyscall)
 	// write(1, buf, 5) on x86-64, which a signal's handler interrupts.
 	put(x86+x64RAX, 1)
 	put(x86+8*7, 1)
 	put(x86+8*6, 0x7000)
 	put(x86+8*2, 5)
 	put(x86+x64RIP, 0x5002)
-	tr.left(cpu, x86, true, kwSyscall)
+	tr.Left(cpu, x86, true, kwSyscall)
 	if out.Len() != 0 {
 		t.Fatalf("printed before the calls returned: %q", out.String())
 	}
 	put(a64+a64X0, enoent)
-	tr.resume(a64)
+	tr.Resume(a64)
 	put(x86+x64RIP, 0x9000)
-	tr.resume(x86)
+	tr.Resume(x86)
 	// exit_group is printed at once.
 	put(a64+a64X8, 94)
 	put(a64+a64X0, 3)
-	tr.left(cpu, a64, false, kwSyscall)
+	tr.Left(cpu, a64, false, kwSyscall)
 	// An event that is no call prints nothing.
-	tr.left(cpu, x86, true, 2)
-	tr.resume(x86)
+	tr.Left(cpu, x86, true, 2)
+	tr.Resume(x86)
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	want := []string{

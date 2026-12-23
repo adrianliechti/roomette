@@ -83,12 +83,3 @@ func testFaultFlags(t *testing.T, exact bool) {
 		}
 	}
 }
-
-func TestCheckFlags(t *testing.T) {
-	for flags, ok := range map[string]bool{"": true, "fast": true, "exact": true, "1": false} {
-		t.Setenv("ROOMETTE_X64_FLAGS", flags)
-		if err := CheckFlags(); (err == nil) != ok {
-			t.Errorf("ROOMETTE_X64_FLAGS=%s: %v", flags, err)
-		}
-	}
-}

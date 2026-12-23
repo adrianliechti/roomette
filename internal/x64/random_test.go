@@ -1100,12 +1100,21 @@ type randomPair struct {
 	r [2]*registers
 }
 
+// randomISA, if it is not zero, is what the pairs are offered in place of
+// SupportedISA, without the state of AVX-512.
+var randomISA uint64
+
 func newRandomPair(t *testing.T) *randomPair {
 	var p randomPair
 	for i := range p.c {
 		p.c[i], p.m[i], p.r[i] = bareCPU()
 	}
 	p.c[1].EnableNative()
+	if randomISA != 0 {
+		for _, c := range p.c {
+			c.SetISA(randomISA)
+		}
+	}
 	if p.c[1].eng == nil || !p.c[1].eng.ready() {
 		p.close()
 		t.Skip("executable memory unavailable")
@@ -1304,6 +1313,9 @@ func randomRun(pair *randomPair, seed uint64, gen func(seed, at uint64, count in
 		for _, r := range pair.r {
 			*r = registers{fpuCW: 0x37f, fpuTW: 0xffff}
 			snippetRegisters(r, at, seed)
+			if randomISA != 0 {
+				r.xcr0 = 7
+			}
 			// One program in eight rounds down, up or toward zero.
 			if seed%8 == 5 {
 				r.mxcsr |= uint32(1+seed/8%3) << 13

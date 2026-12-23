@@ -1,8 +1,9 @@
 //go:build arm64 || amd64
 
-package roomette
+// Package strace prints the system calls of a guest's programs.
+package strace
 
-//go:generate go run ./tools/sysnames
+//go:generate go run ../../tools/sysnames
 
 import (
 	"bufio"
@@ -18,15 +19,15 @@ import (
 	"github.com/adrianliechti/roomette/internal/mmu"
 )
 
-// A tracer prints the system calls of the guest's programs as the host sees
-// them, as strace(1) does: with ROOMETTE_STRACE=1 to standard error, or
+// A Tracer prints the system calls of the guest's programs as the host sees
+// them, as strace(1) does: with ROOMETTE_DEBUG=strace=1 to standard error, or
 // with another value to the file of that name. A program's system call
 // leaves its code for the kernel (KW_EV_SYSCALL), and the kernel runs the
 // task again when the call has returned: the line is printed then, with
 // the result and the time the call took. The host does not know the
 // processes' IDs, so a task is a number of its own: that of its register
 // frame, which a task that begins after another ended may have again.
-type tracer struct {
+type Tracer struct {
 	mu sync.Mutex
 	// +checklocks:mu
 	w   *bufio.Writer
@@ -46,21 +47,20 @@ type traced struct {
 	at   time.Time
 }
 
-// newTracer is the tracer that ROOMETTE_STRACE asks for, or nil.
-func newTracer(ram []byte) (*tracer, error) {
-	to := os.Getenv("ROOMETTE_STRACE")
-	if to == "" || to == "0" {
+// New is the Tracer that the setting strace asks for, or nil.
+func New(to string, ram []byte) (*Tracer, error) {
+	if to == "" {
 		return nil, nil
 	}
 	var w io.Writer = os.Stderr
 	if to != "1" {
 		f, err := os.Create(to)
 		if err != nil {
-			return nil, fmt.Errorf("ROOMETTE_STRACE: %w", err)
+			return nil, fmt.Errorf("ROOMETTE_DEBUG=strace: %w", err)
 		}
 		w = f
 	}
-	return &tracer{w: bufio.NewWriter(w), ram: ram, calls: map[uint64]*traced{}, tasks: map[uint64]int{}}, nil
+	return &Tracer{w: bufio.NewWriter(w), ram: ram, calls: map[uint64]*traced{}, tasks: map[uint64]int{}}, nil
 }
 
 // The general registers of a register frame, by offset: those of an
@@ -75,8 +75,8 @@ const (
 // numbers in gpr: RDI, RSI, RDX, R10, R8 and R9.
 var x64Args = [6]int{7, 6, 2, 10, 8, 9}
 
-// left is for a CPU whose guest code left for the kernel with an event.
-func (t *tracer) left(cpu, regs uint64, x86 bool, event uint64) {
+// Left is for a CPU whose guest code left for the kernel with an event.
+func (t *Tracer) Left(cpu, regs uint64, x86 bool, event uint64) {
 	if event != kwSyscall {
 		return
 	}
@@ -143,9 +143,9 @@ func (t *tracer) left(cpu, regs uint64, x86 bool, event uint64) {
 	t.calls[regs] = c
 }
 
-// resume is for a CPU that is about to run the task of a register frame:
+// Resume is for a CPU that is about to run the task of a register frame:
 // what the task called before has returned.
-func (t *tracer) resume(regs uint64) {
+func (t *Tracer) Resume(regs uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	c := t.calls[regs]
@@ -180,7 +180,7 @@ func (t *tracer) resume(regs uint64) {
 // task is the number of a register frame. The caller holds mu.
 //
 // +checklocks:t.mu
-func (t *tracer) task(regs uint64) int {
+func (t *Tracer) task(regs uint64) int {
 	n, ok := t.tasks[regs]
 	if !ok {
 		n = len(t.tasks) + 1
@@ -192,7 +192,7 @@ func (t *tracer) task(regs uint64) int {
 // print prints a call that returned. The caller holds mu.
 //
 // +checklocks:t.mu
-func (t *tracer) print(task int, c *traced, result string) {
+func (t *Tracer) print(task int, c *traced, result string) {
 	fmt.Fprintf(t.w, "[task %d] %s = %s <%.6f>\n", task, c.text, result, time.Since(c.at).Seconds())
 	t.w.Flush()
 }
@@ -215,7 +215,7 @@ func returned(v uint64) string {
 
 // str is the string that a program passed at a user address, quoted and
 // cut short where it is long, or the address where it is not readable.
-func (t *tracer) str(cpu, va uint64) string {
+func (t *Tracer) str(cpu, va uint64) string {
 	if va == 0 {
 		return "NULL"
 	}

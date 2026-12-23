@@ -4,13 +4,12 @@ package x64
 
 import (
 	"fmt"
-	"os"
 	"slices"
-	"strconv"
 	"sync/atomic"
 	"unsafe"
 
 	"github.com/adrianliechti/roomette/internal/host"
+	"github.com/adrianliechti/roomette/internal/settings"
 )
 
 // Code is the host code that translators make of the guest's x86-64 code,
@@ -138,7 +137,7 @@ func (c *Code) ready() bool {
 		return c.mapped
 	}
 	size := codeSize
-	if mib, err := strconv.Atoi(os.Getenv("ROOMETTE_NATIVE_CODE")); err == nil && mib >= 1 && mib <= 1024 {
+	if mib := settings.Get().CodeCache; mib != 0 {
 		size = min(mib<<20, maxCode)
 	}
 	code, err := host.MapCode(size)

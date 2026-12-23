@@ -1,4 +1,4 @@
-package roomette
+package hostfile
 
 import (
 	"os"
@@ -16,10 +16,7 @@ var flushBuffersFileEx = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtFlushB
 
 const flushFlagsFileDataSyncOnly = 0x4
 
-func syncFile(f *os.File, mode SyncMode) error {
-	if mode == SyncNone {
-		return nil
-	}
+func Sync(f *os.File) error {
 	c, err := f.SyscallConn()
 	if err != nil {
 		return err

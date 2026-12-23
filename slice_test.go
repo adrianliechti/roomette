@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/adrianliechti/roomette/internal/a64"
+	"github.com/adrianliechti/roomette/internal/settings"
 	"github.com/adrianliechti/roomette/internal/x64"
 )
 
@@ -64,7 +65,7 @@ func TestSliceEnd(t *testing.T) {
 				le.PutUint32(ram[regs+284:], 0x1f80) // MXCSR
 				le.PutUint64(ram[regs+288:], 0xe7)   // XCR0
 			}
-			n, err := newUserCPU(ram, func() uint64 { return 0 }, nil, false)
+			n, err := newUserCPU(ram, func() uint64 { return 0 }, nil, nil, settings.Get())
 			if err != nil {
 				t.Fatal(err)
 			}

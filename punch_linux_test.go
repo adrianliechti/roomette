@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/adrianliechti/roomette/internal/hostfile"
 )
 
 // On Linux the host's file gives back the blocks of a discarded range.
@@ -26,7 +28,7 @@ func TestPunchHoleFreesBlocks(t *testing.T) {
 		return st.Blocks * 512
 	}
 	before := allocated()
-	if err := punchHole(f, 1<<20, 4<<20); err == errNoPunch {
+	if err := hostfile.Punch(f, 1<<20, 4<<20); err == hostfile.ErrNoPunch {
 		t.Skip("the file system of the temporary directory does not punch holes")
 	} else if err != nil {
 		t.Fatal(err)

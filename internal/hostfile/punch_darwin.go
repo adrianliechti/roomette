@@ -1,4 +1,4 @@
-package roomette
+package hostfile
 
 import (
 	"errors"
@@ -8,7 +8,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const canPunch = true
+const CanPunch = true
 
 // fpunchhole is fpunchhole_t of <sys/fcntl.h>, the argument of F_PUNCHHOLE.
 type fpunchhole struct {
@@ -29,10 +29,10 @@ func punchBlocks(fd uintptr, off, n int64) error {
 	return unix.FcntlFlock(fd, unix.F_PUNCHHOLE, (*unix.Flock_t)(unsafe.Pointer(&hole)))
 }
 
-// growSparse extends an empty file. On APFS, a distant write can allocate
+// GrowSparse extends an empty file. On APFS, a distant write can allocate
 // the entire gap when it is flushed. Punching the last complete block
 // establishes the preceding hole before any data is written.
-func growSparse(f *os.File, size int64) error {
+func GrowSparse(f *os.File, size int64) error {
 	if err := f.Truncate(size); err != nil {
 		return err
 	}
@@ -49,10 +49,10 @@ func growSparse(f *os.File, size int64) error {
 	})
 }
 
-// punchHole frees the blocks of f from off to off+n, which read as zeros
+// Punch frees the blocks of f from off to off+n, which read as Zeros
 // after. F_PUNCHHOLE frees whole blocks of the file system; the parts of
-// blocks at either end are written with zeros.
-func punchHole(f *os.File, off, n int64) error {
+// blocks at either end are written with Zeros.
+func Punch(f *os.File, off, n int64) error {
 	c, err := f.SyscallConn()
 	if err != nil {
 		return err
@@ -64,12 +64,12 @@ func punchHole(f *os.File, off, n int64) error {
 	end := off + n
 	a, b := (off+block-1)&^(block-1), end&^(block-1)
 	if b <= a {
-		return writeZeros(f, off, n)
+		return WriteZeros(f, off, n)
 	}
-	if err := writeZeros(f, off, a-off); err != nil {
+	if err := WriteZeros(f, off, a-off); err != nil {
 		return err
 	}
-	if err := writeZeros(f, b, end-b); err != nil {
+	if err := WriteZeros(f, b, end-b); err != nil {
 		return err
 	}
 	var punched error
@@ -79,7 +79,7 @@ func punchHole(f *os.File, off, n int64) error {
 		return err
 	}
 	if errors.Is(punched, unix.ENOTSUP) || errors.Is(punched, unix.EOPNOTSUPP) || errors.Is(punched, unix.EINVAL) {
-		return errNoPunch
+		return ErrNoPunch
 	}
 	return punched
 }

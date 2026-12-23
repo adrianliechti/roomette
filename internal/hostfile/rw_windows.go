@@ -1,4 +1,4 @@
-package roomette
+package hostfile
 
 import (
 	"io"
@@ -39,8 +39,8 @@ func at(off int64) *windows.Overlapped {
 	return &windows.Overlapped{Offset: uint32(off), OffsetHigh: uint32(off >> 32)}
 }
 
-// readv reads bufs from f at off, and zeroes what lies past the end of f.
-func readv(f *os.File, bufs [][]byte, off int64) error {
+// Readv reads bufs from f at off, and zeroes what lies past the end of f.
+func Readv(f *os.File, bufs [][]byte, off int64) error {
 	c, err := f.SyscallConn()
 	if err != nil {
 		return err
@@ -75,13 +75,13 @@ func readv(f *os.File, bufs [][]byte, off int64) error {
 		return err
 	}
 	if !done {
-		return readAll(f, bufs, off)
+		return ReadAll(f, bufs, off)
 	}
 	return read
 }
 
-// writev writes bufs to f at off.
-func writev(f *os.File, bufs [][]byte, off int64) error {
+// Writev writes bufs to f at off.
+func Writev(f *os.File, bufs [][]byte, off int64) error {
 	c, err := f.SyscallConn()
 	if err != nil {
 		return err

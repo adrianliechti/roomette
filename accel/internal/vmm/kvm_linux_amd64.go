@@ -72,10 +72,10 @@ func monitorPageEntry(address uint64, page int) uint64 {
 	return entry | noExec | writable
 }
 
-// CanSwitch implements accel.Switcher. CPUID is that of the translator, but
-// changes have not been tested on a processor yet: QEMU's lacks XSAVEC,
-// without which the translator leaves everything to the interpreter.
-func (v *vm) CanSwitch() bool { return false }
+// canSwitch reports whether a program can go to the translator and back.
+// CPUID and the clock are the translator's, if the CPU has all the features
+// that it takes for granted.
+func canSwitch(features uint64) bool { return x64.Translatable(features) }
 
 func cleanCode([]byte) {} // instruction fetches see every store
 

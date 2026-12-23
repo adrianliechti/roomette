@@ -1506,7 +1506,9 @@ func (e *engine) decodeOne(code []byte, off int) (ti tinst, ok bool) {
 	ti = tinst{off: off, inst: *inst}
 	if p, ok := parse(code, inst.Len); ok {
 		ti.p = p
-		ti.info = classify(&ti.inst, &ti.p)
+		if e.c.isa&isaAVX512F != 0 || !p.evex && !isMaskOp(&ti.inst, &ti.p) {
+			ti.info = classify(&ti.inst, &ti.p)
+		} // else the interpreter has it be undefined
 	}
 	return ti, true
 }

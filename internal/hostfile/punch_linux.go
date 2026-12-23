@@ -1,4 +1,4 @@
-package roomette
+package hostfile
 
 import (
 	"errors"
@@ -7,11 +7,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const canPunch = true
+const CanPunch = true
 
-// punchHole frees the blocks of f from off to off+n, which read as zeros
+// Punch frees the blocks of f from off to off+n, which read as Zeros
 // after.
-func punchHole(f *os.File, off, n int64) error {
+func Punch(f *os.File, off, n int64) error {
 	c, err := f.SyscallConn()
 	if err != nil {
 		return err
@@ -28,7 +28,7 @@ func punchHole(f *os.File, off, n int64) error {
 		return err
 	}
 	if errors.Is(punched, unix.EOPNOTSUPP) || errors.Is(punched, unix.ENOSYS) {
-		return errNoPunch
+		return ErrNoPunch
 	}
 	return punched
 }

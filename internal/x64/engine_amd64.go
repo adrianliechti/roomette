@@ -19,7 +19,7 @@ import (
 // takes memory.
 const codeSize = 256 << 20
 
-// maxCode is the most that ROOMETTE_NATIVE_CODE may ask for.
+// maxCode is the most that the setting codecache may ask for.
 const maxCode = 1024 << 20
 
 // segmented says that the paths of blocks and their stubs lie apart
@@ -193,6 +193,11 @@ func hostYMM() bool { return SupportedISA&isaAVX != 0 && cpu.X86.HasAVX }
 func hostZMM() bool {
 	return SupportedISA&isaAVX512F != 0 && hostYMM() && HostAVX512 && hostV4ISA() != 0
 }
+
+// hidesV4 reports whether a guest that is not offered the AVX-512 of
+// SupportedISA can have its code translated: where that runs with the host's
+// own ZMM registers, whose upper parts it then never changes but as AVX does.
+func hidesV4() bool { return hostZMM() }
 
 // hostV4ISA is V4ISA where the host's processor has all of it, and its
 // system keeps the state: then guests are offered it (SupportedISA).

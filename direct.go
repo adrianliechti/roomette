@@ -7,14 +7,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"os"
 	"runtime"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/adrianliechti/roomette/accel"
+	"github.com/adrianliechti/roomette/accel/auto"
 	"github.com/adrianliechti/roomette/internal/a64"
+	"github.com/adrianliechti/roomette/internal/settings"
 	"github.com/adrianliechti/roomette/internal/x64"
 )
 
@@ -26,6 +27,7 @@ const hostIsAMD64 = runtime.GOARCH == "amd64"
 // after each handover. The backend's mappings stay: Linux tells it of
 // every one that changes, whatever runs meanwhile.
 type directCPU struct {
+	vm                accel.VM
 	vcpu              accel.VCPU
 	mu                sync.Mutex // of opened, for interrupt
 	opened            bool
@@ -36,72 +38,98 @@ type directCPU struct {
 	switcher
 }
 
-func checkAccelerator(cpus int) error {
+// openVM opens the VM that runs programs directly, or returns nil for a guest
+// that the translators run alone. Without a request, of the program or in
+// ROOMETTE_ACCEL, that is one for which no backend starts.
+func openVM(ctx context.Context, backend accel.Backend, set settings.Settings, cpus int, m *machine) (accel.VM, error) {
+	if set.Accel == settings.AccelOff {
+		return nil, nil
+	}
+	requested := backend != nil || set.Accel != settings.AccelAuto
+	conflict := checkAccelerator(cpus, len(m.mem), set)
+	if conflict != nil && !requested {
+		return nil, nil
+	}
+	if backend == nil {
+		backend = auto.Open
+	}
+	vm, err := backend(ctx, accel.Config{
+		Arch:       runtime.GOARCH,
+		CPUs:       cpus,
+		ABIVersion: accel.ABIVersion,
+		Features:   hostISA(),
+		Memory:     slices.Clip(m.mem),
+		ClockNS:    m.monotonic,
+	})
+	if err != nil && !requested {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, errors.Join(conflict, fmt.Errorf("roomette: accelerator: open VM: %w", err))
+	}
+	if vm != nil && conflict != nil { // not accel.None
+		return nil, errors.Join(conflict, vm.Close())
+	}
+	return vm, nil
+}
+
+// maxDirectMemory is what every backend maps.
+const maxDirectMemory = 4 << 30
+
+// checkAccelerator says why no backend can run a guest.
+func checkAccelerator(cpus, memory int, set settings.Settings) error {
 	switch {
 	case cpus != 1:
 		return errors.New("roomette: an accelerator requires one CPU")
-	case os.Getenv("ROOMETTE_NATIVE") == "0":
-		return errors.New("roomette: an accelerator conflicts with ROOMETTE_NATIVE=0")
-	case os.Getenv("ROOMETTE_NATIVE_STATS") != "":
-		return errors.New("roomette: an accelerator conflicts with ROOMETTE_NATIVE_STATS")
-	case os.Getenv("ROOMETTE_MIRROR") == "1":
-		return errors.New("roomette: an accelerator conflicts with ROOMETTE_MIRROR=1")
+	case memory > maxDirectMemory:
+		return errors.New("roomette: an accelerator requires a guest of up to 4 GiB of memory")
+	case set.Interpret == settings.InterpretAll || set.Interpret == settings.InterpretMirror:
+		return errors.New("roomette: an accelerator conflicts with ROOMETTE_DEBUG=interpret=" + set.Interpret)
+	case set.Stats != 0:
+		return errors.New("roomette: an accelerator conflicts with ROOMETTE_DEBUG=stats")
 	}
 	return nil
+}
+
+// hostISA is the features that programs of the host's architecture have.
+func hostISA() uint64 {
+	if hostIsAMD64 {
+		return x64.SupportedISA
+	}
+	return a64.SupportedISA
 }
 
 // enableDirect prepares both translators for programs that run without
 // their hearing of it: those of the other architecture always need one, and
 // those of the host's while they are faster translated (switcher).
-func (n *userCPU) enableDirect() {
-	n.direct = &directCPU{recheck: func() {
+func (n *userCPU) enableDirect(vm accel.VM, set settings.Settings) {
+	d := &directCPU{vm: vm, supportedFeatures: hostISA() & vm.SupportedFeatures(), recheck: func() {
 		if n.arm64JIT != nil {
 			n.arm64JIT.Recheck()
 		}
 		n.amd64.Recheck()
 	}}
+	d.on = !set.Direct && vm.CanSwitch()
+	n.direct = d
 }
 
-// open runs on the vCPU's locked thread after the kernel ABI check. The
-// returned function runs there too, even on proc_exit and cancellation.
-func (d *directCPU) open(ctx context.Context, backend accel.Backend, m *machine, id int) (func() error, error) {
-	features := a64.SupportedISA
-	if hostIsAMD64 {
-		features = x64.SupportedISA
-	}
-	cfg := accel.Config{
-		Arch:       runtime.GOARCH,
-		CPUs:       1,
-		ABIVersion: accel.ABIVersion,
-		Features:   features,
-		Memory:     slices.Clip(m.mem),
-		ClockNS:    m.monotonic,
-	}
-	vm, err := backend(ctx, cfg)
-	if err != nil {
-		return nil, fmt.Errorf("open VM: %w", err)
-	}
-	if vm == nil {
-		return nil, errors.New("backend returned a nil VM")
-	}
-	d.supportedFeatures = features & vm.SupportedFeatures()
-	vcpu, err := vm.NewVCPU(id)
+// open creates the vCPU, on its locked thread. The returned function runs
+// there too, even on proc_exit and cancellation.
+func (d *directCPU) open(ctx context.Context, id int) (func() error, error) {
+	vcpu, err := d.vm.NewVCPU(id)
 	if err == nil && vcpu == nil {
 		err = errors.New("backend returned a nil vCPU")
 	}
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("create vCPU %d: %w", id, err), vm.Close())
+		return nil, fmt.Errorf("create vCPU %d: %w", id, err)
 	}
 	d.ctx, d.vcpu = ctx, vcpu
-	if s, ok := vm.(accel.Switcher); ok {
-		d.on = switching() && s.CanSwitch()
-	}
 	d.setOpen(true)
 	stop := context.AfterFunc(ctx, d.interrupt)
 	return func() error {
 		stop()
 		d.setOpen(false) // after an interrupt that is under way
-		return errors.Join(vcpu.Close(), vm.Close())
+		return vcpu.Close()
 	}, nil
 }
 
@@ -204,7 +232,7 @@ func (n *userCPU) runDirect(cpu, regs uint64) (uint64, error) {
 		}
 		exit, err := d.vcpu.Run(entry)
 		if d.on {
-			d.exited(exit.Reason, time.Since(start))
+			d.exited(exit, time.Since(start))
 		}
 		if err != nil {
 			return 0, fmt.Errorf("run: %w", err)

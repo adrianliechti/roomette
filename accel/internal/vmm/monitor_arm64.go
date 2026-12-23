@@ -131,7 +131,7 @@ func (c *vcpu) systemSettings() []systemSetting {
 	const (
 		// Translation, the caches, and what Linux lets user code do: DC ZVA,
 		// WFE, and maintenance of the caches by address. Reads of the cache
-		// type trap, for the translators' (accel.Switcher).
+		// type trap, for the translators' (accel.VM.CanSwitch).
 		// Unaligned accesses and stack pointers are fine.
 		sctlr = 0x30d00800 | 1<<0 | 1<<2 | 1<<12 | 1<<14 | 1<<18 | 1<<26
 		// 48-bit addresses in 4 KiB pages, walked as normal memory. The top
@@ -239,8 +239,8 @@ func (c *vcpu) decode() accel.Exit {
 // untag drops the byte of a user address that TCR_EL1.TBI0 ignores.
 func untag(address uint64) uint64 { return address & uint64(int64(address<<8)>>8) }
 
-// CanSwitch implements accel.Switcher.
-func (v *vm) CanSwitch() bool { return hostcpu.TranslatedZeroBlock() }
+// canSwitch reports whether a program can go to the translator and back.
+func canSwitch(uint64) bool { return hostcpu.TranslatedZeroBlock() }
 
 func cleanData(at unsafe.Pointer, size, line uintptr)
 func counterFrequency() uint64

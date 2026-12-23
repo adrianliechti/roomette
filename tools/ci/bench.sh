@@ -86,7 +86,8 @@ guest() {
 		workload "$side" "$round" amd64 "$bench" -busybox "$(native "$programs/busybox-amd64")" cpu switch
 		# x86-64-v4 on every host, so that the v4 programs run where the
 		# processor has no AVX-512 too.
-		workload "$side" "$round" simd env ROOMETTE_X64_LEVEL=v4 "$bench" -simd "$(native "$programs")" simd
+		# The old variable is for a base from before ROOMETTE_DEBUG.
+		workload "$side" "$round" simd env ROOMETTE_X64_LEVEL=v4 ROOMETTE_DEBUG=x64level=v4 "$bench" -simd "$(native "$programs")" simd
 	fi
 }
 

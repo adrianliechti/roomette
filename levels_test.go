@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/adrianliechti/roomette/accel"
 	"github.com/adrianliechti/roomette/internal/x64"
 )
 
@@ -79,13 +80,12 @@ func TestCPULevels(t *testing.T) {
 			t.Run(level[0]+"/"+mode, func(t *testing.T) {
 				offer(t, level[0] == "v4")
 				if mode == "interpreted" {
-					t.Setenv("ROOMETTE_NATIVE", "0")
-					t.Setenv("ROOMETTE_X64_NATIVE", "0")
+					t.Setenv("ROOMETTE_DEBUG", "interpret=all")
 				}
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 				defer cancel()
 				var console bytes.Buffer
-				err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: files})
+				err := Run(ctx, Config{Kernel: Bundle, Accelerator: accel.None, Console: &console, InitFiles: files})
 				var got strings.Builder
 				for line := range strings.SplitSeq(strings.ReplaceAll(console.String(), "\r", ""), "\n") {
 					// The programs' lines, without the kernel's log.

@@ -12,6 +12,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+
+	"github.com/adrianliechti/roomette/internal/hostfile"
 )
 
 // Disk is a guest block device. Size is the capacity in bytes, rounded up
@@ -56,36 +58,30 @@ const (
 	SyncNone
 )
 
-func (d Disk) readOnly() bool { return d.ReadOnly || d.Image != nil }
+// syncFile is a guest's flush of a disk that f holds.
+func syncFile(f *os.File, mode SyncMode) error {
+	switch mode {
+	case SyncNone:
+		return nil
+	case SyncOrdered:
+		return hostfile.Order(f)
+	}
+	return hostfile.Sync(f)
+}
 
-// errNoPunch is what punchHole says on a host or file system that does not
-// free part of a file.
-var errNoPunch = errors.New("the file system does not free part of a file")
+func (d Disk) readOnly() bool { return d.ReadOnly || d.Image != nil }
 
 // punch frees the range of the disk's file, which then reads as zeros, or
 // says why not.
 func (d *disk) punch(off, n int64) error {
 	if d.noPunch.Load() {
-		return errNoPunch
+		return hostfile.ErrNoPunch
 	}
-	err := punchHole(d.File, off, n)
-	if errors.Is(err, errNoPunch) {
+	err := hostfile.Punch(d.File, off, n)
+	if errors.Is(err, hostfile.ErrNoPunch) {
 		d.noPunch.Store(true)
 	}
 	return err
-}
-
-var zeros [256 << 10]byte
-
-func writeZeros(f *os.File, off, n int64) error {
-	for n > 0 {
-		k := min(n, int64(len(zeros)))
-		if _, err := f.WriteAt(zeros[:k], off); err != nil {
-			return err
-		}
-		off, n = off+k, n-k
-	}
-	return nil
 }
 
 // Seed makes f the data disk of the kernel's compressed KWSPARS1 template:
@@ -127,7 +123,7 @@ func Seed(f *os.File, template []byte) error {
 	if err = f.Truncate(0); err != nil {
 		return err
 	}
-	if err = growSparse(f, max(st.Size(), int64(size))); err != nil {
+	if err = hostfile.GrowSparse(f, max(st.Size(), int64(size))); err != nil {
 		return err
 	}
 	b := make([]byte, block)

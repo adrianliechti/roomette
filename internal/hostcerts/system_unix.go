@@ -1,6 +1,6 @@
 //go:build !darwin && !windows
 
-package roomette
+package hostcerts
 
 import (
 	"crypto/x509"
@@ -32,7 +32,7 @@ var (
 	}
 )
 
-func hostCertificates() ([]*x509.Certificate, error) {
+func System() ([]*x509.Certificate, error) {
 	var data []byte
 	bundles := certBundles
 	if f := os.Getenv("SSL_CERT_FILE"); f != "" {
@@ -61,5 +61,5 @@ func hostCertificates() ([]*x509.Certificate, error) {
 			}
 		}
 	}
-	return parseCertificates(data), nil
+	return Parse(data), nil
 }

@@ -1,4 +1,4 @@
-package roomette
+package hostcerts
 
 import (
 	"crypto/sha256"
@@ -8,10 +8,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// hostCertificates reads the ROOT stores of the user and of the machine,
+// System reads the ROOT stores of the user and of the machine,
 // with those that group policy and the enterprise (Active Directory) fill,
 // and leaves out what a Disallowed store holds.
-func hostCertificates() ([]*x509.Certificate, error) {
+func System() ([]*x509.Certificate, error) {
 	var certs []*x509.Certificate
 	var errs error
 	locations := []uint32{

@@ -70,6 +70,10 @@ func Open(ctx context.Context, cfg accel.Config) (accel.VM, error) {
 	if err := checkHost(); err != nil {
 		return nil, fmt.Errorf("%s: %w: %w", hypervisor, accel.ErrUnavailable, err)
 	}
+	if !canSwitch(features) {
+		// System calls are too slow here for programs that only run directly.
+		return nil, fmt.Errorf("%s: %w: the translators need features that the CPU lacks", hypervisor, accel.ErrUnavailable)
+	}
 	if size := len(cfg.Memory); size == 0 || size%os.Getpagesize() != 0 || address(cfg.Memory)%uintptr(os.Getpagesize()) != 0 {
 		return nil, fmt.Errorf("%s: need page-aligned memory", hypervisor)
 	}
@@ -140,6 +144,8 @@ func (v *vm) mapMonitor() {
 }
 
 func (v *vm) SupportedFeatures() uint64 { return v.features }
+
+func (v *vm) CanSwitch() bool { return true } // or Open fails
 
 func (v *vm) Close() error {
 	err := v.close()
@@ -212,7 +218,7 @@ func (c *vcpu) Run(entry accel.Entry) (accel.Exit, error) {
 	c.watcher.wake()
 	c.runs.Add(1)
 	defer c.runs.Add(1)
-	for {
+	for handled := 0; ; handled++ {
 		// A fault that Linux need not see leaves the registers where they
 		// are, in the monitor's page.
 		c.prepare(slot)
@@ -229,6 +235,7 @@ func (c *vcpu) Run(entry accel.Entry) (accel.Exit, error) {
 			space.fault, space.access, space.retry = exit.Address, exit.Access, true
 		}
 		c.save(frame)
+		exit.Handled = handled
 		return exit, nil
 	}
 }

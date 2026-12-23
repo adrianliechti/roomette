@@ -17,10 +17,10 @@ func TestSwitcher(t *testing.T) {
 	var s switcher
 	space := accel.AddressSpace{PageTableRoot: 4096}
 	p := s.program(space)
-	reason := accel.Syscall
+	exit := accel.Exit{Reason: accel.Syscall}
 	direct := func(runs int, took time.Duration) {
 		for range runs {
-			s.exited(reason, took)
+			s.exited(exit, took)
 			s.countDirect(p)
 		}
 	}
@@ -54,17 +54,23 @@ func TestSwitcher(t *testing.T) {
 	// Page faults cost more than system calls: that is not computing.
 	translated(switchInstructions/200_000+1, 200_000)
 	want("computing again", true, 3)
-	reason = accel.PageFault
+	exit.Reason = accel.PageFault
 	direct(switchRuns, 4*time.Microsecond)
 	want("page faults", false, 4)
+	// Nor are those that the backend handled.
+	translated(switchInstructions/200_000+1, 200_000)
+	want("computing once more", true, 5)
+	exit.Handled = 4
+	direct(switchRuns, 21*time.Microsecond)
+	want("handled page faults", false, 6)
 
 	// An exit that costs more takes more computing to pay.
 	s.exitCost = 10 * time.Microsecond
 	translated(switchRuns, 20_000)
-	want("computing, with slow exits", false, 4)
+	want("computing, with slow exits", false, 6)
 	s.exitCost = time.Millisecond
 	translated(2*(switchInstructions/200_000+1), 200_000) // a window may have begun
-	want("nothing but computing, with slow exits", true, 5)
+	want("nothing but computing, with slow exits", true, 7)
 
 	if s.program(accel.AddressSpace{PageTableRoot: 8192}) == p || s.program(space) != p {
 		t.Error("address spaces share a program")

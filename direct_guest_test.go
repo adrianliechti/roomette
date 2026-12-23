@@ -38,7 +38,7 @@ func hypervisor(t *testing.T) accel.Backend {
 	if err := host.Commit(memory); err != nil {
 		t.Fatal(err)
 	}
-	vm, err := open(t.Context(), accel.Config{Arch: runtime.GOARCH, CPUs: 1, ABIVersion: accel.ABIVersion, Memory: memory})
+	vm, err := open(t.Context(), accel.Config{Arch: runtime.GOARCH, CPUs: 1, ABIVersion: accel.ABIVersion, Features: hostISA(), Memory: memory})
 	if errors.Is(err, accel.ErrUnavailable) {
 		t.Skip(err)
 	}
@@ -61,11 +61,12 @@ func hypervisor(t *testing.T) accel.Backend {
 func TestGuestHypervisor(t *testing.T) {
 	open := hypervisor(t)
 	for _, mode := range []struct {
-		name, allow string
+		name, debug string
 		every, link int
-	}{{"Direct", "0", 0, switchRuns}, {"Chosen", "", 0, switchRuns}, {"Alternating", "", 3, switchRuns}, {"Linked", "", 5, 2}} {
+	}{{"Direct", "direct=1", 0, switchRuns}, {"Chosen", "", 0, switchRuns}, {"Alternating", "", 3, switchRuns}, {"Linked", "", 5, 2}} {
 		t.Run(mode.name, func(t *testing.T) {
-			t.Setenv("ROOMETTE_SWITCH", mode.allow)
+			t.Setenv("ROOMETTE_ACCEL", "")
+			t.Setenv("ROOMETTE_DEBUG", mode.debug)
 			testAccelerator, switchEvery, linkAfter = open, mode.every, mode.link
 			defer func() { testAccelerator, switchEvery, linkAfter = nil, 0, switchRuns }()
 			testHypervisorGuests(t)

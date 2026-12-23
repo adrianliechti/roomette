@@ -1,6 +1,6 @@
 // Package capybara runs Linux user code on Capybara OS using its shadow
 // page tables. The Go target is linux because Capybara implements that
-// syscall ABI. Only an explicit call to Open probes the private syscall.
+// syscall ABI. Other kernels answer the private syscall with an error.
 package capybara
 
 import (
@@ -68,7 +68,6 @@ type vm struct {
 
 func (v *vm) SupportedFeatures() uint64 { return v.features }
 
-// CanSwitch implements accel.Switcher.
 func (v *vm) CanSwitch() bool { return canSwitch() }
 
 func (v *vm) NewVCPU(id int) (accel.VCPU, error) {

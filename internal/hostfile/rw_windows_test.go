@@ -1,7 +1,9 @@
-package roomette
+package hostfile
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -10,7 +12,7 @@ import (
 // A file that os opens does its I/O synchronously, so that requests go to
 // it with ReadFile and WriteFile at their offsets, not through ReadAt.
 func TestSynchronousHandle(t *testing.T) {
-	f := tempDisk(t, nil)
+	f := tempFile(t, nil)
 	c, err := f.SyscallConn()
 	if err != nil {
 		t.Fatal(err)
@@ -22,11 +24,24 @@ func TestSynchronousHandle(t *testing.T) {
 	}
 }
 
-// A sparse file gives back a discarded range, which reads as zeros.
+func tempFile(t *testing.T, data []byte) *os.File {
+	t.Helper()
+	f, err := os.Create(filepath.Join(t.TempDir(), "disk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	if _, err := f.WriteAt(data, 0); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// A sparse file gives back a discarded range, which reads as Zeros.
 func TestPunchHoleSparse(t *testing.T) {
 	const size = 4 << 20
-	f := tempDisk(t, bytes.Repeat([]byte{1}, size))
-	if err := punchHole(f, 1<<20, 1<<20); err != errNoPunch {
+	f := tempFile(t, bytes.Repeat([]byte{1}, size))
+	if err := Punch(f, 1<<20, 1<<20); err != ErrNoPunch {
 		t.Fatalf("a file that is not sparse: %v", err)
 	}
 	c, err := f.SyscallConn()
@@ -40,7 +55,7 @@ func TestPunchHoleSparse(t *testing.T) {
 	if sparse != nil || info.FileAttributes&windows.FILE_ATTRIBUTE_SPARSE_FILE == 0 {
 		t.Skipf("the file system keeps no sparse files: %v", sparse)
 	}
-	if err := punchHole(f, 1<<20, 1<<20); err != nil {
+	if err := Punch(f, 1<<20, 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	got := make([]byte, size)
@@ -50,6 +65,6 @@ func TestPunchHoleSparse(t *testing.T) {
 	want := bytes.Repeat([]byte{1}, size)
 	clear(want[1<<20 : 2<<20])
 	if !bytes.Equal(got, want) {
-		t.Fatal("the discarded range does not read as zeros, or more was cleared")
+		t.Fatal("the discarded range does not read as Zeros, or more was cleared")
 	}
 }

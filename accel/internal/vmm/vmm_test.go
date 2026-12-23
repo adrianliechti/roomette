@@ -28,13 +28,14 @@ func TestMonitorSize(t *testing.T) {
 
 // A guest is a VM and page tables in the format of Roomette's Linux.
 type guest struct {
-	t     testing.TB
-	ram   []byte
-	next  uint64 // free physical page
-	boot  time.Time
-	vm    accel.VM
-	cpu   accel.VCPU
-	entry accel.Entry
+	handled int // page faults before the last exit that want saw
+	t       testing.TB
+	ram     []byte
+	next    uint64 // free physical page
+	boot    time.Time
+	vm      accel.VM
+	cpu     accel.VCPU
+	entry   accel.Entry
 }
 
 const (
@@ -147,7 +148,8 @@ func (g *guest) want(want accel.Exit) {
 	for i := 0; exit.Reason == accel.TimeSliceExpired && want.Reason != exit.Reason && i < 100; i++ {
 		exit = g.run()
 	}
-	if exit != want {
+	g.handled = exit.Handled
+	if exit.Handled = 0; exit != want {
 		g.t.Fatalf("exit %+v at %#x, want %+v", exit, g.pc(), want)
 	}
 }
@@ -267,6 +269,22 @@ func TestNewCode(t *testing.T) {
 }
 
 // More address spaces than the VM caches take turns.
+// An exit says how many page faults came before it that Linux did not see.
+func TestHandled(t *testing.T) {
+	g := newGuest(t)
+	g.load(accessCode)
+	const address = 0x10_0000
+	g.protect(address, g.page(), readWrite)
+	for i, want := range []int{2, 0} { // the code and the data, then neither
+		g.setPC(codeAddress)
+		g.setArguments(address, 0)
+		g.want(syscallExit)
+		if g.handled != want {
+			t.Errorf("run %d: %d page faults handled, want %d", i, g.handled, want)
+		}
+	}
+}
+
 func TestSpaces(t *testing.T) {
 	g := newGuest(t)
 	const count = maxSpaces + 4

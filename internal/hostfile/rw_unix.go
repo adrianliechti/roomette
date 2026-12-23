@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package roomette
+package hostfile
 
 import (
 	"io"
@@ -13,9 +13,9 @@ import (
 // A request's segments at most go into one call (IOV_MAX).
 const iovMax = 1024
 
-// readv reads bufs from f at off, with as few calls as it can, and zeroes
+// Readv reads bufs from f at off, with as few calls as it can, and zeroes
 // what lies past the end of f.
-func readv(f *os.File, bufs [][]byte, off int64) error {
+func Readv(f *os.File, bufs [][]byte, off int64) error {
 	c, err := f.SyscallConn()
 	if err != nil {
 		return err
@@ -44,8 +44,8 @@ func readv(f *os.File, bufs [][]byte, off int64) error {
 	return read
 }
 
-// writev writes bufs to f at off, with as few calls as it can.
-func writev(f *os.File, bufs [][]byte, off int64) error {
+// Writev writes bufs to f at off, with as few calls as it can.
+func Writev(f *os.File, bufs [][]byte, off int64) error {
 	c, err := f.SyscallConn()
 	if err != nil {
 		return err

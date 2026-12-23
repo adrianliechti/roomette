@@ -24,7 +24,7 @@ import (
 // reaches, so that every block can jump straight to every other.
 const codeSize = 120 << 20
 
-// maxCode is the most that ROOMETTE_NATIVE_CODE may ask for: a branch
+// maxCode is the most that the setting codecache may ask for: a branch
 // reaches 128 MiB.
 const maxCode = 127 << 20
 
@@ -489,6 +489,8 @@ func (e *engine) save(r *registers, last *exitDesc) {
 	fpsr := uint32(st.slot[slotFPSR])
 	r.mxcsr |= fpsr&1 | fpsr>>7&1<<1 | fpsr>>1&1<<2 | fpsr>>2&1<<3 | fpsr>>3&1<<4 | fpsr>>4&1<<5
 }
+
+func hidesV4() bool { return false }
 
 // hostV4ISA: no host but an x86-64 one with AVX-512 has guests offered
 // x86-64-v4 (SupportedISA).

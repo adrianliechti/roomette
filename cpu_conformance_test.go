@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/adrianliechti/roomette/accel"
 )
 
 // Both execution tiers run the same Linux ELF that produced the reference
@@ -64,18 +66,18 @@ func TestCPUConformance(t *testing.T) {
 				t.Run(tier, func(t *testing.T) {
 					offer(t, tier == "x86-64-v4")
 					if tier == "interpreter" {
-						t.Setenv("ROOMETTE_NATIVE", "0")
+						t.Setenv("ROOMETTE_DEBUG", "interpret=all")
 					} else {
 						if !nativeAvailable() {
 							t.Skip("executable memory unavailable")
 						}
-						t.Setenv("ROOMETTE_NATIVE", "1")
+						t.Setenv("ROOMETTE_DEBUG", "")
 					}
 					const script = "#!/bin/busybox sh\n/probe >/records\ns=$?\necho CPU-RESULT-$s\n/bin/busybox base64 /records\necho CPU-END\nexec /bin/busybox poweroff -f\n"
 					ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 					defer cancel()
 					var console bytes.Buffer
-					if err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: map[string][]byte{"init": []byte(script), "probe": probe}}); err != nil {
+					if err := Run(ctx, Config{Kernel: Bundle, Accelerator: accel.None, Console: &console, InitFiles: map[string][]byte{"init": []byte(script), "probe": probe}}); err != nil {
 						t.Fatal(err)
 					}
 					out := strings.ReplaceAll(console.String(), "\r", "")

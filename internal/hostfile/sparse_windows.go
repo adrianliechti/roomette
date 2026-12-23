@@ -1,4 +1,4 @@
-package roomette
+package hostfile
 
 import (
 	"os"
@@ -7,14 +7,14 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func growSparse(f *os.File, size int64) error {
+func GrowSparse(f *os.File, size int64) error {
 	markSparse(f)
 	return f.Truncate(size)
 }
 
 // markSparse marks f a sparse file, where the file system has them, so
 // that what is not written takes no space and a discard frees space
-// (punchHole). FAT and exFAT have no sparse files, and f stays as it is.
+// (Punch). FAT and exFAT have no sparse files, and f stays as it is.
 func markSparse(f *os.File) {
 	c, err := f.SyscallConn()
 	if err != nil {

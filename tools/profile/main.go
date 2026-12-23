@@ -1,7 +1,7 @@
 // Profile shows where a program that runs Roomette spends its processor
 // time: in which of the kernel's functions, in translated guest code, in
 // the Go host or in the host's system calls. It runs the program with
-// ROOMETTE_PERF_MAP=1, which names the code that the process makes (the
+// ROOMETTE_DEBUG=perfmap=1, which names the code that the process makes (the
 // kernel's functions as kernel:NAME, translated blocks as arm64:ADDRESS and
 // x86-64:ADDRESS), samples its threads with macOS's sample, and names each
 // frame by that map. The compiled kernel keeps the frame pointers, so the
@@ -21,7 +21,7 @@
 // only of the frames that contain it.
 //
 // On Linux, perf reads the map itself: perf record -g with the program run
-// with ROOMETTE_PERF_MAP=1, then perf report.
+// with ROOMETTE_DEBUG=perfmap=1, then perf report.
 package main
 
 import (
@@ -48,7 +48,7 @@ func main() {
 	grep := flag.String("grep", "", "list only the frames whose names contain this")
 	flag.Parse()
 	if runtime.GOOS != "darwin" {
-		fail("profile uses macOS's sample; on Linux, run the program with ROOMETTE_PERF_MAP=1 under perf record -g")
+		fail("profile uses macOS's sample; on Linux, run the program with ROOMETTE_DEBUG=perfmap=1 under perf record -g")
 	}
 	if (*pid == 0) == (flag.NArg() == 0) {
 		fail("usage: profile [flags] -- program [args], or profile [flags] -pid PID")
@@ -67,7 +67,7 @@ func main() {
 	var cmd *exec.Cmd
 	if p == 0 {
 		cmd = exec.Command(flag.Arg(0), flag.Args()[1:]...)
-		cmd.Env = append(os.Environ(), "ROOMETTE_PERF_MAP=1")
+		cmd.Env = append(os.Environ(), "ROOMETTE_DEBUG="+os.Getenv("ROOMETTE_DEBUG")+",perfmap=1")
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 		if err := cmd.Start(); err != nil {
 			fail(err.Error())
@@ -95,7 +95,7 @@ func main() {
 	}
 	names, err := readMap(filepath.Join("/tmp", fmt.Sprintf("perf-%d.map", p)))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "profile: no perf map, so no names for compiled code (was ROOMETTE_PERF_MAP=1 set?):", err)
+		fmt.Fprintln(os.Stderr, "profile: no perf map, so no names for compiled code (was ROOMETTE_DEBUG=perfmap=1 set?):", err)
 	}
 	stacks, err := readSample(report, names)
 	if err != nil {

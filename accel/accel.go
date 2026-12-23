@@ -17,14 +17,19 @@ import (
 // It is checked against the guest kernel before opening a backend.
 const ABIVersion = 7
 
-// ErrUnavailable means the requested backend cannot run on this host.
-// Roomette returns the error to the caller without silently switching modes.
+// ErrUnavailable means the backend cannot run on this host. Run returns it
+// if the program or ROOMETTE_ACCEL asked for the backend.
 var ErrUnavailable = errors.New("accelerator unavailable")
 
 // A Backend opens a fresh VM for one call of roomette.Run. The context
 // lives for the guest's lifetime. On error the backend cleans up any
-// resources it acquired. A nil Backend selects Roomette's normal CPU.
+// resources it acquired. Without an error a nil VM leaves the guest to
+// Roomette's translators (None).
 type Backend func(context.Context, Config) (VM, error)
+
+// None is the Backend for a guest that only the translators run, whatever
+// the host has. A nil Backend selects one that suits the host and the guest.
+func None(context.Context, Config) (VM, error) { return nil, nil }
 
 // Config describes the CPU and memory already allocated by Roomette.
 type Config struct {
@@ -51,18 +56,17 @@ type VM interface {
 	// others. Those that do not ask get them from the interpreter if the
 	// backend reports InterpretOne, one costly exit each.
 	SupportedFeatures() uint64
+	// CanSwitch reports whether Roomette may translate a program for a
+	// while and then run it directly again, whichever is faster for what
+	// it does. What the program finds out about its CPU has to be the same
+	// both ways, as it may keep it: on ARM64 a read of CTR_EL0 exits with
+	// InterpretOne, and DC ZVA clears 64 bytes. Mapping an executable page
+	// has to clean the caches. Without it programs always run directly,
+	// which makes those that call Linux often many times slower where an
+	// exit goes through a hypervisor.
+	CanSwitch() bool
 	NewVCPU(id int) (VCPU, error)
 	Close() error
-}
-
-// A Switcher is a VM whose programs Roomette may translate for a while and
-// then run directly again, whichever is faster for what they do. What a
-// program finds out about its CPU has to be the same both ways, as it may
-// keep it: on ARM64 a read of CTR_EL0 exits with InterpretOne, and DC ZVA
-// clears 64 bytes. Mapping an executable page has to clean the caches. The
-// programs of other VMs always run directly.
-type Switcher interface {
-	CanSwitch() bool
 }
 
 // A VCPU runs one virtual CPU. NewVCPU, Run, Flush and Close run on the
@@ -141,10 +145,13 @@ const (
 // Exit reports what stopped the CPU. Only PageFault uses Address and Access.
 // Retired counts instructions completed before exit, including a syscall.
 // Zero means unknown. A timer exit uses the remaining budget. A syscall
-// costs at least one instruction.
+// costs at least one instruction. Handled counts the page faults that the
+// backend took and resolved by itself before this exit, if each cost about
+// as much as an exit: that time is not the program's.
 type Exit struct {
 	Reason  ExitReason
 	Access  Access
 	Address uint64
 	Retired uint64
+	Handled int
 }

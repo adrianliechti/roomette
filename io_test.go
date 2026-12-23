@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/adrianliechti/roomette/internal/hostfile"
 	"github.com/adrianliechti/roomette/internal/virtio"
 	"github.com/adrianliechti/roomette/internal/virtio/virtiotest"
 )
@@ -106,7 +107,7 @@ func TestDiskFinalSector(t *testing.T) {
 	image := newBlkTest(t, Disk{Image: bytes.NewReader(data), Size: 513})
 	writable := newBlkTest(t, Disk{File: file, Size: 513, Sync: SyncNone})
 	features := uint64(blkSegMax | blkMultiQueue | blkFlushes | blkWritesZeroes)
-	if canPunch {
+	if hostfile.CanPunch {
 		features |= blkDiscards
 	}
 	for i, b := range []*blkTest{image, writable} {
@@ -325,7 +326,7 @@ func TestDiskDiscardAndWriteZeroes(t *testing.T) {
 	if punched := !b.disk.noPunch.Load(); b.disk.unsynced.Load() != punched {
 		t.Fatalf("a discard that freed space (%t) left the disk to flush (%t)", punched, b.disk.unsynced.Load())
 	}
-	if got := stored(1<<20, 1<<20); canPunch && !b.disk.noPunch.Load() && !bytes.Equal(got, make([]byte, 1<<20)) {
+	if got := stored(1<<20, 1<<20); hostfile.CanPunch && !b.disk.noPunch.Load() && !bytes.Equal(got, make([]byte, 1<<20)) {
 		t.Fatal("a discard that the file system took left data")
 	}
 	// Sectors that do not fill the host's blocks, on either side.

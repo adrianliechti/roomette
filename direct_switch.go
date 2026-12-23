@@ -4,7 +4,6 @@ package roomette
 
 import (
 	"encoding/binary"
-	"os"
 	"sync/atomic"
 	"time"
 
@@ -81,10 +80,6 @@ const (
 	linkTime = 10 * time.Millisecond
 )
 
-// switching says whether the user allows it: ROOMETTE_SWITCH=0 has every
-// program of the host's architecture run directly.
-func switching() bool { return os.Getenv("ROOMETTE_SWITCH") != "0" }
-
 func (s *switcher) program(space accel.AddressSpace) *program {
 	if s.last != nil && s.space == space {
 		return s.last
@@ -106,17 +101,19 @@ func (s *switcher) program(space accel.AddressSpace) *program {
 // The shortest run to a system call has next to no code of the program's:
 // that is what the exit costs. One to a page fault costs more, as the
 // backend also maps the page then. Each kind is learned by itself, or a
-// program that only touches memory would look like one that computes.
-func (s *switcher) exited(reason accel.ExitReason, took time.Duration) {
+// program that only touches memory would look like one that computes. So
+// would one after a fork, whose pages the backend maps again one by one,
+// without the faults that it handled.
+func (s *switcher) exited(exit accel.Exit, took time.Duration) {
 	cost := s.exit()
-	switch reason {
+	switch exit.Reason {
 	case accel.Syscall:
 		cost = shortest(&s.exitCost, took)
 	case accel.PageFault:
 		cost = shortest(&s.faultCost, took)
 	}
 	s.took += took
-	s.cost += cost
+	s.cost += cost + time.Duration(exit.Handled)*max(s.exit(), s.faultCost)
 }
 
 func shortest(known *time.Duration, took time.Duration) time.Duration {

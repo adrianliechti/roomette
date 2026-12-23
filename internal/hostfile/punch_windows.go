@@ -1,4 +1,4 @@
-package roomette
+package hostfile
 
 import (
 	"os"
@@ -7,12 +7,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const canPunch = true
+const CanPunch = true
 
-// punchHole frees the clusters of f from off to off+n, which read as zeros
+// Punch frees the clusters of f from off to off+n, which read as Zeros
 // after. Only a sparse file gives them back: FSCTL_SET_ZERO_DATA writes
-// zeros into one that is not, which a discard need not cost.
-func punchHole(f *os.File, off, n int64) error {
+// Zeros into one that is not, which a discard need not cost.
+func Punch(f *os.File, off, n int64) error {
 	c, err := f.SyscallConn()
 	if err != nil {
 		return err
@@ -25,7 +25,7 @@ func punchHole(f *os.File, off, n int64) error {
 			return
 		}
 		if info.FileAttributes&windows.FILE_ATTRIBUTE_SPARSE_FILE == 0 {
-			punched = errNoPunch
+			punched = ErrNoPunch
 			return
 		}
 		// FILE_ZERO_DATA_INFORMATION
