@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Wed, 23 Dec 2026 11:09:33 +0000
+Subject: [PATCH] sched, wasm: a woken task goes to a CPU that idles, or is
+ about to
+
+A task is held on its CPU by its stack. If it is woken while another
+program runs there, the wakeup names it a CPU, mostly the waker's, and the
+task moves on its way to user mode, but only if that CPU is idle then.
+
+It often is not: the woken task may get there before the waker sleeps, and
+a waker that goes on does not sleep at all. The task then stayed behind
+the busy program for up to a slice, at each wakeup, even with other CPUs
+idle.
+
+Take the named CPU also if its last task is on its way to sleep
+(sched_stay_idle_soon()), and otherwise another idle CPU, if there is one.
+The waker's CPU comes first: the two then share one, and no third CPU has
+to be woken for them.
+
+From unkernel (commits fe65886 and fc12fa0), which looks for another idle
+CPU before it takes one that is about to idle.
+
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -77,7 +77,7 @@ struct kw_move_stats {
+ 	unsigned long dropped;		/* stacks this CPU's host was told to drop */
+ 	unsigned long lost;		/* drops that found the list full */
+ 	unsigned long hinted;		/* exits that found a better CPU named (exec, wakeup) */
+-	unsigned long followed;		/* ... and moved there (it was idle, this CPU busy) */
++	unsigned long followed;		/* ... and moved to an idle one (this CPU was busy) */
+ };
+ 
+ static DEFINE_PER_CPU(struct kw_move_stats, kw_move_stats);
+@@ -294,11 +294,27 @@ static int kw_idle_cpu(struct task_struct *p)
+ 	return -1;
+ }
+ 
++/*
++ * Where @p goes from here for the CPU that was named to it: there, if it is
++ * idle, or its last task is on its way to sleep; else to another idle CPU,
++ * or nowhere (-1). A wakeup names the waker's CPU, and the woken task may
++ * be here before the waker sleeps. If the waker goes on instead, the task
++ * would be behind the busy one of this CPU at every wakeup.
++ */
++static int kw_move_cpu(struct task_struct *p, int cpu)
++{
++	if (cpumask_test_cpu(cpu, &p->cpus_mask) && cpu_active(cpu) &&
++	    (idle_cpu(cpu) || sched_stay_idle_soon(cpu)))
++		return cpu;
++	return kw_idle_cpu(p);
++}
++
+ /*
+  * TIF_KW_MOVE: an affinity change that excludes this CPU (arch_stay_move()),
+  * or a better CPU named while the task was held (arch_stay_move_to()). That
+- * one is taken only if it is idle now and this CPU has other work: a move
+- * costs a fresh stack, and the code the JIT compiled for the task here.
++ * one, or another (kw_move_cpu()), is taken only if it is idle or about to
++ * be, and this CPU has other work: a move costs a fresh stack, and the code
++ * the JIT compiled for the task here.
+  *
+  * Or the task begins a program (start_thread()) that execve() left on this
+  * CPU, where nothing else ran then. If something does now, it is the
+@@ -327,11 +343,11 @@ void kw_exit_to_user_move(void)
+ 	}
+ 	if (dest >= 0) {
+ 		this_cpu_inc(kw_move_stats.hinted);
+-		if (sched_stay_alone() || !idle_cpu(dest)) {
++		dest = sched_stay_alone() ? -1 : kw_move_cpu(p, dest);
++		if (dest < 0) {
+ 			/* Unless an affinity change also wants it elsewhere. */
+ 			if (cpumask_test_cpu(smp_processor_id(), &p->cpus_mask))
+ 				return;
+-			dest = -1;
+ 		} else {
+ 			this_cpu_inc(kw_move_stats.followed);
+ 		}
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1956,6 +1956,7 @@ extern bool sched_stay_release(int dest);
+ extern bool sched_stay_hold(bool held);
+ extern void sched_stay_switch_tail(struct task_struct *prev);
+ extern bool sched_stay_alone(void);
++extern bool sched_stay_idle_soon(int cpu);
+ extern bool sched_stay_share(struct task_struct *p);
+ /*
+  * Arch, called with p->pi_lock held (and its runqueue's lock, but for a
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -2822,13 +2822,19 @@ int push_cpu_stop(void *arg)
+ 
+ #ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+ /*
+- * Whether one task runs on @rq. A task that went to sleep and stays queued
++ * How many tasks run on @rq. A task that went to sleep and stays queued
+  * until its lag is used up (DELAY_DEQUEUE) is in nr_running, and is no
+  * work that another CPU could take or that a task would wait behind.
+  */
++static inline unsigned int stay_nr_running(struct rq *rq)
++{
++	return READ_ONCE(rq->nr_running) -
++	       (READ_ONCE(rq->cfs.h_nr_queued) - READ_ONCE(rq->cfs.h_nr_runnable));
++}
++
+ static inline bool stay_runs_one(struct rq *rq)
+ {
+-	return rq->nr_running - (rq->cfs.h_nr_queued - rq->cfs.h_nr_runnable) == 1;
++	return stay_nr_running(rq) == 1;
+ }
+ 
+ /* Whether current is all that runs on its CPU. */
+@@ -2837,6 +2843,22 @@ bool sched_stay_alone(void)
+ 	return stay_runs_one(raw_rq());
+ }
+ 
++/*
++ * Whether @cpu is about to be idle: nothing runs there, or its last task is
++ * on its way to sleep. idle_cpu() says so only after the switch, which a
++ * task that the last one woke may outrun. A hint: it takes no lock.
++ */
++bool sched_stay_idle_soon(int cpu)
++{
++	struct rq *rq = cpu_rq(cpu);
++	unsigned int nr = stay_nr_running(rq);
++
++	if (nr != 1)
++		return !nr;
++	guard(rcu)();
++	return READ_ONCE(rcu_dereference_all(rq->curr)->__state) != TASK_RUNNING;
++}
++
+ /*
+  * A process that begins beside a task that runs here, a child behind the
+  * parent that forked it or a program that gave way to the parent its

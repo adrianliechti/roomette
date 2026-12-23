@@ -241,6 +241,63 @@ exec $B poweroff -f
 	}
 }
 
+// A task that is woken on a CPU that another program keeps busy, where it
+// was when it went to sleep, leaves for an idle CPU (testdata/sched.c). A
+// wakeup names the waker's CPU, which is about to be idle where the waker
+// sleeps next. Where the waker goes on instead, the task found that CPU busy
+// at every wakeup, and stayed behind the program for good, with two other
+// CPUs idle.
+func TestGuestWakePlacement(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	if raceEnabled {
+		t.Skip("the CPUs take turns")
+	}
+	const wakes = 60
+	files := map[string][]byte{}
+	for _, name := range []string{"arm64", "amd64"} {
+		elf, err := os.ReadFile("testdata/sched-" + name + ".elf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		files["sched-"+name] = elf
+	}
+	for _, test := range []struct {
+		cpus int
+		more string
+	}{{2, "sleep"}, {4, "sleep"}, {4, "spin"}} {
+		files["init"] = []byte(fmt.Sprintf(`#!/bin/busybox sh
+B=/bin/busybox
+/sched-arm64 pin 1 $B sh -c 'while :; do :; done' &
+for a in arm64 amd64; do
+	/sched-$a wake %d %x %s
+done
+echo WAKE-DONE
+exec $B poweroff -f
+`, wakes, 1<<test.cpus-1, test.more))
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		var console bytes.Buffer
+		err := Run(ctx, Config{Kernel: Bundle, CPUs: test.cpus, Console: &console, InitFiles: files})
+		cancel()
+		out := strings.ReplaceAll(console.String(), "\r", "")
+		if err != nil || strings.Count(out, "BEHIND ") != 2 || strings.Contains(out, "FAIL") || !strings.Contains(out, "WAKE-DONE") {
+			t.Fatalf("%d CPUs, %s: %v\n%s", test.cpus, test.more, err, out)
+		}
+		for line := range strings.SplitSeq(out, "\n") {
+			var behind, last int
+			if n, _ := fmt.Sscanf(line, "BEHIND %d %d", &behind, &last); n != 2 {
+				continue
+			}
+			// Not always at once, and a move back for a while does no harm.
+			t.Logf("%d CPUs, a waker that goes on to %s: %d of %d times behind the busy program, %d in the last half", test.cpus, test.more, behind, wakes, last)
+			if last > wakes/4 {
+				t.Errorf("%d CPUs, a waker that goes on to %s: %d of the last %d times behind the busy program", test.cpus, test.more, last, wakes/2)
+			}
+		}
+	}
+}
+
 // Programs of several threads (testdata/threads.c) on a guest's CPUs: what
 // they do with atomic instructions, with locks and with code that one
 // thread writes while the others run it comes out as on one CPU.
