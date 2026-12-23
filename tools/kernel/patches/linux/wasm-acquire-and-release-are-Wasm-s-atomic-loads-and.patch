@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Wed, 23 Dec 2026 10:36:45 +0000
+Subject: [PATCH] wasm: acquire and release are Wasm's atomic loads and stores
+
+smp_load_acquire() and smp_store_release() were asm-generic's: a plain
+access and a full fence, which the Go host compiles as a locked
+instruction on x86-64 and a dmb on arm64. An atomic load and store of
+Wasm are seq_cst, and so acquire and release by themselves. An atomic
+load is a plain one on x86-64 and ldar on arm64, and an atomic store is
+an xchg there, which is what the fence before a store cost.
+
+The _acquire and _release forms of the atomic operations are made of the
+relaxed ones and the same fences. Every atomic operation of Wasm that
+reads and writes is seq_cst, so they need none.
+
+smp_mb__before_atomic() and smp_mb__after_atomic() keep their fences.
+Such an operation is seq_cst among the atomic accesses, and says nothing
+of the plain ones around it: on arm64 a compare and exchange that fails
+only acquires, where __wake_q_add() counts on the barrier.
+
+csd_unlock() reads whether a CPU waits after a store that is seq_cst now,
+which that read, seq_cst too, does not pass, and needs no fence between
+them.
+
+From unkernel (commit a7fd3fa).
+
+diff --git a/arch/wasm/include/asm/atomic.h b/arch/wasm/include/asm/atomic.h
+--- a/arch/wasm/include/asm/atomic.h
++++ b/arch/wasm/include/asm/atomic.h
+@@ -3,6 +3,7 @@
+ #ifndef _ASM_WASM_ATOMIC_H
+ #define _ASM_WASM_ATOMIC_H
+ 
++#include <linux/compiler.h>
+ #include <asm/cmpxchg.h>
+ #include <asm/rwonce.h>
+ 
+@@ -42,6 +43,14 @@
+ #define arch_atomic_fetch_xor_relaxed(i, v)	__atomic_fetch_xor(&((v)->counter), (i), __ATOMIC_RELAXED)
+ #define arch_atomic_xor(i, v)			__atomic_xor_fetch(&((v)->counter), (i), __ATOMIC_SEQ_CST)
+ 
++/*
++ * Every Wasm RMW is seq_cst, and so acquires and releases: the _acquire and
++ * _release forms made of the _relaxed ones (linux/atomic/
++ * atomic-arch-fallback.h) need no fence of their own.
++ */
++#define __atomic_acquire_fence()		barrier()
++#define __atomic_release_fence()		barrier()
++
+ #define ATOMIC64_INIT(i) { (i) }
+ 
+ #define arch_atomic64_read(v)			READ_ONCE((v)->counter)
+diff --git a/arch/wasm/include/asm/barrier.h b/arch/wasm/include/asm/barrier.h
+--- a/arch/wasm/include/asm/barrier.h
++++ b/arch/wasm/include/asm/barrier.h
+@@ -12,6 +12,38 @@
+ #define __wmb()	__atomic_thread_fence(__ATOMIC_ACQ_REL)
+ 
+ #if defined(CONFIG_SMP) && !defined(__ASSEMBLER__)
++/*
++ * An atomic load and store of Wasm are seq_cst, and so acquire and release:
++ * the Go host has a plain load and an xchg for them on x86-64, and ldar and
++ * stlr on arm64. asm-generic's are a plain access and a fence, which is a
++ * locked instruction and a dmb.
++ *
++ * smp_mb__before_atomic() and smp_mb__after_atomic() stay asm-generic's
++ * fences: an RMW is seq_cst among the atomic accesses, not for the plain
++ * ones around it. On arm64 a compare and exchange that fails only acquires,
++ * where __wake_q_add() counts on the barrier before it.
++ */
++#define __smp_load_acquire(p)						\
++({									\
++	typeof(p) ___p = (p);						\
++	__unqual_scalar_typeof(*___p) ___v;				\
++	compiletime_assert_atomic_type(*___p);				\
++	___v = __atomic_load_n(						\
++		(const volatile __unqual_scalar_typeof(*___p) *)___p,	\
++		__ATOMIC_SEQ_CST);					\
++	(typeof(*___p))___v;						\
++})
++
++#define __smp_store_release(p, v)					\
++do {									\
++	typeof(p) ___p = (p);						\
++	compiletime_assert_atomic_type(*___p);				\
++	__atomic_store_n(						\
++		(volatile __unqual_scalar_typeof(*___p) *)___p,		\
++		(__unqual_scalar_typeof(*___p))(v),			\
++		__ATOMIC_SEQ_CST);					\
++} while (0)
++
+ /*
+  * SMP: a spin until another CPU changes memory (try_to_wake_up() waiting
+  * for a task to leave the other CPU, qrwlock, csd waits) steps through
+diff --git a/arch/wasm/include/asm/smp.h b/arch/wasm/include/asm/smp.h
+--- a/arch/wasm/include/asm/smp.h
++++ b/arch/wasm/include/asm/smp.h
+@@ -31,8 +31,10 @@ void kw_csd_kick(unsigned int *flags);
+ extern int kw_csd_sleepers;
+ static inline void arch_csd_unlocked(unsigned int *flags)
+ {
+-	/* The release store is plain: order it before the read (Dekker with kw_csd_lock_wait()). */
+-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++	/*
++	 * Dekker with kw_csd_lock_wait(): the release is a seq_cst store
++	 * (asm/barrier.h), which this seq_cst load does not pass.
++	 */
+ 	if (unlikely(__atomic_load_n(&kw_csd_sleepers, __ATOMIC_SEQ_CST)))
+ 		kw_csd_kick(flags);
+ }
+diff --git a/arch/wasm/include/asm/spinlock.h b/arch/wasm/include/asm/spinlock.h
+--- a/arch/wasm/include/asm/spinlock.h
++++ b/arch/wasm/include/asm/spinlock.h
+@@ -8,9 +8,8 @@
+  * is a host thread that the host may deschedule at any moment, so a waiter
+  * spins only for a while (kw_spin_us=) and then blocks its thread until
+  * the unlock kicks it or a short timeout passes. The unlock is one atomic
+- * 16-bit add on the owner half (a full barrier, cheaper than the fence plus
+- * store of smp_store_release()), which also orders it before the read of
+- * kw_lock_sleepers.
++ * 16-bit add on the owner half (as cheap as smp_store_release() on x86-64),
++ * which also orders it before the read of kw_lock_sleepers.
+  *
+  * A ticket waiter whose thread the host has descheduled holds up every
+  * waiter behind it, even once the lock is free. So by default
+diff --git a/arch/wasm/kernel/wait.c b/arch/wasm/kernel/wait.c
+--- a/arch/wasm/kernel/wait.c
++++ b/arch/wasm/kernel/wait.c
+@@ -52,13 +52,14 @@ core_param(kw_spin_sleep_us, kw_spin_sleep_us, uint, 0644);
+ 
+ /*
+  * Blocked waiters, for the kicks. arch_spin_unlock() and csd_unlock() read
+- * the count after their release (ordered by an atomic RMW or a fence), and
+- * then the per-CPU keys; a waiter publishes its key and the count before
+- * it reads the lock word again. Either the waiter sees the release or the
+- * releaser sees the waiter and sets KW_IPI_KICK in its word, which ends or
+- * forestalls the block (memory.atomic.wait32 compares the word first). A
+- * CPU publishes one key at a time: nothing between the publication and
+- * its withdrawal takes an interrupt.
++ * the count after their release (an atomic RMW or a seq_cst store, which
++ * the seq_cst read does not pass), and then the per-CPU keys; a waiter
++ * publishes its key and the count before it reads the lock word again.
++ * Either the waiter sees the release or the releaser sees the waiter and
++ * sets KW_IPI_KICK in its word, which ends or forestalls the block
++ * (memory.atomic.wait32 compares the word first). A CPU publishes one key
++ * at a time: nothing between the publication and its withdrawal takes an
++ * interrupt.
+  */
+ int kw_lock_sleepers;
+ EXPORT_SYMBOL(kw_lock_sleepers);

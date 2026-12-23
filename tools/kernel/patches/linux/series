@@ -61,3 +61,5 @@ mm-bpf-net-with-a-flat-vmalloc-memory-for-user-space.patch
 wasm-dev-mem-and-the-nofault-accessors-stay-within-t.patch
 wasm-per-CPU-operations-without-the-interrupt-flag.patch
 wasm-a-CPU-that-comes-back-to-an-mm-makes-up-for-the.patch
+wasm-acquire-and-release-are-Wasm-s-atomic-loads-and.patch
+sched-wasm-a-woken-task-goes-to-a-CPU-that-idles-or-.patch

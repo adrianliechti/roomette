@@ -1390,6 +1390,7 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 			}
 			listed := !e.tlbEmpty(i)
 			t.rtag, t.radd = vpn, uint64(e.ramBase)+e.PhysBase+ppn<<12-vpn<<12
+			e.agree(t, vpn, t.radd)
 			if !listed {
 				e.tlbUsed.add(i, e.tlbEmpty)
 			}
@@ -1430,10 +1431,30 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 	}
 	listed := !e.tlbEmpty(i)
 	t.wtag, t.wadd = vpn, uint64(e.ramBase)+e.PhysBase+ppn<<12-vpn<<12
+	e.agree(t, vpn, t.wadd)
 	if !listed {
 		e.tlbUsed.add(i, e.tlbEmpty)
 	}
 	return true
+}
+
+// agree makes the other half of t, the entry of guest page vpn, and the
+// stack's page say the same of the page as the half that was just filled:
+// that the host has it at vpn<<12 + add. They may be older. While another
+// CPU of the guest gives memory back, its pages are gone from the page
+// tables before the flush comes that says so, and a store that has no entry
+// here, though loads have one, faults a new page in. The loads after it have
+// to find what it stored, and not the page that went.
+func (e *Engine) agree(t *tlbEntry, vpn, add uint64) {
+	if t.rtag == vpn {
+		t.radd = add // what may be written may be read
+	}
+	if t.wtag == vpn && t.wadd != add {
+		t.wtag = noPage
+	}
+	if s := &e.st.stack; (s[5] == vpn || s[7] == vpn) && s[6] != add {
+		e.st.unstack()
+	}
 }
 
 // Run executes guest code from regs until an instruction is the reference's

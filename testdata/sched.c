@@ -17,14 +17,26 @@
 //	sched fifo PRIO PROG ARGS   runs PROG with the policy SCHED_FIFO at PRIO
 //	sched flip PID M1 M2        gives the process PID the CPUs of M1 and of
 //	                            M2 in turn, until it is gone
+//	sched wake N MASK MORE      wakes a task N times, from CPU 1, that was
+//	                            on CPU 0 when it went to sleep and may run
+//	                            on the CPUs of MASK, and prints how many
+//	                            times it went on on CPU 0, and how many of
+//	                            the last half. MORE is sleep, for a waker
+//	                            that sleeps until the task answers, or
+//	                            spin, for one that stays on its CPU
 
 typedef unsigned long u64;
 
 #if defined(__aarch64__)
+#define SYS_ioctl 29
+#define SYS_pipe2 59
+#define SYS_read 63
 #define SYS_write 64
 #define SYS_exit_group 94
+#define SYS_nanosleep 101
 #define SYS_sched_setscheduler 119
 #define SYS_sched_setaffinity 122
+#define SYS_getcpu 168
 #define SYS_clone 220
 #define SYS_execve 221
 #define SYS_wait4 260
@@ -36,8 +48,13 @@ static long syscall4(long n, long a, long b, long c, long d) {
 }
 __asm__(".text\n.global _start\n_start:\nmov x0, sp\nbl start\n");
 #else
+#define SYS_read 0
 #define SYS_write 1
+#define SYS_ioctl 16
+#define SYS_nanosleep 35
 #define SYS_exit_group 231
+#define SYS_pipe2 293
+#define SYS_getcpu 309
 #define SYS_sched_setscheduler 144
 #define SYS_sched_setaffinity 203
 #define SYS_clone 56
@@ -81,7 +98,70 @@ static u64 number(const char *s, u64 base) {
 	}
 	return v;
 }
+static void print_number(u64 v) {
+	char b[24];
+	int i = sizeof b - 1;
+	b[i] = 0;
+	do
+		b[--i] = '0' + v % 10;
+	while (v /= 10);
+	print(b + i);
+}
 static long affinity(long pid, u64 mask) { return syscall4(SYS_sched_setaffinity, pid, 8, (long)&mask, 0); }
+
+static void pause_us(u64 us) {
+	u64 t[2] = {0, us * 1000};
+	syscall4(SYS_nanosleep, (long)t, 0, 0, 0);
+}
+static void wake(int n, u64 mask, int spin) {
+	int go[2], back[2], behind = 0, last = 0;
+	if (syscall4(SYS_pipe2, (long)go, 0, 0, 0) || syscall4(SYS_pipe2, (long)back, 0, 0, 0))
+		leave("pipe2", 1);
+	if (affinity(0, 1))
+		leave("CPU 0", 1);
+	long pid = syscall4(SYS_clone, 17, 0, 0, 0); // SIGCHLD: a fork
+	if (pid < 0)
+		leave("clone", 1);
+	if (!pid) {
+		// Each time it is awake it says on which CPU, from user mode.
+		unsigned cpu;
+		char c;
+		for (int i = 0; i < n; i++) {
+			if (syscall4(SYS_read, go[0], (long)&c, 1, 0) != 1)
+				leave("the task's read", 1);
+			syscall4(SYS_getcpu, (long)&cpu, 0, 0, 0);
+			c = cpu;
+			if (syscall4(SYS_write, back[1], (long)&c, 1, 0) != 1)
+				leave("the task's write", 1);
+		}
+		leave(0, 0);
+	}
+	if (affinity(0, 2))
+		leave("CPU 1", 1);
+	pause_us(100000); // The task sleeps on CPU 0 by now.
+	if (affinity(pid, mask))
+		leave("the task's CPUs", 1);
+	for (int i = 0; i < n; i++) {
+		char c = 0;
+		int ready = 0;
+		if (syscall4(SYS_write, go[1], (long)&c, 1, 0) != 1)
+			leave("write", 1);
+		while (spin && !ready)
+			syscall4(SYS_ioctl, back[0], 0x541b, (long)&ready, 0); // FIONREAD
+		if (syscall4(SYS_read, back[0], (long)&c, 1, 0) != 1)
+			leave("read", 1);
+		behind += !c;
+		last += !c && i >= n / 2;
+		pause_us(2000);
+	}
+	syscall4(SYS_wait4, pid, 0, 0, 0);
+	print("BEHIND ");
+	print_number(behind);
+	print(" ");
+	print_number(last);
+	print("\n");
+	leave(0, 0);
+}
 
 void start(u64 *sp) {
 	long argc = sp[0];
@@ -115,5 +195,7 @@ void start(u64 *sp) {
 			leave("sched_setaffinity", 1);
 		leave(0, 0);
 	}
-	leave("usage: sched pin MASK PROG ARGS | fifo PRIO PROG ARGS | flip PID M1 M2", 2);
+	if (argc == 5 && is(argv[1], "wake"))
+		wake(number(argv[2], 10), number(argv[3], 16), is(argv[4], "spin"));
+	leave("usage: sched pin MASK PROG ARGS | fifo PRIO PROG ARGS | flip PID M1 M2 | wake N MASK sleep|spin", 2);
 }
