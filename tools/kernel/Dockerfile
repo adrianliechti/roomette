@@ -13,8 +13,8 @@ ENV PATH="/usr/lib/llvm-23/bin:$PATH"
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 
 FROM tools AS linux-source
-# Linux stable v7.3.8.
-ARG LINUX_REV=5c986616994475d0e5f56f22dfddd2fadcd2c07b
+# Linux stable v7.3.10.
+ARG LINUX_REV=ea5adf2e9e933a41805de530979d773340ee0cc0
 RUN git init -q /linux && git -C /linux fetch --depth=1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git "$LINUX_REV" && \
     git -C /linux checkout -q --detach FETCH_HEAD && test "$(git -C /linux rev-parse HEAD)" = "$LINUX_REV"
 

@@ -17,5 +17,5 @@ tar xzf /tmp/binaryen.tar.gz -C /opt/binaryen --strip-components=1
 
 alpine=https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64
 mkdir -p /opt/guest
-fetch "$alpine/busybox-static-1.38.0-r9.apk" /tmp/busybox.apk f8bb13c6250b78d96be79ec5447fda1ef732513ea6ff6ce1a4a2d0938372e8bc
+fetch "$alpine/busybox-static-1.38.0-r13.apk" /tmp/busybox.apk 7b67f19e3bda637873475a1e7073c6f5e380ec34e12065865c58b9e308afdbcb
 tar xzf /tmp/busybox.apk -C /opt/guest --strip-components=1 bin/busybox.static

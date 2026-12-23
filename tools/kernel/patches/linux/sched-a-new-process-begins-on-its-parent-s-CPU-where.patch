@@ -226,7 +226,7 @@ diff --git a/include/linux/sched.h b/include/linux/sched.h
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
-@@ -2792,6 +2792,105 @@ int push_cpu_stop(void *arg)
+@@ -2811,6 +2811,105 @@ int push_cpu_stop(void *arg)
  }
  
  #ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
@@ -332,7 +332,7 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
  /*
   * The move sched_stay_release() asks of the stopper. One per CPU: the
   * stopper runs it as soon as the task is off the CPU, before anything else
-@@ -3792,10 +3891,19 @@ static void stay_wake_target(struct task_struct *p, int cpu, int wake_flags)
+@@ -3811,10 +3910,19 @@ static void stay_wake_target(struct task_struct *p, int cpu, int wake_flags)
  	    p->nr_cpus_allowed == 1 || available_idle_cpu(cpu) ||
  	    !arch_stay_may_move(p))
  		return;
@@ -353,7 +353,7 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
  		    cpumask_test_cpu(this_cpu, &p->cpus_mask)) {
  			arch_stay_move_to(p, this_cpu);
  			return;
-@@ -5146,6 +5254,38 @@ u64 to_ratio(u64 period, u64 runtime)
+@@ -5165,6 +5273,38 @@ u64 to_ratio(u64 period, u64 runtime)
  	return div64_u64(runtime << BW_SHIFT, period);
  }
  
@@ -392,27 +392,32 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
  /*
   * wake_up_new_task - wake up a newly created task for the first time.
   *
-@@ -5158,6 +5298,7 @@ void wake_up_new_task(struct task_struct *p)
- 	struct rq_flags rf;
+@@ -5178,6 +5318,7 @@ void wake_up_new_task(struct task_struct *p)
  	struct rq *rq;
  	int wake_flags = WF_FORK;
+ 	int en_flags = ENQUEUE_NOCLOCK | ENQUEUE_INITIAL;
 +	bool here;
  
  	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
  	WRITE_ONCE(p->__state, TASK_RUNNING);
-@@ -5170,14 +5311,23 @@ void wake_up_new_task(struct task_struct *p)
+@@ -5190,16 +5331,26 @@ void wake_up_new_task(struct task_struct *p)
  	 * as we're not fully set-up yet.
  	 */
  	p->recent_used_cpu = task_cpu(p);
 -	__set_task_cpu(p, select_task_rq(p, task_cpu(p), &wake_flags));
+-	if (wake_flags & WF_RQ_SELECTED)
+-		en_flags |= ENQUEUE_RQ_SELECTED;
 +	here = stay_fork_here(p);
-+	if (!here)
++	if (!here) {
 +		__set_task_cpu(p, select_task_rq(p, task_cpu(p), &wake_flags));
++		if (wake_flags & WF_RQ_SELECTED)
++			en_flags |= ENQUEUE_RQ_SELECTED;
++	}
  	rq = __task_rq_lock(p, &rf);
  	update_rq_clock(rq);
  	post_init_entity_util_avg(p);
  
- 	activate_task(rq, p, ENQUEUE_NOCLOCK | ENQUEUE_INITIAL);
+ 	activate_task(rq, p, en_flags);
  	trace_sched_wakeup_new(p);
 -	wakeup_preempt(rq, p, wake_flags);
 +	/* Beside its parent, it runs when the parent sleeps. */
@@ -426,7 +431,7 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
  	if (p->sched_class->task_woken) {
  		/*
  		 * Nothing relies on rq->lock after this, so it's fine to
-@@ -5878,6 +6028,13 @@ void sched_exec(void)
+@@ -5900,6 +6051,13 @@ void sched_exec(void)
  			do_set_cpus_allowed(p, &ac);
  		task_rq_unlock(rq, p, &rf);
  	}
@@ -440,7 +445,7 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
  #endif
  	scoped_guard (raw_spinlock_irqsave, &p->pi_lock) {
  		dest_cpu = p->sched_class->select_task_rq(p, task_cpu(p), WF_EXEC);
-@@ -9373,6 +9530,10 @@ void __init sched_init(void)
+@@ -9405,6 +9563,10 @@ void __init sched_init(void)
  		rcuwait_init(&rq->hotplug_wait);
  #endif
  		hrtick_rq_init(rq);
