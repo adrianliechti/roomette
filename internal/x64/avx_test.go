@@ -132,14 +132,17 @@ func TestMaskMovDQUFaultAndRestart(t *testing.T) {
 		{"sse2", []byte{0x66, 0x0f, 0xf7, 0xca}},
 		{"avx", []byte{0xc5, 0xf9, 0xf7, 0xca}},
 	} {
-		for _, native := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/native=%t", tc.name, native), func(t *testing.T) {
+		for _, how := range []string{"interpreted", "exact", "fast"} {
+			t.Run(tc.name+"/"+how, func(t *testing.T) {
+				native := how != "interpreted"
+				exactFlags(t, how != "fast")
 				c, m, r := v3CPU(t)
 				if native {
 					c.EnableNative()
 				}
 				// ADD sets CF, PF, AF and ZF. A fault at the implicit store
-				// must expose them even though the following XOR replaces them.
+				// must expose them even though the following XOR replaces them,
+				// unless ExactFlags is off.
 				code := append([]byte{0x83, 0xc0, 1, 0x64, 0x67}, tc.code...) // add eax,1; addr32 fs:(v)maskmovdqu xmm1,xmm2
 				copy(m.page[0][:], append(code, 0x31, 0xc9, 0xf4))
 				r.gpr[0], r.gpr[7], r.fsBase = 0xffffffff, 1<<40|0xff8, 0x2000
@@ -150,7 +153,11 @@ func TestMaskMovDQUFaultAndRestart(t *testing.T) {
 					r.zmm[2][j] = 0x80
 				}
 				wantFlags := uint64(0x202 | CF | PF | AF | ZF)
-				if ev := run(c, 128); ev != fault || c.addr != 0x3002 || c.access != 1 || r.rip != 3 || r.flags != wantFlags {
+				ev, ignored := run(c, 128), uint64(0)
+				if how == "fast" {
+					ignored = ArithmeticFlags
+				}
+				if ev != fault || c.addr != 0x3002 || c.access != 1 || r.rip != 3 || (r.flags^wantFlags)&^ignored != 0 {
 					t.Fatalf("event %d at %#x, access %d, RIP %#x, flags %#x (want %#x)", ev, c.addr, c.access, r.rip, r.flags, wantFlags)
 				}
 				if le.Uint64(m.page[2][0xff8:]) != 0 {
