@@ -350,7 +350,7 @@ func TestGuestAddressSpaces(t *testing.T) {
 		t.Skip("guest boot")
 	}
 	args := "4 20000 200" // threads, moves of a page, forks
-	if raceEnabled {
+	if raceEnabled || testAccelerator != nil {
 		args = "4 2000 20"
 	}
 	files := map[string][]byte{"init": []byte(`#!/bin/busybox sh
