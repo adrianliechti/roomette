@@ -438,6 +438,52 @@ func TestFlush(t *testing.T) {
 	m.want("x3 after a flush of everything", m.reg(3), 3)
 }
 
+// While another CPU gives memory back, a page is gone from the page tables
+// before its flush comes, and an access that the engine has no entry for
+// faults a new one in. What the engine knew of the page for the other kind of
+// access, or as the stack's page, is of the old one: a load finds what the
+// store before it stored all the same, whichever way either goes.
+func TestPageMovesBeforeFlush(t *testing.T) {
+	const (
+		base = 0x90002002 // adrp x2, dataVA
+		also = 0x90002004 // adrp x4, dataVA: accesses through it share no lookup with those through x2
+		load = 0xf9400483 // ldr x3, [x4, #8]
+		save = 0xf9000440 // str x0, [x2, #8]
+		pop  = 0xf94007e3 // ldr x3, [sp, #8]
+		push = 0xf90007e0 // str x0, [sp, #8]
+	)
+	for _, c := range []struct {
+		name          string
+		before, after []uint32
+	}{
+		{"a load's entry", []uint32{load}, []uint32{save, load}},
+		{"a store's entry", []uint32{save}, []uint32{load, save, load}},
+		{"the stack's page for loads", []uint32{pop}, []uint32{save, pop}},
+		{"the stack's page for stores", []uint32{push}, []uint32{load, push, load}},
+		{"the stack's page, a store through it", []uint32{pop}, []uint32{push, load}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := newMachine(t)
+			run := func(code []uint32) {
+				m.setReg(31, dataVA)
+				m.run(append(append([]uint32{base, also}, code...), svc)...)
+			}
+			m.setReg(0, 0x1111)
+			run(c.before)
+			old := m.phys(dataVA)
+			was := le.Uint64(m.ram[old+8:])
+			moved := m.mapPage(dataVA, pteR|pteW|pteD)
+			// The second run's code is other code in the same place.
+			m.e.Flush(codeVA, codeVA+0x1000)
+			m.setReg(0, 0x2222)
+			run(c.after)
+			m.want("the load after the store", m.reg(3), 0x2222)
+			m.want("the new page", le.Uint64(m.ram[moved+8:]), 0x2222)
+			m.want("the old page", le.Uint64(m.ram[old+8:]), was)
+		})
+	}
+}
+
 // Code that the guest writes while it runs: a page that it may both store
 // to and run from, as a compiler in the guest has.
 const jitVA = 0x600000
