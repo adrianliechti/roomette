@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/adrianliechti/roomette/internal/a64"
+	"github.com/adrianliechti/roomette/internal/x64"
 )
 
 // A slice whose rest does not cover the next translated block ends early,
@@ -59,11 +60,16 @@ func TestSliceEnd(t *testing.T) {
 			copy(ram[physical:], arch.code)
 			le.PutUint64(ram[cpu+8:], root)
 			le.PutUint64(ram[regs+arch.pc:], code)
+			if arch.name == "amd64" {
+				le.PutUint32(ram[regs+284:], 0x1f80) // MXCSR
+				le.PutUint64(ram[regs+288:], 0xe7)   // XCR0
+			}
 			n, err := newUserCPU(ram, func() uint64 { return 0 }, nil, false)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer n.close()
+			n.amd64.SetISA(x64.SupportedISA)
 
 			var retired uint64
 			// slice runs with a budget and returns how many instructions
@@ -103,8 +109,13 @@ func TestSliceEnd(t *testing.T) {
 					t.Fatalf("a step of %d instructions", ran)
 				}
 			}
-			if n.interpreted > 1000 {
-				t.Errorf("%d instructions interpreted", n.interpreted)
+			// The interpreter ran the 120 steps, and little else.
+			interpreted := n.interpreted
+			if arch.name == "amd64" {
+				interpreted = retired - n.amd64.NativeInstructions
+			}
+			if interpreted > 200 {
+				t.Errorf("%d instructions interpreted", interpreted)
 			}
 		})
 	}
