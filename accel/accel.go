@@ -45,8 +45,10 @@ type Config struct {
 // A VM owns resources shared by a guest's virtual CPUs. Roomette calls
 // Close once, after closing all vCPUs, even when creating a vCPU fails.
 type VM interface {
-	// SupportedFeatures returns the subset of Config.Features the backend
-	// can preserve, including extensions that can trap to the interpreter.
+	// SupportedFeatures returns the subset of Config.Features that the
+	// host's CPU has and the backend can preserve. Programs avoid the
+	// others. Those that do not ask get them from the interpreter if the
+	// backend reports InterpretOne, one costly exit each.
 	SupportedFeatures() uint64
 	NewVCPU(id int) (VCPU, error)
 	Close() error

@@ -87,3 +87,49 @@ func hostExtended() bool {
 	_, _, c81, _ := cpuid(0x80000001, 0)
 	return c1&(1<<22) != 0 && c81&(1<<5) != 0 && c81&1 != 0
 }
+
+// HostISA is the features of SupportedISA's kind that the host's processor
+// and system have, whether or not guests are offered them.
+func HostISA() uint64 {
+	var isa uint64
+	has := func(register uint32, bit int, feature uint64) {
+		if register>>bit&1 != 0 {
+			isa |= feature
+		}
+	}
+	_, _, c1, _ := cpuid(1, 0)
+	has(c1, 0, IsaSSE3)
+	has(c1, 9, IsaSSSE3)
+	has(c1, 13, IsaCX16)
+	has(c1, 19, IsaSSE41)
+	has(c1, 20, IsaSSE42)
+	has(c1, 22, IsaMOVBE)
+	has(c1, 23, IsaPOPCNT)
+	has(c1, 27, isaXSAVE)
+	if cpu.X86.HasAVX { // and the system keeps YMM registers
+		isa |= isaAVX
+	}
+	has(c1, 12, isaFMA)
+	has(c1, 29, isaF16C)
+	top, _, _, _ := cpuid(0, 0)
+	if top >= 7 {
+		_, b7, _, _ := cpuid(7, 0)
+		has(b7, 3, IsaBMI1)
+		has(b7, 5, isaAVX2)
+		has(b7, 8, IsaBMI2)
+		if hostV4ISA() != 0 {
+			isa |= V4ISA
+		}
+	}
+	if top >= 0xd {
+		a, _, _, _ := cpuid(0xd, 1)
+		has(a, 0, isaXSAVEOPT)
+		has(a, 1, isaXSAVEC)
+	}
+	if top, _, _, _ := cpuid(0x80000000, 0); top >= 0x80000001 {
+		_, _, c81, _ := cpuid(0x80000001, 0)
+		has(c81, 0, IsaLAHF)
+		has(c81, 5, IsaLZCNT)
+	}
+	return isaClosure(isa)
+}
