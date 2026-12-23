@@ -64,8 +64,20 @@ func TestVCPU(t *testing.T) {
 		t.Fatal("created a second vCPU")
 	}
 	c := &vcpu{vm: v}
-	if err := c.Flush(accel.Invalidation{AllSpaces: true}); err != nil || c.generation != 1 {
-		t.Fatalf("flush all left generation %d, %v", c.generation, err)
+	space := accel.AddressSpace{PhysicalBase: 1 << 12, PageTableRoot: 2 << 12}
+	for i := range uint64(maxFlushes) {
+		if err := c.Flush(accel.Invalidation{Space: space, Start: i << 12, End: (i + 1) << 12}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if want := (flush{1 << 12, 2 << 12, 15 << 12, 16 << 12}); c.pending != maxFlushes || c.flushes[15] != want {
+		t.Fatalf("%d flushes are pending, last %+v, want %+v", c.pending, c.flushes[15], want)
+	}
+	// One more than fit drops every address space, as does a flush of all.
+	for _, change := range []accel.Invalidation{{Space: space, End: ^uint64(0)}, {Space: space, End: 1 << 12}, {AllSpaces: true}} {
+		if err := c.Flush(change); err != nil || c.pending != flushAll {
+			t.Fatalf("flush %+v left %d pending, %v", change, c.pending, err)
+		}
 	}
 	if exit, err := c.Run(accel.Entry{Features: 0}); err != nil || exit.Reason != accel.InterpretSlice {
 		t.Fatalf("reduced feature set returned %+v, %v", exit, err)

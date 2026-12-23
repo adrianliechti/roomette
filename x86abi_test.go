@@ -49,7 +49,7 @@ exec $B poweroff -f
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	var console bytes.Buffer
-	err = Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: files})
+	err = Run(ctx, Config{Kernel: Bundle, Accelerator: testAccelerator, Console: &console, InitFiles: files})
 	out := strings.ReplaceAll(console.String(), "\r", "")
 	if err != nil || !strings.Contains(out, "X86ABI-DONE") {
 		t.Fatalf("%v\n%s", err, out)

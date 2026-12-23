@@ -10,6 +10,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"sync"
 
 	"github.com/adrianliechti/roomette/accel"
 	"github.com/adrianliechti/roomette/internal/a64"
@@ -20,13 +21,17 @@ const hostIsAMD64 = runtime.GOARCH == "amd64"
 
 // Direct stores do not go through the translators' code-page watchers.
 // Until a backend can coordinate them across CPUs, execute on one CPU
-// and discard the other architecture's translations at each handover.
+// and have the other architecture's translator look at its code again
+// after each handover. The backend's mappings stay: Linux tells it of
+// every one that changes, whatever runs meanwhile.
 type directCPU struct {
 	vcpu              accel.VCPU
+	mu                sync.Mutex // of opened, for interrupt
+	opened            bool
 	ctx               context.Context
 	supportedFeatures uint64
-	ranTranslated     bool
-	resetTranslator   func()
+	ranDirect         bool   // since the translator last ran
+	recheck           func() // of the translator, or nil
 }
 
 func checkAccelerator(cpus int) error {
@@ -50,14 +55,14 @@ func (n *userCPU) enableDirect() {
 	n.direct = d
 	if hostIsAMD64 {
 		if n.arm64JIT != nil {
-			d.resetTranslator = n.arm64JIT.Reset
+			d.recheck = n.arm64JIT.Recheck
 		}
 	} else {
 		code := x64.NewCode(false)
 		n.amd64.ShareCode(code)
 		n.amd64.EnableNative()
 		n.arm64.SetForeign(n.amd64.Stored)
-		d.resetTranslator = code.Reset
+		d.recheck = n.amd64.Recheck
 	}
 }
 
@@ -92,17 +97,29 @@ func (d *directCPU) open(ctx context.Context, backend accel.Backend, m *machine,
 		return nil, errors.Join(fmt.Errorf("create vCPU %d: %w", id, err), vm.Close())
 	}
 	d.ctx, d.vcpu = ctx, vcpu
-	interrupted := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(interrupted)
-		vcpu.Interrupt()
-	})
+	d.setOpen(true)
+	stop := context.AfterFunc(ctx, d.interrupt)
 	return func() error {
-		if !stop() {
-			<-interrupted
-		}
+		stop()
+		d.setOpen(false) // after an interrupt that is under way
 		return errors.Join(vcpu.Close(), vm.Close())
 	}, nil
+}
+
+func (d *directCPU) setOpen(open bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.opened = open
+}
+
+// interrupt has user code return to Linux, which then looks at what the
+// host has for it. Any goroutine calls it, at any time.
+func (d *directCPU) interrupt() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.opened {
+		d.vcpu.Interrupt()
+	}
 }
 
 func (n *userCPU) amd64Features() uint64 {
@@ -124,7 +141,7 @@ func (n *userCPU) runner(amd64 bool, fail func(error)) func(cpu, regs uint64) ui
 	}
 	if amd64 != hostIsAMD64 {
 		return func(cpu, regs uint64) uint64 {
-			n.direct.ranTranslated = true
+			n.direct.handOver()
 			return run(cpu, regs)
 		}
 	}
@@ -135,6 +152,14 @@ func (n *userCPU) runner(amd64 bool, fail func(error)) func(cpu, regs uint64) ui
 		}
 		return event
 	}
+}
+
+// handOver readies the translator to run code after a direct program.
+func (d *directCPU) handOver() {
+	if d.ranDirect && d.recheck != nil {
+		d.recheck()
+	}
+	d.ranDirect = false
 }
 
 func (n *userCPU) interpretHostISA(cpu, regs, limit uint64) uint64 {
@@ -148,17 +173,7 @@ func (n *userCPU) interpretHostISA(cpu, regs, limit uint64) uint64 {
 // the register frame. Guest system calls always return to Linux.
 func (n *userCPU) runDirect(cpu, regs uint64) (uint64, error) {
 	d := n.direct
-	if d.ranTranslated {
-		// Direct stores can change translated code, and translated programs
-		// may have reused pages still mapped by the backend.
-		if d.resetTranslator != nil {
-			d.resetTranslator()
-		}
-		if err := d.vcpu.Flush(accel.Invalidation{AllSpaces: true}); err != nil {
-			return 0, fmt.Errorf("reset mappings: %w", err)
-		}
-		d.ranTranslated = false
-	}
+	d.ranDirect = true
 	state := n.ram[cpu:][:64]
 	irq := n.irqWord(cpu)
 	entry := accel.Entry{

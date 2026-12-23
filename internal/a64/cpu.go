@@ -82,7 +82,8 @@ type Interpreter struct {
 var shareAll bool
 
 func NewInterpreter(ram []byte, fast *Engine) *Interpreter {
-	s := &Interpreter{mem: mmu.NewSpace(ram), fast: fast, isa: SupportedISA, monitor: noPage, clock: monotonic}
+	s := &Interpreter{mem: mmu.NewSpace(ram), fast: fast, isa: SupportedISA, monitor: noPage}
+	s.SetClock(monotonic)
 	if shareAll {
 		s.Share()
 	}
@@ -96,7 +97,12 @@ func (s *Interpreter) ISA() uint64 { return s.isa }
 // SetClock makes CNTVCT_EL0 read clock: the host's clock that the kernel's
 // clocksource reads, in nanoseconds (CNTFRQ_EL0 is 1 GHz). The vDSO adds
 // what passed on it to the time that the kernel last took from it.
-func (s *Interpreter) SetClock(clock func() uint64) { s.clock = clock }
+func (s *Interpreter) SetClock(clock func() uint64) {
+	s.clock = clock
+	if s.fast != nil {
+		s.fast.clock = clock
+	}
+}
 
 // started is where the counter of an interpreter without a clock of its
 // host's (SetClock) counts from.

@@ -293,8 +293,21 @@ func StackWidth(i *x.Inst) int {
 }
 
 func (c *CPU) cpuid() {
-	var a, b, d, e uint32
-	switch uint32(c.r.gpr[0]) {
+	r := &c.r.gpr
+	a, b, e, d := c.cpuidLeaf(uint32(r[0]), uint32(r[1]))
+	r[0], r[3], r[1], r[2] = uint64(a), uint64(b), uint64(e), uint64(d)
+}
+
+// CPUID is EAX, EBX, ECX and EDX of a leaf of the guest's CPU with the
+// features isa, for a CPU of the host that takes its place.
+func CPUID(isa uint64, leaf, sub uint32) (a, b, c, d uint32) {
+	cpu := CPU{isa: isa, r: new(registers)}
+	cpu.r.xcr0 = cpu.xsaveFeatures()
+	return cpu.cpuidLeaf(leaf, sub)
+}
+
+func (c *CPU) cpuidLeaf(leaf, sub uint32) (a, b, e, d uint32) {
+	switch leaf {
 	case 0:
 		a, b, d, e = 7, 0x756e6547, 0x49656e69, 0x6c65746e // GenuineIntel
 		if c.isa&isaXSAVE != 0 {
@@ -305,18 +318,18 @@ func (c *CPU) cpuid() {
 		e = c.featureECX()
 		d = 1<<0 | 1<<4 | 1<<8 | 1<<15 | 1<<19 | 1<<23 | 1<<24 | 1<<25 | 1<<26
 	case 7:
-		if uint32(c.r.gpr[1]) == 0 {
+		if sub == 0 {
 			b = c.featureEBX7()
 		}
 	case 0xd:
-		a, b, e, d = c.xsaveLeaf(uint32(c.r.gpr[1]))
+		a, b, e, d = c.xsaveLeaf(sub)
 	case 0x80000000:
 		a = 0x80000001
 	case 0x80000001:
 		d = 1<<11 | 1<<20 | 1<<27 | 1<<29
 		e = uint32(flag(c.isa&IsaLAHF != 0, 1) | flag(c.isa&IsaLZCNT != 0, 1<<5))
 	}
-	c.r.gpr[0], c.r.gpr[3], c.r.gpr[2], c.r.gpr[1] = uint64(a), uint64(b), uint64(d), uint64(e)
+	return
 }
 
 func (c *CPU) stringOp() {

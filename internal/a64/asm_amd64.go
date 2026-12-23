@@ -61,6 +61,9 @@ func xmi(base, index, scale uint8, disp int32) opnd {
 type x86 struct {
 	b     []byte
 	flags bool
+	// rsi says that an instruction may have changed RSI, where a block has
+	// the page of its last lookup (lookup.go), since it was last clear.
+	rsi bool
 }
 
 func (a *x86) raw(b ...byte) { a.b = append(a.b, b...) }
@@ -90,6 +93,16 @@ func (a *x86) ins(pre byte, w bool, reg uint8, rm opnd, op ...byte) {
 		a.b = append(a.b, rex)
 	}
 	a.b = append(a.b, op...)
+	if reg == rsi {
+		switch op[len(op)-1] {
+		case 0x81, 0x83, 0xc1, 0xd3, 0xf7, 0xba: // reg is part of the opcode
+		default:
+			a.rsi = true
+		}
+	}
+	if !rm.mem && rm.reg == rsi {
+		a.rsi = true
+	}
 	a.modrm(reg, rm)
 }
 
@@ -180,6 +193,7 @@ func (a *x86) mov16Imm(dst opnd, v uint16) {
 
 // movAbs loads a constant in the shortest form.
 func (a *x86) movAbs(dst uint8, v uint64) {
+	a.rsi = a.rsi || dst == rsi
 	switch {
 	case v <= 0xffffffff:
 		if dst >= 8 {

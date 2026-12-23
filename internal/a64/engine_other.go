@@ -13,6 +13,7 @@ type Engine struct {
 	st      *state
 	isa     uint64
 	foreign func(page []byte) bool
+	clock   func() uint64
 }
 
 type state struct{ pre [32]uint64 }

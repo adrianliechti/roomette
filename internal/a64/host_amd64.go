@@ -57,6 +57,14 @@ const (
 	mxDefault  = 0x1f80
 )
 
+// slotRSI has RSI while a block is left for the engine to make an access of
+// it possible, and slotLookup what the first of the block's lookups found,
+// with the others in the slots after it (lookup.go).
+const (
+	slotRSI    = 22
+	slotLookup = 23
+)
+
 // emitStubs makes the code that enters and leaves translated code.
 func (e *Code) emitStubs() {
 	var a x86
@@ -68,6 +76,7 @@ func (e *Code) emitStubs() {
 	for _, p := range pins {
 		a.mov(true, p.host, pinHome(p.guest))
 	}
+	a.mov(true, rsi, slot(slotRSI))
 	a.jmpMem(slot(slotResume))
 	exit := len(a.b) // rax names the exit
 	a.movTo(true, slot(slotInfo), rax)
@@ -75,6 +84,7 @@ func (e *Code) emitStubs() {
 	for _, p := range pins {
 		a.movTo(true, pinHome(p.guest), p.host)
 	}
+	a.movTo(true, slot(slotRSI), rsi)
 	a.mxcsr(3, slot(slotMX))
 	a.mxcsr(2, slot(slotHostMX))
 	a.raw(0xc3) // ret

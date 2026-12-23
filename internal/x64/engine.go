@@ -918,6 +918,16 @@ func (e *engine) changed(mem []byte) bool {
 	return same
 }
 
+// recheck is CPU.Recheck.
+func (e *engine) recheck() {
+	if e.tables == nil {
+		return // no x86-64 program ran yet (ready)
+	}
+	e.check()
+	e.changes++ // what the engine keeps of other address spaces, too
+	e.forgetCode()
+}
+
 // refresh takes what a page has now for what its blocks were made from, if
 // none of them is of bytes that changed, and none of another page's that
 // ends in this one. It reports whether it did. Its caller holds the code's

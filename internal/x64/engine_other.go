@@ -21,6 +21,7 @@ func (*engine) ready() bool                 { return false }
 func (*engine) flush(uint64, uint64)        {}
 func (*engine) stored([]byte) bool          { return false }
 func (*engine) changed([]byte) bool         { return false }
+func (*engine) recheck()                    {}
 func (*engine) shut([]byte)                 {}
 func (*engine) usable(*registers) bool      { return false }
 func (*engine) space(uint64, uint64)        {}

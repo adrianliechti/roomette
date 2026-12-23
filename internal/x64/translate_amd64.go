@@ -131,12 +131,13 @@ func (t *translator) relTo(at, to int) {
 // The guest's flags are the host's while translated code runs, except
 // where the translator's own code changes the host's while the guest's are
 // dead: a look at the table, the charge of the budget, the checks before a
-// division. Dead flags are still the guest's at a fault and at any other
-// exit, so before the first such change the translator keeps them in
-// slotKeep, and an exit taken meanwhile gives the guest that copy
-// (exitDesc.kept). A stretch of dead flags ends in the block, at an
-// instruction that sets them all (liveness), so a block starts and ends
-// with the guest's flags in the host's.
+// division. An exit taken meanwhile gives the guest whatever the host has.
+// With ExactFlags, dead flags are still the guest's at a fault and at any
+// other exit: before the first such change the translator keeps them in
+// slotKeep, and an exit gives the guest that copy (exitDesc.kept). A stretch
+// of dead flags ends in the block, at an instruction that sets them all
+// (liveness), so a block starts and ends with the guest's flags in the
+// host's. Without ExactFlags valid is always fAll.
 
 // keep makes slotKeep hold all the guest's flags: those that the host's
 // are, and keeps the others. It uses hB and changes the host's flags.
@@ -180,8 +181,10 @@ func lahfBits(mask uint8) uint16 {
 // clobber is keep before code that changes the host's flags while the
 // guest's are dead.
 func (t *translator) clobber() {
-	t.keep()
-	t.valid = 0
+	if ExactFlags {
+		t.keep()
+		t.valid = 0
+	}
 }
 
 // restore makes the host's flags the guest's again: for an instruction that
@@ -369,10 +372,11 @@ func (t *translator) unwrap() {
 // size bytes. It uses hB. Where the flags are needed after it, or an
 // instruction may leave them alone, it looks without changing them
 // (lookup), or for an aligned access keeps them in RAX meanwhile. Where
-// they are dead it compares, which changes them, after keeping the guest's
-// in slotKeep (clobber): once for all of a stretch of dead flags.
+// they are dead it compares, which changes them, with ExactFlags after
+// keeping the guest's in slotKeep (clobber): once for all of a stretch of
+// dead flags.
 func (t *translator) check(ti *tinst, size int, write, align bool) {
-	needed := ti.live != 0 || sometimes(ti)
+	needed := ti.live != 0 || ExactFlags && sometimes(ti)
 	if needed && !align && !t.held {
 		t.lookup(ti, size, write)
 		return

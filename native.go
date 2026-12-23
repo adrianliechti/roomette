@@ -637,6 +637,7 @@ func newUserCPU(ram []byte, clock func() uint64, group *cpuGroup, direct bool) (
 		}
 		n.amd64.ShareCode(group.amd64Code)
 	}
+	n.amd64.EndEarly()
 	n.arm64.SetClock(clock)
 	n.amd64.SetClock(clock)
 	if direct {
@@ -740,6 +741,20 @@ func (n *userCPU) pending(word uint64) bool {
 	return word != 0 && atomic.LoadUint32((*uint32)(unsafe.Pointer(&n.ram[word:][:4][0]))) != 0
 }
 
+// shortBudget is more than the instructions of any translated block. A budget
+// that does not cover the next block ends early instead of having the
+// interpreter run what is left of it: Linux starts another slice after it all
+// the same. Only a budget of one is exact, which steps a traced task.
+const shortBudget = 65
+
+// endSlice reports that the budget is used up.
+func (n *userCPU) endSlice(cpu uint64) uint64 {
+	state := n.ram[cpu:][:64]
+	binary.LittleEndian.PutUint64(state[a64.CPUBudget:], 0)
+	clear(state[a64.CPUEvent:][:24])
+	return a64.EvBudget
+}
+
 const interrupt = 6 // KW_EV_INTERRUPT in kw_emu.h
 
 // interrupted updates the Linux event record without retiring an instruction.
@@ -839,6 +854,9 @@ func (n *userCPU) runARM64(cpu, regs uint64) uint64 {
 				return uint64(event)
 			}
 			limit = steps
+			if left := budget(); limit == left && left > 1 && left < shortBudget {
+				return n.endSlice(cpu)
+			}
 		}
 		before := budget()
 		event := n.arm64.Run(cpu, regs, limit)

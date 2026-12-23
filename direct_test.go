@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ type testVCPU struct {
 	flushErr, closeErr   error
 	closed               bool
 	runs, ranges, resets int
+	interrupts           atomic.Int32
 }
 
 func (v *testVM) open(ctx context.Context, cfg accel.Config) (accel.VM, error) {
@@ -86,6 +88,7 @@ func (c *testVCPU) Flush(change accel.Invalidation) error {
 }
 
 func (c *testVCPU) Interrupt() {
+	c.interrupts.Add(1)
 	if c.interrupt != nil {
 		c.interrupt()
 	}
@@ -141,8 +144,8 @@ func TestAcceleratorMixedGuest(t *testing.T) {
 		got.Features == 0 || got.ClockNS == nil || int64(len(got.Memory)) != cfg.Memory || cap(got.Memory) != len(got.Memory) {
 		t.Fatalf("unexpected config: %s ABI %d, %d CPUs, features %#x, memory %d/%d", got.Arch, got.ABIVersion, got.CPUs, got.Features, len(got.Memory), cap(got.Memory))
 	}
-	if !vm.closed || !vm.cpu.closed || vm.cpu.runs == 0 || vm.cpu.resets == 0 || vm.cpu.ranges == 0 {
-		t.Fatalf("VM closed %t, CPU %+v", vm.closed, vm.cpu)
+	if !vm.closed || !vm.cpu.closed || vm.cpu.runs == 0 || vm.cpu.ranges == 0 || vm.cpu.interrupts.Load() == 0 {
+		t.Fatalf("VM closed %t, CPU %+v", vm.closed, &vm.cpu)
 	}
 }
 
@@ -214,8 +217,10 @@ func TestAcceleratorCancellation(t *testing.T) {
 	cfg := acceleratorConfig(t, vm.open)
 	wake := make(chan struct{})
 	returning := make(chan struct{})
+	var running atomic.Bool
 	var interrupted bool
 	vm.cpu.run = func(accel.Entry) (accel.Exit, error) {
+		running.Store(true)
 		cancel()
 		select {
 		case <-wake:
@@ -226,6 +231,9 @@ func TestAcceleratorCancellation(t *testing.T) {
 		return accel.Exit{}, errors.New("interrupted vCPU")
 	}
 	vm.cpu.interrupt = func() {
+		if interrupted || !running.Load() {
+			return // a device's, for Linux
+		}
 		close(wake)
 		<-returning
 		// Interrupt must finish before Close accesses the vCPU.
@@ -308,20 +316,28 @@ func TestDirectExits(t *testing.T) {
 
 func TestDirectStepAndHandover(t *testing.T) {
 	user, cpu := directFixture(t)
-	var resets int
-	user.direct.ranTranslated = true
-	user.direct.resetTranslator = func() { resets++ }
+	var rechecks int
+	user.direct.recheck = func() { rechecks++ }
+	user.direct.handOver() // from nothing
 	cpu.run = func(entry accel.Entry) (accel.Exit, error) {
 		if cpu.runs == 1 {
 			return accel.Exit{Reason: accel.InterpretOne}, nil
 		}
-		if entry.Budget != 9 || cpu.resets != 1 || resets != 1 {
-			t.Fatalf("entry %+v, translator resets %d, accelerator resets %d", entry, resets, cpu.resets)
+		if entry.Budget != 9 {
+			t.Fatalf("entry %+v", entry)
 		}
 		return accel.Exit{Reason: accel.InterpretSlice}, nil
 	}
 	if got, err := user.runDirect(0, 4096); err != nil || got != a64.EvSyscall || cpu.runs != 2 || binary.LittleEndian.Uint64(user.ram[a64.CPUBudget:]) != 8 {
 		t.Fatalf("single step returned %d, %v after %d runs", got, err, cpu.runs)
+	}
+	// Only the first of the translator's runs after it looks at its code
+	// again. The backend's mappings stay.
+	for range 2 {
+		user.direct.handOver()
+		if rechecks != 1 || cpu.resets != 0 {
+			t.Fatalf("%d rechecks of the translator, %d accelerator resets", rechecks, cpu.resets)
+		}
 	}
 }
 

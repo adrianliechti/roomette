@@ -205,6 +205,7 @@ func TestEngineBEXTR(t *testing.T) {
 		}
 	}
 	// A fault fetching the source precedes changes to the destination or flags.
+	exactFlags(t, true)
 	copy(m.page[0][0x100:], []byte{0xc4, 0xe2, 0xf0, 0xf7, 0x07, 0xf4})
 	r.rip, r.gpr[0], r.gpr[1], r.gpr[7] = 0x100, src, 0x0808, 0x5000
 	r.flags = 0x202 | CF | OF

@@ -45,8 +45,10 @@ type Config struct {
 // A VM owns resources shared by a guest's virtual CPUs. Roomette calls
 // Close once, after closing all vCPUs, even when creating a vCPU fails.
 type VM interface {
-	// SupportedFeatures returns the subset of Config.Features the backend
-	// can preserve, including extensions that can trap to the interpreter.
+	// SupportedFeatures returns the subset of Config.Features that the
+	// host's CPU has and the backend can preserve. Programs avoid the
+	// others. Those that do not ask get them from the interpreter if the
+	// backend reports InterpretOne, one costly exit each.
 	SupportedFeatures() uint64
 	NewVCPU(id int) (VCPU, error)
 	Close() error
@@ -62,10 +64,11 @@ type VCPU interface {
 	Run(Entry) (Exit, error)
 	// Flush revokes cached translations before the next Run.
 	Flush(Invalidation) error
-	// Interrupt requests shutdown from another goroutine. It must wake
-	// a blocked Run and prevent a racing Run from blocking. A CPU with
-	// short, bounded slices can rely on its timer. Roomette waits for
-	// Interrupt to return before calling Close.
+	// Interrupt has a current Run return soon, with TimeSliceExpired, for
+	// a device or at the end of the guest. Another goroutine calls it, also
+	// while nothing runs. It must not leave a Run that starts meanwhile
+	// without an end. A CPU with short, bounded slices can rely on its
+	// timer for all of this. Roomette calls Close after it returns.
 	Interrupt()
 	Close() error
 }

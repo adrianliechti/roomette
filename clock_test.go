@@ -33,10 +33,10 @@ exec /bin/busybox poweroff -f
 		}
 		files["clock-"+name] = elf
 	}
-	for _, cpus := range []int{1, 4} {
+	for _, cpus := range testCPUs(1, 4) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 		var console bytes.Buffer
-		err := Run(ctx, Config{Kernel: Bundle, CPUs: cpus, Console: &console, InitFiles: files})
+		err := Run(ctx, Config{Kernel: Bundle, Accelerator: testAccelerator, CPUs: cpus, Console: &console, InitFiles: files})
 		cancel()
 		out := strings.ReplaceAll(console.String(), "\r", "")
 		if err != nil || strings.Count(out, "clock ok\n") != 2 || strings.Contains(out, "FAIL") || !strings.Contains(out, "CLOCK-DONE") {

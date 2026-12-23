@@ -13,16 +13,19 @@ import (
 	"github.com/adrianliechti/roomette/accel"
 )
 
-// Capybara's kernel/shadow.go implements this ABI. Version 1 accepts the
+// Capybara's kernel/shadow.go implements this ABI. Version 2 accepts the
 // register frames defined by version 7 of the Roomette kernel ABI.
 const (
 	sysShadow     = 0x4342
-	shadowVersion = 0x43420001
+	shadowVersion = 0x43420002
 	frameVersion  = 7
 
 	shadowProbe = 0
-	shadowRun   = 1
-	shadowFlush = 2
+	shadowOpen  = 1
+	shadowRun   = 2
+
+	maxFlushes = 16
+	flushAll   = ^uintptr(0)
 
 	exitTimer        = 0
 	exitSyscall      = 1
@@ -49,11 +52,16 @@ func Open(ctx context.Context, cfg accel.Config) (accel.VM, error) {
 		uintptr(unsafe.Pointer(&cfg.Memory[0]))%pageSize != 0 {
 		return nil, fmt.Errorf("capybara: need page-aligned memory up to 4 GiB")
 	}
-	return &vm{ram: cfg.Memory, features: supportedFeatures(cfg.Features)}, nil
+	ram := uintptr(unsafe.Pointer(&cfg.Memory[0]))
+	if _, _, errno := shadowCall(shadowOpen, ram, uintptr(len(cfg.Memory)), 0, 0, 0); errno != 0 {
+		return nil, fmt.Errorf("capybara: open shadow MMU: %w", errno)
+	}
+	return &vm{ram: cfg.Memory, clock: cfg.ClockNS, features: supportedFeatures(cfg.Features)}, nil
 }
 
 type vm struct {
 	ram      []byte
+	clock    func() uint64
 	features uint64
 }
 
@@ -71,22 +79,25 @@ func (v *vm) Close() error {
 	return nil
 }
 
+// A flush is the kernel's shadowFlush structure.
+type flush struct{ physicalBase, pageTableRoot, start, end uint64 }
+
 type vcpu struct {
 	*vm
-	generation uintptr
+	// Invalidations wait for the next entry, which applies them before it
+	// runs any user code. That saves a system call for each of them.
+	flushes [maxFlushes]flush
+	pending uintptr // number of entries in use, or flushAll
 }
 
 func (c *vcpu) Flush(change accel.Invalidation) error {
-	if change.AllSpaces {
-		// A new generation forces a fresh shadow root on the next entry.
-		c.generation++
-		return nil
-	}
-	_, _, errno := shadowCall(shadowFlush,
-		uintptr(change.Space.PhysicalBase), uintptr(change.Space.PageTableRoot),
-		uintptr(change.Start), uintptr(change.End), 0)
-	if errno != 0 {
-		return errno
+	switch {
+	case c.pending == flushAll:
+	case change.AllSpaces || c.pending == maxFlushes:
+		c.pending = flushAll
+	default:
+		c.flushes[c.pending] = flush{change.Space.PhysicalBase, change.Space.PageTableRoot, change.Start, change.End}
+		c.pending++
 	}
 	return nil
 }
@@ -98,9 +109,10 @@ func (c *vcpu) Run(entry accel.Entry) (accel.Exit, error) {
 		return accel.Exit{Reason: accel.InterpretSlice}, nil
 	}
 	event, address, errno := shadowCall(shadowRun,
-		uintptr(unsafe.Pointer(&c.ram[0])), uintptr(len(c.ram)),
-		uintptr(entry.CPUOffset), uintptr(entry.RegistersOffset), c.generation)
-	runtime.KeepAlive(c.ram)
+		uintptr(entry.CPUOffset), uintptr(entry.RegistersOffset), uintptr(c.clock()),
+		uintptr(unsafe.Pointer(&c.flushes)), c.pending)
+	runtime.KeepAlive(c)
+	c.pending = 0
 	return decodeExit(event, address, errno)
 }
 

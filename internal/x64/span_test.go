@@ -210,6 +210,11 @@ func TestEngineSpans(t *testing.T) {
 					if got.ending != want.ending {
 						t.Errorf("%s, %s pages, %d bytes in the first: %s ends with % x, the interpreter with % x", sc.name, pages.name, j, where, got.ending, want.ending)
 					}
+					if !ExactFlags && le.Uint32(want.ending[16:]) == fault {
+						// The flags may be dead there.
+						got.regs.flags |= ArithmeticFlags
+						want.regs.flags |= ArithmeticFlags
+					}
 					if got.regs != want.regs {
 						t.Errorf("%s, %s pages, %d bytes in the first: %s leaves other registers than the interpreter (rip %#x, %#x)", sc.name, pages.name, j, where, got.regs.rip, want.regs.rip)
 					}

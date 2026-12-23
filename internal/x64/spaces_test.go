@@ -203,3 +203,53 @@ func TestEngineTurnsDoNotTidy(t *testing.T) {
 		t.Errorf("the lists of places in use were tidied %d times in 100 switches", n)
 	}
 }
+
+// Programs that ran without the translator may have stored anywhere. After
+// a Recheck it runs what the pages of every address space have, and keeps
+// the blocks of code that is what it was.
+func TestRecheck(t *testing.T) {
+	c, _, r := testCPU(t)
+	c.Recheck() // of nothing
+	spaces := [2]uint64{0x1000, 0x2000}
+	m := &spacesMemory{pages: map[uint64]*[5][]byte{}, access: map[uint64]*[5]uint8{}}
+	program := func(v byte) []byte { return []byte{0xb8, v, 0, 0, 0, 0xf4} } // mov eax, v; hlt
+	for i, pgd := range spaces {
+		m.pages[pgd], m.access[pgd] = &[5][]byte{make([]byte, 4096)}, &[5]uint8{5}
+		copy(m.pages[pgd][0], program(byte(i)))
+	}
+	c.mem = m
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	in := func(pgd uint64) uint64 {
+		t.Helper()
+		le.PutUint64(c.ram[8:], pgd)
+		r.rip = 0
+		if got := run(c, 128); got != gpf {
+			t.Fatalf("event %d at %#x in %#x", got, r.rip, pgd)
+		}
+		return r.gpr[0]
+	}
+	block := func(pgd uint64) *block { return c.eng.views[key(m.pages[pgd][0])].pg.block(0) }
+	for _, pgd := range spaces {
+		in(pgd)
+	}
+	for changed, at := range spaces {
+		before := [2]any{block(spaces[0]), block(spaces[1])}
+		copy(m.pages[at][0], program(9))
+		c.Recheck()
+		for i, pgd := range spaces {
+			want := uint64(i)
+			if i <= changed {
+				want = 9
+			}
+			if got := in(pgd); got != want {
+				t.Errorf("space %d has %d, want %d", i, got, want)
+			}
+			if kept := any(block(pgd)) == before[i]; kept != (i != changed) {
+				t.Errorf("code of space %d changed: that of %d has its block still: %v", changed, i, kept)
+			}
+		}
+	}
+}

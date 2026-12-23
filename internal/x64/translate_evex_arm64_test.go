@@ -32,6 +32,7 @@ func TestEVEXTranslated(t *testing.T) {
 		ec.mxcsr = (ec.mxcsr | 0x1f80) &^ (mxcsrDAZ | mxcsrFTZ)
 		want := evexRun(ci, mi, ri, ec)
 		got := evexRun(c, m, r, ec)
+		sameDeadFlags(want, got)
 		if bytes.Equal(want, got) {
 			continue
 		}

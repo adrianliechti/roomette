@@ -277,6 +277,9 @@ func Run(parent context.Context, c Config) error {
 	if err := x64.CheckOrder(); err != nil {
 		return fmt.Errorf("roomette: %w", err)
 	}
+	if err := x64.CheckFlags(); err != nil {
+		return fmt.Errorf("roomette: %w", err)
+	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	mod, err := kernel.Decode(c.Kernel)
@@ -923,6 +926,13 @@ func Run(parent context.Context, c Config) error {
 			m.raiseAt(word, irqVirtio)
 			first.inst.Notify(word, ^uint32(0))
 		}
+	} else if c.Accelerator != nil {
+		// The CPU looks once it is back in the kernel, and does not come
+		// back for a while where it runs user code itself.
+		interrupt = func(int) {
+			m.bell.Ring()
+			first.user.direct.interrupt()
+		}
 	}
 	m.startVirtio(devices, interrupt)
 
@@ -985,6 +995,9 @@ func Run(parent context.Context, c Config) error {
 		m.interruptFirst = func(bits uint32) {
 			m.held.Or(bits)
 			m.bell.Ring()
+			if d := first.user.direct; d != nil {
+				d.interrupt()
+			}
 		}
 		// The idle loop of the one CPU sleeps at the bell (poll).
 		stop := context.AfterFunc(ctx, m.bell.Ring)
