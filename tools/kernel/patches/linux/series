@@ -63,3 +63,5 @@ wasm-per-CPU-operations-without-the-interrupt-flag.patch
 wasm-a-CPU-that-comes-back-to-an-mm-makes-up-for-the.patch
 wasm-acquire-and-release-are-Wasm-s-atomic-loads-and.patch
 sched-wasm-a-woken-task-goes-to-a-CPU-that-idles-or-.patch
+wasm-a-PTE-made-PROT_NONE-is-accessible-until-it-is-.patch
+wasm-exec-ends-READ_IMPLIES_EXEC-and-keeps-the-rest-.patch
