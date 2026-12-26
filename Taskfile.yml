@@ -1,6 +1,12 @@
 version: '3'
 
 tasks:
+  hello:
+    desc: Boot the hello example (arguments go to it)
+    dir: '{{.TASKFILE_DIR}}'
+    cmds:
+      - go run ./examples/hello {{.CLI_ARGS}}
+
   roomette:build:
     desc: Build the embedded kernel with the Go host CPU adapter
     dir: '{{.TASKFILE_DIR}}'

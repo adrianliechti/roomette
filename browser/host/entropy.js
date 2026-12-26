@@ -3,10 +3,15 @@
 
 import { Device } from "./virtio.js";
 
-// fill writes the browser's random numbers to b; getRandomValues takes
-// 64 KiB at most at a time.
+// The most bytes that getRandomValues takes at a time.
+const QUOTA = 64 * 1024;
+
+// fill writes the browser's random numbers to b, and returns b.
 export function fill(b) {
-  for (let at = 0; at < b.length; at += 65536) crypto.getRandomValues(b.subarray(at, at + 65536));
+  for (let at = 0; at < b.length; at += QUOTA) {
+    crypto.getRandomValues(b.subarray(at, at + QUOTA));
+  }
+  return b;
 }
 
 export class Entropy extends Device {
@@ -19,8 +24,7 @@ export class Entropy extends Device {
     while (q && (chain = q.pop())) {
       let n = 0;
       for (const b of chain.in) {
-        fill(b);
-        n += b.length;
+        n += fill(b).length;
       }
       q.push(chain.head, n);
       filled = true;

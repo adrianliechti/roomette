@@ -20,6 +20,17 @@ func TestCRC32C(t *testing.T) {
 	}
 }
 
+// A CRC computed in two parts is the CRC of the whole, wherever it is split.
+func TestCRC32CSplit(t *testing.T) {
+	data := bytes.Repeat([]byte("roomette"), 2*crcHostBytes/8)
+	want := crc32c(0, data)
+	for i := range data {
+		if got := crc32c(crc32c(0, data[:i]), data[i:]); got != want {
+			t.Fatalf("split at %d: %#x, want %#x", i, got, want)
+		}
+	}
+}
+
 // The bundled kernel has the crc32c that Run answers for.
 func TestCRC32CExport(t *testing.T) {
 	mod, err := kernel.Decode(Bundle)
