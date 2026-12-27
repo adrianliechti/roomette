@@ -89,7 +89,7 @@ func number(dir, name string) uint64 {
 }
 
 // fields reads the named numbers of a file of lines "name value [kB]", in
-// bytes.
+// bytes. It is nil if the file cannot be read.
 func fields(path string, names ...string) map[string]uint64 {
 	f, err := os.Open(path)
 	if err != nil {
@@ -112,6 +112,9 @@ func fields(path string, names ...string) map[string]uint64 {
 			}
 			values[name] = n
 		}
+	}
+	if s.Err() != nil {
+		return nil
 	}
 	return values
 }

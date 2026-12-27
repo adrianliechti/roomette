@@ -174,6 +174,9 @@ func readObjdump(t *testing.T, name string, slots int) []oracleInst {
 		}
 		all = append(all, entry{int(at), text})
 	}
+	if err := s.Err(); err != nil {
+		t.Fatal(err)
+	}
 	for k, e := range all {
 		if e.at%vexSlot != 0 || e.at/vexSlot >= slots {
 			continue
@@ -505,6 +508,9 @@ func TestVEXOracle(t *testing.T) {
 			default:
 				agree++
 			}
+		}
+		if err := s.Err(); err != nil {
+			t.Fatal(err)
 		}
 		t.Logf("the processor agrees on %d of %d", agree, len(cases))
 		report("processor", problems)

@@ -142,6 +142,8 @@ func (l *loopback) report(r io.Reader, idle time.Duration) {
 		}
 		l.update(want, guestIdle)
 	}
+	// However the stream ended, the caller closes it and forgets the ports.
+	_ = lines.Err()
 }
 
 // update opens the ports that the guest has now and closes those that it

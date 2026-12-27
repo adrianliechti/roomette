@@ -530,6 +530,11 @@ while :; do :; done
 				cancel()
 			}
 		}
+		if err := scanner.Err(); err != nil {
+			cancel()
+			r.Close()
+			t.Fatal(err)
+		}
 		err := <-done
 		r.Close()
 		cancel()

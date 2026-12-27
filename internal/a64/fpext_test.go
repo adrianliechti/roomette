@@ -487,6 +487,9 @@ func readFPGolden(t *testing.T) (cases int, hashes map[uint32]string) {
 			}
 		}
 	}
+	if err := s.Err(); err != nil {
+		t.Fatal(err)
+	}
 	return cases, hashes
 }
 

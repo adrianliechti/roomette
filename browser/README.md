@@ -30,6 +30,8 @@ A page imports `roomette.js`, which finds the rest beside itself:
 
 The last three are built, not written. `go run ./examples/browser -dist DIR` writes the example's page to `DIR` and all of the above to `DIR/roomette`, for any server of static files. A Go program gets the same from `browser.Assets()`, which compiles the guest CPU with the Go command.
 
+Compile the guest CPU with Go 1.28 or later where you can: its interpreters run faster than with 1.27, and it is smaller. Leave `GOWASM=stackswitch` unset: browsers have WebAssembly's stack switching only behind a flag, and V8 does not suspend a task of the kernel (JSPI) once such code ran on its stack, so the guest stops while it boots.
+
 ## A guest
 
 `boot(options)` resolves with a `Machine` once the kernel runs, and rejects if the guest cannot start. Every option has a default.

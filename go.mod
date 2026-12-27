@@ -2,6 +2,8 @@ module github.com/adrianliechti/roomette
 
 go 1.27.4
 
+toolchain go1.28rc1
+
 require (
 	github.com/klauspost/compress v1.20.5
 	golang.org/x/arch v0.33.0

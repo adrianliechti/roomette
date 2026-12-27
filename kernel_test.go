@@ -341,6 +341,9 @@ func TestCancelGuest(t *testing.T) {
 			cancel()
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
 	if err := <-done; !ready || !errors.Is(err, context.Canceled) {
 		t.Fatalf("guest cancellation: ready=%t, error=%v", ready, err)
 	}
