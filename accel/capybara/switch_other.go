@@ -1,7 +1,5 @@
-//go:build !arm64
+//go:build !arm64 && !amd64
 
 package capybara
 
-// On AMD64 programs read the CPUID of the machine, which user mode always
-// may, and not the translator's.
-func canSwitch() bool { return false }
+func canSwitch(uint64) bool { return false }
