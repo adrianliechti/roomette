@@ -22,8 +22,11 @@ func callNative(code, cpu, regs, data uintptr) (event, host uint64)
 // Go while another holds it, while the CPU has asks, and while a CPU waits
 // to run alone.
 func TestNative(t *testing.T) {
-	for _, several := range []bool{false, true} {
-		testNative(t, several)
+	for _, exact := range []bool{false, true} {
+		exactFlags(t, exact)
+		for _, several := range []bool{false, true} {
+			testNative(t, several)
+		}
 	}
 }
 
@@ -153,7 +156,13 @@ func testNative(t *testing.T, several bool) {
 				}
 			}
 			want := ref.Run(0, 128)
-			if got != want || *r != *refRegs || !bytes.Equal(c.ram[24:64], ref.ram[24:64]) || m.page != refMem.page {
+			after, wanted := *r, *refRegs
+			if !ExactFlags {
+				// They are dead where the budget ends before the first ADD.
+				after.flags |= ArithmeticFlags
+				wanted.flags |= ArithmeticFlags
+			}
+			if got != want || after != wanted || !bytes.Equal(c.ram[24:64], ref.ram[24:64]) || m.page != refMem.page {
 				t.Fatalf("budget %d, round %d: event %d rip %#x rax %#x rcx %#x r11 %#x left %d count %d mxcsr %#x, want %d rip %#x rax %#x rcx %#x r11 %#x left %d count %d mxcsr %#x",
 					budget, round, got, r.rip, r.gpr[0], r.gpr[1], r.gpr[11], le.Uint64(c.ram[24:]), le.Uint64(c.ram[32:]), r.mxcsr,
 					want, refRegs.rip, refRegs.gpr[0], refRegs.gpr[1], refRegs.gpr[11], le.Uint64(ref.ram[24:]), le.Uint64(ref.ram[32:]), refRegs.mxcsr)
