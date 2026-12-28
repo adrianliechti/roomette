@@ -1,8 +1,11 @@
+//go:build arm64 || amd64
+
 package x64
 
 import (
 	"bytes"
 	"math"
+	"runtime"
 	"sync/atomic"
 	"testing"
 
@@ -160,7 +163,8 @@ func testNative(t *testing.T, several bool) {
 		}
 	}
 	t.Logf("several %v: %d of %d runs natively (%d ends of the budget), %d left to Run after translated code ran, %d kept from it; %d SYSCALLs in the engine", several, natively, len(budgets)*rounds, events[0], later, turned, c.eng.stats.Syscalls)
-	if events[0] == 0 || events[1] == 0 || later == 0 || c.eng.stats.Native != natively {
+	// On an x86-64 host the end of the budget is a fault, which is Run's.
+	if events[0] == 0 && runtime.GOARCH == "arm64" || events[1] == 0 || later == 0 || c.eng.stats.Native != natively {
 		t.Fatalf("%d runs natively (the engine counted %d), %d later", natively, c.eng.stats.Native, later)
 	}
 }

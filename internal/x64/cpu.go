@@ -422,15 +422,14 @@ func (c *CPU) Timed(on, names bool) {
 	}
 }
 
-// Translated returns what the translator counted, or nil without one.
 // Native is the translator's way in for the kernel's compiled code, as
 // a64.Engine.Native is the other guest's: machine code that does what Run
 // does for a block that the jump cache has, as far as a SYSCALL that a
-// block leads to or the end of the budget, and leaves anything else to Run.
-// It takes the CPU and the registers as Run does, and data in X8. Both are
-// zero where there is none: on a host other than ARM64, before the first
-// x86-64 program has run (which maps the translator's memory), among
-// several CPUs, and while Run is timed.
+// block leads to or, on an ARM64 host, the end of the budget, and leaves
+// anything else to Run. It takes the CPU and the registers as Run does, and
+// data as kernel.Instance.SetNative has it. Both are zero where there is
+// none: before the first x86-64 program has run (which maps the translator's
+// memory), among several CPUs without a lock, and while Run is timed.
 func (c *CPU) Native() (code, data uintptr) {
 	if c.eng == nil {
 		return 0, 0
@@ -447,6 +446,7 @@ func (c *CPU) SetGate(g *host.Gate) {
 	}
 }
 
+// Translated returns what the translator counted, or nil without one.
 func (c *CPU) Translated() *Stats {
 	if c.eng == nil {
 		return nil

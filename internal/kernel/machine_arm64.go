@@ -94,8 +94,12 @@ type machine struct {
 }
 
 // nativeImports says that an import's stub calls its native code if the
-// host gave it some (Instance.SetNative).
-const nativeImports = true
+// host gave it some (Instance.SetNative), and nativeArgs how many arguments
+// that may have: those that come in registers.
+const (
+	nativeImports = true
+	nativeArgs    = 8
+)
 
 // grow makes room for the code of n bytes of function bodies. The room is
 // memory that nothing has written to: the code is the first to touch it.

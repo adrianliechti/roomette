@@ -384,7 +384,10 @@ func (inst *Instance) Global(name string) (uint64, bool) {
 // will: the code gets the arguments in X0 to X7 and data in X8, may change
 // X0 to X17 and the vector registers, keeps the other registers and the
 // stack pointer, and returns the result in X0 and zero in X1, or anything
-// else in X1 for the host to be asked as without it. It runs on the stack
+// else in X1 for the host to be asked as without it. On an x86-64 host the
+// arguments are in RDI, RSI, RDX and RCX and data in RAX, the results in RAX
+// and RDX, and it may change RAX, RCX, RDX, RSI, RDI, R10, R11 and the vector
+// registers. It runs on the stack
 // of the task that calls, which has room for a few hundred bytes. A code
 // of zero has the host asked again. Another goroutine may call SetNative
 // while the instance runs; the code sees the change at its next call.

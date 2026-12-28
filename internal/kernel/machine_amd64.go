@@ -73,7 +73,7 @@ type machine struct {
 	// Where the code jumps to trapAt and calls hookAt: linkStubs writes
 	// how far those are, once the code is where it stays (join).
 	traps, hooks []int
-	natives      []int32 // unused: see nativeImports
+	natives      []int32 // the context slots of the imports' native code (nativeSlots)
 }
 
 // grow makes room for the code of n bytes of function bodies. The room is
@@ -897,8 +897,12 @@ func (m *machine) jmpTo(target int) {
 }
 
 // nativeImports says that an import's stub calls its native code if the
-// host gave it some (Instance.SetNative): not on this host, which has none.
-const nativeImports = false
+// host gave it some (Instance.SetNative), and nativeArgs how many arguments
+// that may have: those that come in registers.
+const (
+	nativeImports = true
+	nativeArgs    = 4
+)
 
 func (m *machine) preamble(imports int) (s stubs) {
 	kept := []reg{rbx, r8, r9, r12, r13, rbp}
@@ -964,6 +968,26 @@ func (m *machine) preamble(imports int) (s stubs) {
 	m.jmpTo(ask)
 	for i := range imports {
 		s.imports = append(s.imports, m.pos())
+		if i < len(m.natives) && m.natives[i] >= 0 {
+			at := m.natives[i]
+			// The arguments stay as they are for the host, on the stack.
+			m.mov(true, tmpReg, ctxWord(at))
+			m.ins(0, true, uint8(tmpReg), xr(tmpReg), false, 0x85) // test r11, r11
+			none := m.jcc(ccE)
+			for _, r := range argRegs {
+				m.raw(0x50 | byte(r)) // push
+			}
+			m.mov(true, rax, ctxWord(at+1))
+			m.raw(0x41, 0xff, 0xd3)                   // call r11
+			m.ins(0, true, rdx, xr(rdx), false, 0x85) // test rdx, rdx
+			for k := len(argRegs) - 1; k >= 0; k-- {
+				m.raw(0x58 | byte(argRegs[k])) // pop, which keeps the flags
+			}
+			ask := m.jcc(ccNE)
+			m.raw(0xc3)
+			m.bind(fix{none, -1}, m.pos())
+			m.bind(fix{ask, -1}, m.pos())
+		}
 		m.raw(0xb8)
 		m.imm32(int32(i))
 		m.jmpTo(importAt)
@@ -1022,6 +1046,7 @@ func (m *machine) preamble(imports int) (s stubs) {
 	inside(rsi)
 	m.alu(xAdd, true, rdi, xr(rMem))
 	m.alu(xAdd, true, rsi, xr(rMem))
+	m.shortMove(true)
 	m.mov(true, rcx, xr(rdx))
 	// Forward unless the target begins inside the source: backward is
 	// the slow direction for the processor.
@@ -1037,10 +1062,95 @@ func (m *machine) preamble(imports int) (s stubs) {
 	s.fill = m.pos()
 	inside(rdi)
 	m.alu(xAdd, true, rdi, xr(rMem))
+	m.shortMove(false)
 	m.mov(false, rax, xr(rsi))
 	m.mov(true, rcx, xr(rdx))
 	m.raw(0xf3, 0xaa, 0xc3) // rep stosb; ret
 	return s
+}
+
+// shortMove is the whole of a memory.copy or a memory.fill of up to 64 bytes:
+// a REP takes a while to start. RDI, RSI and RDX have what the stubs do, with
+// the addresses the host's. It takes as many bytes from the start as from the
+// end, which overlap in the middle, and loads all of them before it stores
+// any, so that the ranges may overlap too.
+func (m *machine) shortMove(copies bool) {
+	end := func(r uint8, back int32) opnd { return opnd{mem: true, reg: r, index: rdx, disp: -back} }
+	var out []int
+	from := func(n int32) int { // to the end of what is for n bytes and more
+		m.aluImm(xCmp, true, xr(rdx), n)
+		return m.jcc(ccB)
+	}
+	bind := func(at int) { m.bind(fix{at, -1}, m.pos()) }
+	m.aluImm(xCmp, true, xr(rdx), 64)
+	long := m.jcc(ccA)
+	if !copies { // the byte eight times in RAX and sixteen times in XMM8
+		m.ins(0, false, rax, xr(rsi), true, 0x0f, 0xb6) // movzx eax, sil
+		m.raw(0x48, 0xb9, 1, 1, 1, 1, 1, 1, 1, 1)       // mov rcx, 0x0101010101010101
+		m.ins(0, true, rax, xr(rcx), false, 0x0f, 0xaf) // imul rax, rcx
+		m.sse(0x66, true, 8, xr(rax), 0x6e)             // movq xmm8, rax
+		m.sse(0x66, false, 8, xr(8), 0x6c)              // punpcklqdq xmm8, xmm8
+	}
+	vectors := func(places func(r uint8) []opnd) {
+		regs := []uint8{8, 9, 10, 15}
+		if copies {
+			for i, at := range places(uint8(rsi)) {
+				m.sse(0, false, regs[i], at, 0x10) // movups
+			}
+		}
+		for i, at := range places(uint8(rdi)) {
+			if !copies {
+				i = 0
+			}
+			m.sse(0, false, regs[i], at, 0x11)
+		}
+		m.raw(0xc3)
+	}
+	words := func(w bool, n int32) {
+		last := rax
+		if copies {
+			m.mov(w, rax, xm(rsi, 0))
+			m.mov(w, rcx, end(uint8(rsi), n))
+			last = rcx
+		}
+		m.movTo(w, xm(rdi, 0), rax)
+		m.movTo(w, end(uint8(rdi), n), reg(last))
+		m.raw(0xc3)
+	}
+	next := from(33)
+	vectors(func(r uint8) []opnd { return []opnd{xm(r, 0), xm(r, 16), end(r, 32), end(r, 16)} })
+	bind(next)
+	next = from(16)
+	vectors(func(r uint8) []opnd { return []opnd{xm(r, 0), end(r, 16)} })
+	bind(next)
+	next = from(8)
+	words(true, 8)
+	bind(next)
+	next = from(4)
+	words(false, 4)
+	bind(next)
+	// Three bytes at most: the first, the last and the one in the middle.
+	out = append(out, from(1))
+	m.mov(true, tmpReg2, xr(rdx))
+	m.raw(0x49, 0xd1, 0xea) // shr r10, 1
+	middle := func(r uint8) opnd { return opnd{mem: true, reg: r, index: r10} }
+	load := func(d uint8, at opnd) { m.ins(0, false, d, at, false, 0x0f, 0xb6) } // movzx
+	store := func(at opnd, s uint8) { m.ins(0, false, s, at, false, 0x88) }
+	first, mid, last := uint8(rax), uint8(rax), uint8(rax)
+	if copies {
+		mid, last = r11, rcx
+		load(first, xm(rsi, 0))
+		load(mid, middle(rsi))
+		load(last, end(rsi, 1))
+	}
+	store(xm(rdi, 0), first)
+	store(middle(rdi), mid)
+	store(end(rdi, 1), last)
+	for _, at := range out {
+		bind(at)
+	}
+	m.raw(0xc3)
+	bind(long)
 }
 
 func (m *machine) link(pos, target int) { m.put32(pos, target-pos-4) }

@@ -171,7 +171,8 @@ type vcpu struct {
 	parked    map[uint64]*kernel.Task
 	spare     []*kernel.Task // stacks available for reuse
 	ran       bool
-	firstUser func() // shared one-time callback on first entry to user code
+	clock     *x64.Clock // answers the kernel without Go, or nil
+	firstUser func()     // shared one-time callback on first entry to user code
 
 	// idle tracks user-mode entries since the last check. It releases
 	// translation tables once per idle period.
@@ -544,6 +545,15 @@ func Run(parent context.Context, c Config) (failed error) {
 			return
 		}
 		user, inst := v.user, v.inst
+		if m.tickScale != 0 {
+			linkMu.Lock()
+			if !linksDisabled {
+				v.clock = x64.NewClock(mem, m.tickScale, m.tickOffset)
+				code, data := v.clock.Native()
+				inst.SetNative("wasi_snapshot_preview1", "clock_time_get", code, data)
+			}
+			linkMu.Unlock()
+		}
 		if d := user.direct; d != nil {
 			d.setLinks = func(on bool) {
 				linkMu.Lock()
@@ -605,6 +615,7 @@ func Run(parent context.Context, c Config) (failed error) {
 		cpus := slices.Clone(linkedCPUs)
 		linkMu.Unlock()
 		for _, v := range cpus {
+			v.inst.SetNative("wasi_snapshot_preview1", "clock_time_get", 0, 0)
 			if d := v.user.direct; d != nil {
 				d.setLinks(false)
 				continue
@@ -926,6 +937,9 @@ func Run(parent context.Context, c Config) (failed error) {
 				}
 				if v.id == 0 {
 					m.pollVirtio()
+				}
+				if v.clock != nil {
+					v.clock.Asked(m.monotonic())
 				}
 				var ns int64
 				switch uint32(s[0]) {

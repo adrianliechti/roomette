@@ -344,7 +344,10 @@ type engine struct {
 	// and how often code that their tables may lead to changed (unseen).
 	kept    [keptSpaces]keptSpace
 	changes uint64
-	gens    uint64 // the jump caches' generations so far (forgetCode)
+	// shuts counts the times that pages lost their entries to store through
+	// for another reason than a flush: the kept tables may have some, too.
+	shuts uint64
+	gens  uint64 // the jump caches' generations so far (forgetCode)
 
 	base, pgd uint64 // the address space that the tables describe
 	// The access that the table was last filled in for: which instruction
@@ -686,6 +689,7 @@ func (e *engine) shut(mem []byte) {
 		return // no x86-64 program ran yet (ready)
 	}
 	host := key(mem)
+	e.shuts++
 	e.unstack()
 	for _, i := range e.tlbUsed.at {
 		if uintptr(e.st.tlb.at(uint64(i)).host) == host {
@@ -846,6 +850,7 @@ func (e *engine) checkTails(v *view, next uint64) (kept bool) {
 // tighten ends what loosen began: the guest stores into the page through
 // the engine again.
 func (e *engine) tighten(v *view) {
+	e.shuts++
 	for _, vpn := range v.writable {
 		i := vpn & (tlbSize - 1)
 		if e.st.tlb.at(i).wtag == vpn<<12 {

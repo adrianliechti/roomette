@@ -401,7 +401,10 @@ func (e *Code) emitStubs() {
 		le.PutUint32(a.b[faulted:], uint32(exit-faulted-4))
 	}
 	le.PutUint32(a.b[resolved:], uint32(exit-resolved-4))
+	native := len(a.b)
+	a.emitNative(enter, e.faulting)
 	start := e.install(a.b)
+	e.native = start + uintptr(native)
 	e.linkResolver = start + uintptr(resolver)
 	e.entry = start + uintptr(enter)
 	e.exitCommon = start + uintptr(exit)

@@ -1,9 +1,8 @@
-//go:build arm64
+//go:build arm64 || amd64
 
 package kernel
 
 import (
-	"encoding/binary"
 	"testing"
 	"unsafe"
 
@@ -77,33 +76,14 @@ func TestNative(t *testing.T) {
 	// having changed the arguments; else it counts its calls in the word
 	// its data points at and returns a + b, having changed every register
 	// it may.
-	var w []uint32
-	w = append(w, 0xb4000000|uint32(17*4/4)<<5) // cbz x0, the host (patched below)
-	skip := len(w) - 1
-	w = append(w,
-		0xf9400109, // ldr x9, [x8]
-		0x91000529, // add x9, x9, #1
-		0xf9000109, // str x9, [x8]
-		0x8b010000, // add x0, x0, x1
-	)
-	for r := uint32(2); r <= 17; r++ {
-		w = append(w, 0x92800000|r) // movn xr, #0
-	}
-	for v := uint32(0); v < 32; v++ {
-		w = append(w, 0x6f07e400|v) // movi vv.2d, #-1
-	}
-	w = append(w, 0xd2800001, 0xd65f03c0) // mov x1, #0; ret
-	w[skip] = 0xb4000000 | uint32(len(w)-skip)<<5
-	w = append(w, 0xd2800000|0x1234<<5, 0xd2800021, 0xd65f03c0) // mov x0, #0x1234; mov x1, #1; ret
+	w := nativeAdd()
 	code, err := host.MapCode(1 << 16)
 	if err != nil {
 		t.Fatal(err)
 	}
 	host.BeginWrite()
-	for i, x := range w {
-		binary.LittleEndian.PutUint32(code[4*i:], x)
-	}
-	host.EndWrite(unsafe.Pointer(&code[0]), 4*len(w))
+	copy(code, w)
+	host.EndWrite(unsafe.Pointer(&code[0]), len(w))
 	var calls uint64
 
 	if got, w := run(t, inst, "caller", 3, 5, 10), want(3, 5, 10, false); got != w {

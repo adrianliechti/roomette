@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Mon, 28 Dec 2026 12:00:00 +0000
+Subject: [PATCH] wasm: multiply 128-bit numbers with 64-bit products
+
+__multi3() added one shifted number for each bit of the other. The
+scheduler calls it for every sum of a load average and for every clock it
+reads, and a switch between two processes spent a tenth of its time here.
+Make the product of the low halves from those of their 32-bit halves, and
+take the rest from the two products that end in the upper half.
+
+Signed-off-by: Roomette contributors <build@roomette.invalid>
+---
+ arch/wasm/lib/multi3.c | 23 ++++++++++-------------
+ 1 file changed, 10 insertions(+), 13 deletions(-)
+
+diff --git a/arch/wasm/lib/multi3.c b/arch/wasm/lib/multi3.c
+index 1b84275..e65e0a3 100644
+--- a/arch/wasm/lib/multi3.c
++++ b/arch/wasm/lib/multi3.c
+@@ -7,19 +7,16 @@
+ __visible u128 __multi3(u128 a, u128 b);
+ __visible u128 __multi3(u128 a, u128 b)
+ {
+-    u128 aa = a;
+-    u128 bb = b;
+-    u128 acc = 0;
++	const u64 al = a, bl = b;
++	const u64 a0 = (u32)al, a1 = al >> 32;
++	const u64 b0 = (u32)bl, b1 = bl >> 32;
++	/* Neither sum overflows: (2^32-1)^2 + 2*(2^32-1) is 2^64-1. */
++	const u64 low = a0 * b0;
++	const u64 mid = a1 * b0 + (low >> 32);
++	const u64 mid2 = a0 * b1 + (u32)mid;
++	u64 high = a1 * b1 + (mid >> 32) + (mid2 >> 32);
+ 
+-    /* TODO: This could be made much more efficiently with u64:s... */
+-    while (aa) {
+-        if (aa & 1) {
+-            acc += bb;
+-        }
+-        aa >>= 1;
+-        bb <<= 1;
+-    }
+-
+-    return acc;
++	high += (u64)(a >> 64) * bl + al * (u64)(b >> 64);
++	return (u128)high << 64 | (mid2 << 32 | (u32)low);
+ }
+ EXPORT_SYMBOL(__multi3);
+-- 
+2.50.1

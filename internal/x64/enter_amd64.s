@@ -11,6 +11,20 @@ TEXT ·enter(SB),NOSPLIT,$8-16
 	CALL	AX
 	RET
 
+// func callNative(code, cpu, regs, data uintptr) (event, host uint64)
+//
+// Calls the way in for the kernel's code as that does (CPU.Native), for the
+// tests. It changes nothing that Go's callers do not reload.
+TEXT ·callNative(SB),NOSPLIT,$8-48
+	MOVQ	code+0(FP), R11
+	MOVQ	cpu+8(FP), DI
+	MOVQ	regs+16(FP), SI
+	MOVQ	data+24(FP), AX
+	CALL	R11
+	MOVQ	AX, event+32(FP)
+	MOVQ	DX, host+40(FP)
+	RET
+
 // func cpuid(leaf, sub uint32) (a, b, c, d uint32)
 TEXT ·cpuid(SB),NOSPLIT,$0-24
 	MOVL	leaf+0(FP), AX

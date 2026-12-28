@@ -109,9 +109,12 @@ func TestEngineAddressSpaces(t *testing.T) {
 	if rax := in(pgdA, 3*4096, 0); rax != 7 {
 		t.Fatalf("rax %d from B's page, want 7", rax)
 	}
-	in(pgdB, 4096, 0x8b8)
-	if rax := in(pgdA, 3*4096, 0); rax != 8 {
-		t.Errorf("rax %d from what B stored, want 8", rax)
+	// So does the entry that each of these stores got, once the code ran.
+	for v := uint64(8); v < 12; v++ {
+		in(pgdB, 4096, v<<8|0xb8)
+		if rax := in(pgdA, 3*4096, 0); rax != v {
+			t.Errorf("rax %d from what B stored, want %d", rax, v)
+		}
 	}
 
 	// A flush of everything forgets every address space.

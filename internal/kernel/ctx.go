@@ -38,7 +38,7 @@ func nativeSlots(m *Module) []int32 {
 	for i := range slots {
 		slots[i] = -1
 		ft := m.Types[m.Funcs[i]]
-		ints := len(ft.Params) <= 8 && len(ft.Results) <= 1
+		ints := len(ft.Params) <= nativeArgs && len(ft.Results) <= 1
 		for _, t := range append(ft.Params, ft.Results...) {
 			ints = ints && (t == I32 || t == I64)
 		}

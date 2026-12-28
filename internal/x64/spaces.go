@@ -143,12 +143,13 @@ func (e *engine) free() {
 	}
 }
 
-// A keptSpace is an address space that does not run, and its tables, which
-// have no entry to store through: or tables to use for another one, with
-// pgd noPage.
+// A keptSpace is an address space that does not run, and its tables, whose
+// entries to store through count only if the engine shut none since: or
+// tables to use for another one, with pgd noPage.
 type keptSpace struct {
 	pgd     uint64 // its page tables, or noPage for none
 	changes uint64 // engine.changes when it was left
+	shuts   uint64 // engine.shuts then
 	left    uint64 // when that was
 	t       *tables
 }
@@ -166,7 +167,7 @@ func (e *engine) keeps(pgd uint64) int {
 
 // use makes the address space whose page tables are at pgd, in the same
 // physical memory, the one that runs. The tables of the one that ran stay
-// as they are, but for their entries to store through, and the next one
+// as they are, but for their entries to store through (leave), and the next one
 // takes up the tables that it had, if the engine kept them: the kernel
 // flushes what changed meanwhile before it runs code from the address
 // space again (flushSpace). A switch copies nothing but the slots.
@@ -183,7 +184,7 @@ func (e *engine) use(pgd uint64) {
 		}
 		e.leave()
 		free = e.kept[at].t
-		e.kept[at] = keptSpace{pgd: e.pgd, changes: e.changes, left: e.stats.Switches, t: e.tables}
+		e.kept[at] = keptSpace{pgd: e.pgd, changes: e.changes, shuts: e.shuts, left: e.stats.Switches, t: e.tables}
 	}
 	e.pgd = pgd
 	if next < 0 {
@@ -198,19 +199,30 @@ func (e *engine) use(pgd uint64) {
 	if sp.changes != e.changes {
 		e.forgetCode()
 	}
+	if sp.shuts != e.shuts {
+		e.shutAll()
+	}
 }
 
-// leave takes the entries to store through out of the tables of the address
-// space that runs: the first store into each page after a switch back fills
-// its entry in again, which tells whoever has to hear of stores into the
-// page, as every switch did before.
+// leave is for the tables of the address space that ran until now. Among
+// several CPUs their entries to store through go: the first store into each
+// page after a switch back fills its entry in again, which tells whoever has
+// to hear of stores into the page, and until then the others may take it for
+// one that this CPU does not store into. On one CPU the entries stay, and
+// whatever takes one from the tables that run (engine.shuts) takes all of
+// them from these before they run again (use).
 func (e *engine) leave() {
 	e.unstack()
+	if e.c.closed != nil {
+		e.shutAll()
+		e.c.closed()
+	}
+}
+
+// shutAll takes every entry to store through out of the tables that run.
+func (e *engine) shutAll() {
 	for _, i := range e.tlbUsed.at {
 		e.shutTLB(uint64(i))
-	}
-	if e.c.closed != nil {
-		e.c.closed()
 	}
 }
 
