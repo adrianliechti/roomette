@@ -80,7 +80,7 @@ On an AMD EPYC 9V45 (Zen 5) with Linux 7.0, in a virtual machine of Azure, the m
 
 Roomette translates a program while it calls Linux every microsecond or so, and runs it directly while it computes. A program starts translated, and Roomette [looks again](../direct_switch.go) every few hundred entries. While no program runs directly, Linux calls translated code without Go in between, as it does without a backend. `ROOMETTE_DEBUG=direct=1` has every program of the host's architecture run directly.
 
-A backend takes part if its VM's `CanSwitch` says so. What a program learns of its CPU must be the same on both sides, and on ARM64 the backend has to clean the caches when it maps an executable page. KVM is unavailable on a CPU where that is impossible. With KVM on AMD64 a program sees the translator's CPUID, without AVX-512. Capybara on AMD64 does not take part: a program reads the CPUID of the machine there, and always runs directly.
+A backend takes part if its VM's `CanSwitch` says so. What a program learns of its CPU must be the same on both sides, and on ARM64 the backend has to clean the caches when it maps an executable page. KVM is unavailable on a CPU where that is impossible. With KVM on AMD64 a program sees the translator's CPUID, without AVX-512. Capybara on AMD64 takes part where it can have CPUID fault in user mode, as under KVM: the interpreter then answers it. Elsewhere a program reads the CPUID of the machine there, and always runs directly.
 
 ### How the hypervisor backends work
 

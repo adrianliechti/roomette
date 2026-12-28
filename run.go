@@ -548,7 +548,12 @@ func Run(parent context.Context, c Config) (failed error) {
 			d.setLinks = func(on bool) {
 				linkMu.Lock()
 				defer linkMu.Unlock()
-				var a64Code, a64Data, x64Code, x64Data uintptr
+				var a64Code, a64Data, x64Code, x64Data, clear, clearData uintptr
+				if user.arm64JIT != nil && !linksDisabled {
+					// It runs none of the guest's code, so it stays while
+					// programs run directly.
+					clear, clearData = user.arm64JIT.NativeClear()
+				}
 				if on && !linksDisabled {
 					if user.arm64JIT != nil && user.canTranslateARM64 {
 						a64Code, a64Data = user.arm64JIT.Native()
@@ -557,10 +562,12 @@ func Run(parent context.Context, c Config) (failed error) {
 				}
 				inst.SetNative("roomette", "cpu_run", a64Code, a64Data)
 				inst.SetNative("roomette", "cpu_x64_run", x64Code, x64Data)
+				inst.SetNative("roomette", "cpu_clear", clear, clearData)
 			}
 			linkMu.Lock()
 			linkedCPUs = append(linkedCPUs, v)
 			linkMu.Unlock()
+			d.setLinks(false)
 			return
 		}
 		user.linkARM64 = func(on bool) {

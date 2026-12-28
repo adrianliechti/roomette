@@ -24,6 +24,9 @@ const (
 	shadowProbe = 0
 	shadowOpen  = 1
 	shadowRun   = 2
+	// What programs see of the CPU, as bits. Kernels before it return an error.
+	shadowFeatures = 3
+	hidesCPUID     = 1
 
 	maxFlushes = 16
 	flushAll   = ^uintptr(0)
@@ -68,7 +71,7 @@ type vm struct {
 
 func (v *vm) SupportedFeatures() uint64 { return v.features }
 
-func (v *vm) CanSwitch() bool { return canSwitch() }
+func (v *vm) CanSwitch() bool { return canSwitch(v.features) }
 
 func (v *vm) NewVCPU(id int) (accel.VCPU, error) {
 	if id != 0 {
