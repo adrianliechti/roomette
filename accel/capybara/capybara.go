@@ -71,6 +71,7 @@ type vm struct {
 	clock    func() uint64
 	features uint64
 	counter  bool // programs read the CPU's own
+	scale    uint64
 }
 
 func (v *vm) SupportedFeatures() uint64 { return v.features }
@@ -84,7 +85,7 @@ func (v *vm) NativeCounter() uint64 {
 	if errno != 0 {
 		return 0
 	}
-	v.counter = scale != 0
+	v.counter, v.scale = scale != 0, uint64(scale)
 	return uint64(scale)
 }
 
@@ -92,7 +93,9 @@ func (v *vm) NewVCPU(id int) (accel.VCPU, error) {
 	if id != 0 {
 		return nil, fmt.Errorf("capybara: invalid vCPU %d", id)
 	}
-	return &vcpu{vm: v}, nil
+	c := &vcpu{vm: v}
+	c.link.Flushes = uintptr(unsafe.Pointer(&c.flushes))
+	return c, nil
 }
 
 func (v *vm) Close() error {
@@ -108,22 +111,38 @@ type vcpu struct {
 	// Invalidations wait for the next entry, which applies them before it
 	// runs any user code. That saves a system call for each of them.
 	flushes [maxFlushes]flush
-	pending uintptr // number of entries in use, or flushAll
+	link    accel.Link // Pending is the number of entries in use, or flushAll
+}
+
+// Native implements accel.NativeVCPU. It takes the CPU's counter for a clock.
+func (c *vcpu) Native() (uintptr, *accel.Link) {
+	if !c.counter || len(c.ram) == 0 {
+		return 0, nil
+	}
+	c.link.RAM, c.link.Scale = uintptr(unsafe.Pointer(&c.ram[0])), c.scale
+	return nativeRun(), &c.link
 }
 
 func (c *vcpu) Flush(change accel.Invalidation) error {
 	switch {
-	case c.pending == flushAll:
-	case change.AllSpaces || c.pending == maxFlushes:
-		c.pending = flushAll
+	case c.link.Pending == flushAll:
+	case change.AllSpaces || c.link.Pending == maxFlushes:
+		c.link.Pending = flushAll
 	default:
-		c.flushes[c.pending] = flush{change.Space.PhysicalBase, change.Space.PageTableRoot, change.Start, change.End}
-		c.pending++
+		c.flushes[c.link.Pending] = flush{change.Space.PhysicalBase, change.Space.PageTableRoot, change.Start, change.End}
+		c.link.Pending++
 	}
 	return nil
 }
 
 func (c *vcpu) Run(entry accel.Entry) (accel.Exit, error) {
+	if l := &c.link; l.Exited != 0 {
+		l.Exited = 0
+		if errno := -l.Event; errno-1 < 4095 {
+			return decodeExit(0, 0, syscall.Errno(errno))
+		}
+		return decodeExit(uintptr(l.Event), uintptr(l.Address), 0)
+	}
 	// Capybara cannot switch off individual CPU extensions for a task
 	// that requested a narrower feature set.
 	if entry.Features != c.features {
@@ -135,9 +154,9 @@ func (c *vcpu) Run(entry accel.Entry) (accel.Exit, error) {
 	}
 	event, address, errno := shadowCall(shadowRun,
 		uintptr(entry.CPUOffset), uintptr(entry.RegistersOffset), uintptr(now),
-		uintptr(unsafe.Pointer(&c.flushes)), c.pending)
+		uintptr(unsafe.Pointer(&c.flushes)), c.link.Pending)
 	runtime.KeepAlive(c)
-	c.pending = 0
+	c.link.Pending = 0
 	return decodeExit(event, address, errno)
 }
 

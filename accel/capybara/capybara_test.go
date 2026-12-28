@@ -70,13 +70,13 @@ func TestVCPU(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if want := (flush{1 << 12, 2 << 12, 15 << 12, 16 << 12}); c.pending != maxFlushes || c.flushes[15] != want {
-		t.Fatalf("%d flushes are pending, last %+v, want %+v", c.pending, c.flushes[15], want)
+	if want := (flush{1 << 12, 2 << 12, 15 << 12, 16 << 12}); c.link.Pending != maxFlushes || c.flushes[15] != want {
+		t.Fatalf("%d flushes are pending, last %+v, want %+v", c.link.Pending, c.flushes[15], want)
 	}
 	// One more than fit drops every address space, as does a flush of all.
 	for _, change := range []accel.Invalidation{{Space: space, End: ^uint64(0)}, {Space: space, End: 1 << 12}, {AllSpaces: true}} {
-		if err := c.Flush(change); err != nil || c.pending != flushAll {
-			t.Fatalf("flush %+v left %d pending, %v", change, c.pending, err)
+		if err := c.Flush(change); err != nil || c.link.Pending != flushAll {
+			t.Fatalf("flush %+v left %d pending, %v", change, c.link.Pending, err)
 		}
 	}
 	if exit, err := c.Run(accel.Entry{Features: 0}); err != nil || exit.Reason != accel.InterpretSlice {

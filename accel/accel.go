@@ -101,6 +101,36 @@ type VCPU interface {
 	Close() error
 }
 
+// A NativeVCPU can also run a program for Linux's compiled code without Go in
+// between, as long as each run ends with a system call.
+type NativeVCPU interface {
+	VCPU
+	// Native returns machine code that runs the program that the Link
+	// allows, or 0 if there is none. Roomette calls it once, on the vCPU's
+	// thread, and fills in the Link before runs. The code is called as
+	// internal/kernel's SetNative says, with the arguments CPUOffset and
+	// RegistersOffset and the Link as its data. A run that ends another
+	// way has Link.Exited set, and the next Run returns that exit.
+	Native() (code uintptr, link *Link)
+}
+
+// A Link is what native code knows of the program that it may run. Its layout
+// is known to assembly code.
+type Link struct {
+	RAM   uintptr      // where Config.Memory is
+	Space AddressSpace // the program's
+	Left  uint64       // runs until Roomette wants to be asked
+	// Invalidations for the next run, in the backend's own form.
+	Flushes, Pending uintptr
+	// What the runs to a system call took, and the shortest of them, in
+	// ticks of the CPU's counter (CounterVM).
+	Took, Shortest uint64
+	// The last exit, if Exited is not zero, and what that run took.
+	Event, Address, Last, Exited uint64
+
+	Scale uint64 // CounterVM's
+}
+
 // AddressSpace identifies Linux's four-level page tables. PhysicalBase is
 // the offset of physical address zero in Memory. PageTableRoot is the physical
 // byte address of the root table, relative to PhysicalBase.

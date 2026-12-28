@@ -214,3 +214,127 @@ func TestSwitchLinks(t *testing.T) {
 		}
 	}
 }
+
+// The compiled kernel runs only the program that ran directly last, only up
+// to the end of its window, and no other one's runs count for it. An exit
+// that it leaves is what the next direct run returns, or nothing.
+func TestSwitchNative(t *testing.T) {
+	user, _ := directFixture(t)
+	link := &accel.Link{Scale: 1 << 32} // a tick is a nanosecond
+	vcpu, ran := &flushingVCPU{}, 0
+	vcpu.run = func(accel.Entry) (accel.Exit, error) {
+		if link.Exited != 0 {
+			link.Exited = 0
+			return accel.Exit{Reason: accel.TimeSliceExpired}, nil
+		}
+		ran++
+		return accel.Exit{Reason: accel.Syscall}, nil
+	}
+	d, set := user.direct, 0
+	d.vcpu, d.on, d.link, d.setRun = vcpu, true, link, func() { set++; d.runs.Store(true) }
+	if hostIsAMD64 {
+		user.amd64.EnableNative()
+		user.amd64.SetISA(x64.SupportedISA)
+	} else {
+		jit, err := a64.New(user.ram, 1<<20)
+		if err != nil {
+			t.Skip(err)
+		}
+		t.Cleanup(jit.Close)
+		user.arm64JIT = jit
+		user.arm64.SetISA(a64.SupportedISA)
+	}
+	if !user.translatesHostISA() {
+		t.Skip("this host does not translate")
+	}
+	d.supportedFeatures = user.hostFeatures()
+	step := func() uint64 {
+		t.Helper()
+		binary.LittleEndian.PutUint64(user.ram[a64.CPUBudget:], 1000)
+		event, err := user.runHostISA(0, 4096, func(cpu, regs uint64) uint64 {
+			if link.Left != 0 || link.Exited != 0 {
+				t.Error("a translated run that the compiled kernel knows nothing of")
+			}
+			return a64.EvSyscall
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return event
+	}
+	native := func(runs, took uint64) {
+		t.Helper()
+		if link.Left < runs {
+			t.Fatalf("%d runs left, want %d", link.Left, runs)
+		}
+		link.Left, link.Took, link.Shortest = link.Left-runs, link.Took+runs*took, min(link.Shortest, took)
+	}
+	space := user.addressSpace(0)
+	p := d.program(space)
+	step()
+	if link.Left != 0 || set != 0 {
+		t.Fatal("the compiled kernel may run a translated program")
+	}
+	p.direct, p.runs, p.instructions = true, 0, 0
+	step()
+	if link.Space != space || link.Left != switchRuns-1 || set != 1 || p.runs != 1 {
+		t.Fatalf("%d runs left of %+v after %d, set %d times", link.Left, link.Space, p.runs, set)
+	}
+
+	// Its runs count, with their time, and the window goes on after them.
+	// The code stays where it is.
+	d.exitCost, p.busy, p.cost = 0, 0, 0
+	native(100, 5000)
+	d.collect()
+	if p.runs != 101 || p.busy != 500*time.Microsecond || p.cost != p.busy || d.exitCost != 5*time.Microsecond || link.Left != 0 {
+		t.Fatalf("counted %+v, an exit costs %v, %d left", *p, d.exitCost, link.Left)
+	}
+	step()
+	if link.Left != switchRuns-102 || set != 1 {
+		t.Fatalf("%d runs left, set %d times", link.Left, set)
+	}
+
+	// An exit of another kind comes with the next run, which is none itself.
+	before := ran
+	link.Exited, link.Last = 1, 7000
+	if event := step(); event != a64.EvBudget || ran != before {
+		t.Fatalf("event %d after %d runs", event, ran-before)
+	}
+	// Also if an interrupt is pending by then, which has the run after.
+	binary.LittleEndian.PutUint64(user.ram[16:], 256)
+	user.ram[256] = 1
+	link.Exited = 1
+	if first, then := step(), step(); first != a64.EvBudget || then != interrupt || ran != before {
+		t.Fatalf("events %d and %d after %d runs", first, then, ran-before)
+	}
+	user.ram[256] = 0
+
+	// A window of short runs moves the program to the translator, which then
+	// runs it at once. The exit that was left goes.
+	d.exitCost = 1000
+	native(link.Left, 1000)
+	p.busy, p.cost = 0, 0
+	link.Exited = 1
+	step()
+	if p.direct || ran != before || d.toTranslated != 1 || link.Exited != 0 {
+		t.Fatalf("direct %t, %d runs, %d changes, exit left %d", p.direct, ran-before, d.toTranslated, link.Exited)
+	}
+
+	// Neither other features than the CPU's nor a translator that is about
+	// to run leave the compiled kernel a program.
+	p.direct = true
+	d.supportedFeatures++
+	step()
+	if link.Left != 0 {
+		t.Fatal("the compiled kernel may run a program with other features")
+	}
+	d.supportedFeatures--
+	step()
+	if link.Left == 0 {
+		t.Fatal("the compiled kernel may not run the program")
+	}
+	d.handOver()
+	if link.Left != 0 || d.ranDirect {
+		t.Fatal("the compiled kernel may run a program beside the translator")
+	}
+}

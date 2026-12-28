@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/adrianliechti/roomette/accel"
 	"github.com/adrianliechti/roomette/internal/host"
@@ -570,9 +571,22 @@ func Run(parent context.Context, c Config) (failed error) {
 					}
 					x64Code, x64Data = user.amd64.Native()
 				}
+				d.runs.Store(false)
 				inst.SetNative("roomette", "cpu_run", a64Code, a64Data)
 				inst.SetNative("roomette", "cpu_x64_run", x64Code, x64Data)
 				inst.SetNative("roomette", "cpu_clear", clear, clearData)
+			}
+			d.setRun = func() {
+				linkMu.Lock()
+				defer linkMu.Unlock()
+				if !linksDisabled {
+					run := "cpu_run"
+					if hostIsAMD64 {
+						run = "cpu_x64_run"
+					}
+					d.runs.Store(true)
+					inst.SetNative("roomette", run, d.code, uintptr(unsafe.Pointer(d.link)))
+				}
 			}
 			linkMu.Lock()
 			linkedCPUs = append(linkedCPUs, v)
@@ -828,6 +842,9 @@ func Run(parent context.Context, c Config) (failed error) {
 				return adapt(ft, func(s []uint64) { s[0] = user.amd64Features() })
 			case "cpu_x64_set_isa":
 				return adapt(ft, func(s []uint64) {
+					if user.direct != nil {
+						user.direct.disarm()
+					}
 					user.enter(0)
 					s[0] = user.amd64.SetISA(s[1] & user.amd64Features())
 					user.leave()

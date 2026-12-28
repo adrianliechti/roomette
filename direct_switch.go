@@ -4,6 +4,7 @@ package roomette
 
 import (
 	"encoding/binary"
+	"math/bits"
 	"sync/atomic"
 	"time"
 
@@ -49,6 +50,17 @@ type switcher struct {
 	last     *program
 
 	toDirect, toTranslated int // changes, for the tests
+}
+
+// The compiled kernel runs a direct program without Go too, if the backend has
+// code for that: only the one that ran last, until its window ends, and only
+// up to a system call. Go gets all else, and what these runs took.
+type directLink struct {
+	code   uintptr
+	link   *accel.Link // or nil
+	armed  uint64      // what link.Left was
+	setRun func()      // has the kernel call the code, or nil
+	runs   atomic.Bool // it does, until the links to translated code change
 }
 
 type program struct {
@@ -171,6 +183,11 @@ func (s *switcher) countDirect(p *program) {
 		p.direct = p.runs%switchEvery != 0
 		return
 	}
+	s.endWindow(p)
+}
+
+// endWindow chooses the side of a direct program after a window of runs.
+func (s *switcher) endWindow(p *program) {
 	if p.runs < switchRuns {
 		return
 	}
@@ -203,14 +220,61 @@ func (s *switcher) countTranslated(p *program, instructions uint64) bool {
 	return true
 }
 
+func (l *directLink) ticks(n uint64) time.Duration {
+	high, low := bits.Mul64(n, l.link.Scale)
+	return time.Duration(high<<32 | low>>32)
+}
+
+// arm lets the compiled kernel run the direct program that just ran.
+func (d *directCPU) arm(space accel.AddressSpace, runs int, features uint64) {
+	if d.link == nil || d.setRun == nil || switchEvery != 0 || runs >= switchRuns || features != d.supportedFeatures {
+		return
+	}
+	d.armed = uint64(switchRuns - runs)
+	d.link.Space, d.link.Left = space, d.armed
+	d.link.Took, d.link.Shortest = 0, ^uint64(0)
+	if !d.runs.Load() {
+		d.setRun()
+	}
+}
+
+// disarm ends that, and counts the runs that there were. An exit that Go did
+// not take goes: the program comes to it again.
+func (d *directCPU) disarm() {
+	d.collect()
+	if d.link != nil {
+		d.link.Exited = 0
+	}
+}
+
+func (d *directCPU) collect() {
+	if d.armed == 0 {
+		return
+	}
+	l := d.link
+	runs := d.armed - l.Left
+	d.armed, l.Left = 0, 0
+	if runs == 0 || !d.on {
+		return
+	}
+	p := d.program(l.Space)
+	p.runs += int(runs)
+	p.busy += d.ticks(l.Took)
+	p.cost += time.Duration(runs) * shortest(&d.exitCost, d.ticks(l.Shortest))
+	d.endWindow(p)
+}
+
 // runHostISA runs a program of the host's architecture on the side that it
 // is on.
 func (n *userCPU) runHostISA(cpu, regs uint64, translate func(cpu, regs uint64) uint64) (uint64, error) {
 	d := n.direct
-	if !d.on || !n.translatesHostISA() {
-		return n.runDirect(cpu, regs)
-	}
+	d.collect()
 	space := n.addressSpace(cpu)
+	if !d.on || !n.translatesHostISA() {
+		event, err := n.runDirect(cpu, regs)
+		d.arm(space, 0, n.hostFeatures())
+		return event, err
+	}
 	p := d.program(space)
 	// An exit of translated code that the kernel's code ran is the
 	// translator's to finish, whatever side the program is on.
@@ -226,7 +290,9 @@ func (n *userCPU) runHostISA(cpu, regs uint64, translate func(cpu, regs uint64) 
 			}
 		}
 		event, err := n.runDirect(cpu, regs)
-		d.countDirect(p)
+		if d.countDirect(p); p.direct {
+			d.arm(space, p.runs, n.hostFeatures())
+		}
 		return event, err
 	}
 	d.handOver()
@@ -245,6 +311,14 @@ func (n *userCPU) runHostISA(cpu, regs uint64, translate func(cpu, regs uint64) 
 		return event, d.vcpu.Flush(accel.Invalidation{Space: space, End: ^uint64(0)})
 	}
 	return event, nil
+}
+
+// hostFeatures is what Linux enabled for programs of the host's architecture.
+func (n *userCPU) hostFeatures() uint64 {
+	if hostIsAMD64 {
+		return n.amd64.ISA()
+	}
+	return n.arm64.ISA()
 }
 
 // pendingExit says whether a translator has to run next (Engine.Native).

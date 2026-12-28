@@ -36,6 +36,7 @@ type directCPU struct {
 	ranDirect         bool   // since the translator last ran
 	recheck           func() // of the translators, or nil
 	switcher
+	directLink
 }
 
 // openVM opens the VM that runs programs directly, or returns nil for a guest
@@ -124,6 +125,9 @@ func (d *directCPU) open(ctx context.Context, id int) (func() error, error) {
 		return nil, fmt.Errorf("create vCPU %d: %w", id, err)
 	}
 	d.ctx, d.vcpu = ctx, vcpu
+	if v, ok := vcpu.(accel.NativeVCPU); ok {
+		d.code, d.link = v.Native()
+	}
 	d.setOpen(true)
 	stop := context.AfterFunc(ctx, d.interrupt)
 	return func() error {
@@ -185,6 +189,7 @@ func (n *userCPU) runner(amd64 bool, fail func(error)) func(cpu, regs uint64) ui
 
 // handOver readies the translator to run code after a direct program.
 func (d *directCPU) handOver() {
+	d.disarm()
 	if d.ranDirect && d.recheck != nil {
 		d.recheck()
 	}
@@ -209,16 +214,15 @@ func (n *userCPU) runDirect(cpu, regs uint64) (uint64, error) {
 		CPUOffset:       cpu,
 		RegistersOffset: regs,
 		Space:           n.addressSpace(cpu),
-		Features:        n.arm64.ISA(),
-	}
-	if hostIsAMD64 {
-		entry.Features = n.amd64.ISA()
+		Features:        n.hostFeatures(),
 	}
 	for {
+		// Native code may have left an exit of a run that it began.
+		exited := d.link != nil && d.link.Exited != 0
 		if err := d.ctx.Err(); err != nil {
 			return 0, err
 		}
-		if n.pending(irq) {
+		if !exited && n.pending(irq) {
 			return n.interrupted(cpu), nil
 		}
 		entry.Budget = binary.LittleEndian.Uint64(state[a64.CPUBudget:])
@@ -232,7 +236,11 @@ func (n *userCPU) runDirect(cpu, regs uint64) (uint64, error) {
 		}
 		exit, err := d.vcpu.Run(entry)
 		if d.on {
-			d.exited(exit, time.Since(start))
+			took := time.Since(start)
+			if exited {
+				took = d.ticks(d.link.Last)
+			}
+			d.exited(exit, took)
 		}
 		if err != nil {
 			return 0, fmt.Errorf("run: %w", err)
