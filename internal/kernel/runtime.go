@@ -38,6 +38,9 @@ type Options struct {
 	// Hooks are functions of the module, by the name they are exported
 	// under, that ask the host before they run.
 	Hooks map[string]HookFunc
+	// Switch names the import, if any, that switches from one task to
+	// another and that compiled code may answer by itself (seats.go).
+	Switch string
 	// StackSize is how much stack a task gets, 512 KiB if it is 0.
 	StackSize int
 	// Alone is for an instance of a shared memory that stays the only
@@ -83,7 +86,10 @@ type Instance struct {
 	host    []HostFunc // of the imports
 	hooks   []HostFunc
 	stack   int
-	next    *Task // what a host function switched to
+	next    *Task            // what a host function switched to
+	seats   []seat           // of tasks that wait, if compiled code switches
+	tasks   map[uint64]*Task // by their numbers
+	taskID  uint64
 
 	// For a shared memory: who waits at its addresses, with the instance's
 	// own place among them, and the data segments it has dropped.
@@ -103,6 +109,7 @@ type Instance struct {
 // with, until a host function switches to another.
 type Task struct {
 	inst   *Instance
+	id     uint64
 	stack  []byte
 	sp     uintptr    // while the task is not in compiled code
 	skip   int        // words between the saved registers and the arguments
@@ -171,6 +178,17 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 		return nil, err
 	}
 
+	fn := 0
+	for _, im := range m.Imports {
+		if im.Kind != KindFunc {
+			continue
+		}
+		if ft := m.Types[m.Funcs[fn]]; o.Switch != "" && im.Name == o.Switch && len(ft.Params) == 4 {
+			c.switches = fn
+			inst.seats = make([]seat, seatCount)
+		}
+		fn++
+	}
 	st, err := c.module()
 	if err != nil {
 		return nil, err
@@ -417,7 +435,14 @@ func (inst *Instance) SetNative(module, name string, code, data uintptr) bool {
 
 // NewTask makes a task.
 func (inst *Instance) NewTask() *Task {
-	t := &Task{inst: inst, stack: make([]byte, inst.stack)}
+	inst.taskID++
+	t := &Task{inst: inst, id: inst.taskID, stack: make([]byte, inst.stack)}
+	if inst.seats != nil {
+		if inst.tasks == nil {
+			inst.tasks = map[uint64]*Task{}
+		}
+		inst.tasks[t.id] = t
+	}
 	t.sp = t.top()
 	return t
 }
@@ -565,11 +590,18 @@ func (inst *Instance) run(t *Task, target uint64, a [16]uint64, top bool) (uint6
 		copy(ctx[ctxArgs:ctxArgs+16], a[:])
 		ctx[ctxTarget] = target
 		ctx[ctxSP] = uint64(t.sp)
-		ctx[ctxLimit] = uint64(uintptr(unsafe.Pointer(&t.stack[0]))) + stackReserve
+		ctx[ctxLimit] = t.limit()
+		ctx[ctxTask], ctx[ctxSeats] = t.id, 0
+		if top && inst.seats != nil {
+			ctx[ctxSeats] = uint64(uintptr(unsafe.Pointer(&inst.seats[0])))
+		}
 		if inst.detached {
 			swapDetached(inst.resume, unsafe.Pointer(&ctx[0]))
 		} else {
 			swap(inst.resume, unsafe.Pointer(&ctx[0]))
+		}
+		if id := ctx[ctxTask]; id != t.id {
+			t = inst.tasks[id] // the code switched
 		}
 		t.sp = uintptr(ctx[ctxSP])
 		kind, which := ctx[ctxExit], ctx[ctxExitArg]

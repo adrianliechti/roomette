@@ -73,6 +73,7 @@ type machine struct {
 	// Where the code jumps to trapAt and calls hookAt: linkStubs writes
 	// how far those are, once the code is where it stays (join).
 	traps, hooks []int
+	switches     int     // the import that switches tasks (Options.Switch), or -1
 	natives      []int32 // the context slots of the imports' native code (nativeSlots)
 }
 
@@ -904,6 +905,65 @@ const (
 	nativeArgs    = 4
 )
 
+// switchTasks is the import that switches tasks, of RDI for RSI, and goes on
+// to the host if RDX or RCX is not zero or a seat is not as it has to be
+// (seats.go). The stack of the one that waits is as when it leaves for the
+// host.
+func (m *machine) switchTasks(kept []reg) {
+	var host []int
+	at := func(r reg, off int32) opnd { return opnd{mem: true, reg: uint8(r), index: noIndex, disp: off} }
+	const next, seats, prev = tmpReg2, tmpReg, rax
+	m.mov(false, rax, xr(rdx))
+	m.alu(xOr, false, rax, xr(rcx))
+	host = append(host, m.jcc(ccNE))
+	m.mov(true, seats, ctxWord(ctxSeats))
+	m.ins(0, true, uint8(seats), xr(seats), false, 0x85) // test
+	host = append(host, m.jcc(ccE))
+	place := func(d, name reg) {
+		m.ins(0, false, uint8(d), xr(name), false, 0x69) // imul d, name, seatFactor
+		m.imm32(int32(seatFactor - 1<<32))
+		m.ins(0, false, 5, xr(d), false, 0xc1) // shr
+		m.raw(32 - seatBits - seatShift)
+		m.aluImm(xAnd, false, xr(d), (seatCount-1)<<seatShift)
+		m.alu(xAdd, true, d, xr(seats))
+	}
+	place(next, rsi)
+	m.alu(xCmp, true, rsi, at(next, 0))
+	host = append(host, m.jcc(ccNE))
+	place(prev, rdi)
+	m.aluImm(xCmp, true, at(prev, 0), 0)
+	host = append(host, m.jcc(ccNE))
+	for _, r := range kept {
+		if r >= 8 {
+			m.raw(0x41)
+		}
+		m.raw(0x50 | byte(r)&7) // push
+	}
+	m.movTo(true, at(prev, 0), rdi)
+	m.movTo(true, at(prev, seatSP), rsp)
+	m.mov(true, rsp, at(next, seatSP))
+	for _, w := range [][2]int32{{ctxLimit, seatLimit}, {ctxTask, seatTask}} {
+		m.mov(true, rcx, ctxWord(w[0]))
+		m.mov(true, rdx, at(next, w[1]))
+		m.movTo(true, at(prev, w[1]), rcx)
+		m.movTo(true, ctxWord(w[0]), rdx)
+	}
+	m.alu(xXor, false, rcx, xr(rcx))
+	m.movTo(true, at(next, 0), rcx)
+	for i := len(kept) - 1; i >= 0; i-- {
+		if r := kept[i]; r >= 8 {
+			m.raw(0x41, 0x58|byte(r)&7)
+		} else {
+			m.raw(0x58 | byte(r))
+		}
+	}
+	m.mov(true, rax, xr(rdi))
+	m.raw(0xc3)
+	for _, j := range host {
+		m.bind(fix{j, -1}, m.pos())
+	}
+}
+
 func (m *machine) preamble(imports int) (s stubs) {
 	kept := []reg{rbx, r8, r9, r12, r13, rbp}
 	// Leave for the host: the registers that functions keep go on the
@@ -987,6 +1047,9 @@ func (m *machine) preamble(imports int) (s stubs) {
 			m.raw(0xc3)
 			m.bind(fix{none, -1}, m.pos())
 			m.bind(fix{ask, -1}, m.pos())
+		}
+		if i == m.switches {
+			m.switchTasks(kept)
 		}
 		m.raw(0xb8)
 		m.imm32(int32(i))

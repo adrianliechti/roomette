@@ -168,9 +168,9 @@ type vcpu struct {
 	id        int
 	inst      *kernel.Instance
 	user      *userCPU
-	fork      int // ret_from_fork in the kernel
-	parked    map[uint64]*kernel.Task
-	spare     []*kernel.Task // stacks available for reuse
+	fork      int                     // ret_from_fork in the kernel
+	parked    map[uint64]*kernel.Task // those that the instance has no seat for
+	spare     []*kernel.Task          // stacks available for reuse
 	ran       bool
 	clock     *x64.Clock // answers the kernel without Go, or nil
 	firstUser func()     // shared one-time callback on first entry to user code
@@ -224,16 +224,28 @@ func (v *vcpu) idle() {
 func (v *vcpu) retire(t *kernel.Task) {
 	if len(v.spare) < 16 {
 		v.spare = append(v.spare, t)
+	} else {
+		v.inst.Drop(t)
 	}
+}
+
+// unpark returns the task that waits by that name on this CPU, or nil.
+func (v *vcpu) unpark(name uint64) *kernel.Task {
+	if t := v.inst.Unpark(name); t != nil {
+		return t
+	}
+	t := v.parked[name]
+	delete(v.parked, name)
+	return t
 }
 
 // switchTo is the kernel's switch from one Linux task to another on a CPU,
 // wasm_switch_to(prev, next, fresh, dead): a switch of stacks. The task
-// that comes back from it gets the task that switched to it.
+// that comes back from it gets the task that switched to it. Most switches
+// do not come here: the compiled kernel does them (kernel.Options.Switch).
 func (v *vcpu) switchTo(t *kernel.Task, a []uint64) {
 	prev, next := a[0], a[1]
-	to := v.parked[next]
-	delete(v.parked, next)
+	to := v.unpark(next)
 	if uint32(a[2]) != 0 {
 		// A task of that name that never ran again has ended.
 		if to != nil {
@@ -252,7 +264,9 @@ func (v *vcpu) switchTo(t *kernel.Task, a []uint64) {
 	}
 	// The stack that this runs on is free only once the other runs.
 	if uint32(a[3]) == 0 {
-		v.parked[prev] = t
+		if !v.inst.Park(prev, t) {
+			v.parked[prev] = t
+		}
 	} else {
 		v.retire(t)
 	}
@@ -878,8 +892,7 @@ func Run(parent context.Context, c Config) (failed error) {
 			case "wasm_stack_drop":
 				// A task that went on on another CPU left its stack here.
 				return adapt(ft, func(s []uint64) {
-					if t := v.parked[s[0]]; t != nil {
-						delete(v.parked, s[0])
+					if t := v.unpark(s[0]); t != nil {
 						v.retire(t)
 					}
 				})
@@ -1028,7 +1041,7 @@ func Run(parent context.Context, c Config) (failed error) {
 	// With one CPU the kernel's atomic accesses are plain ones: nothing
 	// comes between the parts of one, as long as the host changes the
 	// kernel's memory only from the kernel's own goroutine.
-	inst, err := kernel.Instantiate(mod, kernel.Options{Memory: mem, Import: resolver(imports(first), timed), Hooks: hooks,
+	inst, err := kernel.Instantiate(mod, kernel.Options{Memory: mem, Import: resolver(imports(first), timed), Hooks: hooks, Switch: "wasm_switch_to",
 		Alone: cpus == 1, Detached: cpus > 1, Done: ctx.Done()})
 	if err != nil {
 		return fmt.Errorf("compile guest kernel: %w", err)

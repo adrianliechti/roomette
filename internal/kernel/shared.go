@@ -461,6 +461,9 @@ func (inst *Instance) Clone(imports func(module, name string, ft FuncType) HostF
 		}
 		c.host = host
 	}
+	if inst.seats != nil {
+		c.seats = make([]seat, seatCount)
+	}
 	c.ctx = make([]uint64, len(inst.ctx))
 	copy(c.ctx[ctxMem:ctxExit], inst.ctx[ctxMem:ctxExit])
 	copy(c.ctx[ctxTable:ctxArgs], inst.ctx[ctxTable:ctxArgs])

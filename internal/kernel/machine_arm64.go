@@ -91,6 +91,8 @@ type machine struct {
 	// natives is where in the context each imported function has its
 	// native code, if it may have some (nativeSlots).
 	natives []int32
+	// switches is the import that switches tasks (Options.Switch), or -1.
+	switches int
 }
 
 // nativeImports says that an import's stub calls its native code if the
@@ -876,6 +878,64 @@ type stubs struct {
 	imports []int // one for each imported function
 }
 
+// switchTasks is the import that switches tasks, of X0 for X1, and goes on
+// to the host if W2 or W3 is not zero or a seat is not as it has to be
+// (seats.go). The stack of the one that waits is as when it leaves for the
+// host.
+func (m *machine) switchTasks() {
+	var host []int
+	skip := func(w uint32) {
+		host = append(host, m.pos())
+		m.emit(w)
+	}
+	const next, prev = 17, 10
+	place := func(d, name reg) {
+		m.emit(0x1b0b7c00 | uint32(name)<<5 | uint32(d))                  // mul d, name, w11
+		m.emit(0x53007c00 | (32-seatBits)<<16 | uint32(d)<<5 | uint32(d)) // lsr d, d, #(32-seatBits)
+		m.emit(0x8b000200 | uint32(d)<<16 | seatShift<<10 | uint32(d))    // add d, x16, d, lsl #seatShift
+	}
+	m.emit(0x2a030049) // orr w9, w2, w3
+	skip(0x35000009)   // cbnz w9
+	m.ctx(true, 16, ctxSeats, I64)
+	skip(0xb4000010)                          // cbz x16
+	m.emit(0x5280000b | seatFactor&0xffff<<5) // movz w11
+	m.emit(0x72a0000b | seatFactor>>16<<5)    // movk w11, lsl #16
+	place(next, 1)
+	m.emit(0xf9400229) // ldr x9, [x17]
+	m.emit(0xcb010129) // sub x9, x9, x1
+	skip(0xb5000009)   // cbnz x9
+	place(prev, 0)
+	m.emit(0xf9400149) // ldr x9, [x10]
+	skip(0xb5000009)   // cbnz x9
+	m.emit(0xd10183ff) // sub sp, sp, #96
+	for i := int32(0); i < 3; i++ {
+		m.emit(stp(false, false, reg(19+2*i), reg(20+2*i), 31, 16*i))
+	}
+	m.emit(stp(false, false, 25, 29, 31, 48))
+	m.emit(0xf90023fe) // str x30, [sp, #64]
+	m.emit(0x910003e9) // mov x9, sp
+	m.ctx(true, 11, ctxLimit, I64)
+	m.ctx(true, 12, ctxTask, I64)
+	m.emit(stp(false, false, 0, 9, prev, 0))
+	m.emit(stp(false, false, 11, 12, prev, seatLimit))
+	m.emit(stp(true, false, 11, 12, next, seatLimit))
+	m.emit(0xf9400629) // ldr x9, [x17, #seatSP]
+	m.emit(0xf900023f) // str xzr, [x17]
+	m.ctx(false, 11, ctxLimit, I64)
+	m.ctx(false, 12, ctxTask, I64)
+	m.emit(0x9100013f) // mov sp, x9
+	for i := int32(0); i < 3; i++ {
+		m.emit(stp(true, false, reg(19+2*i), reg(20+2*i), 31, 16*i))
+	}
+	m.emit(stp(true, false, 25, 29, 31, 48))
+	m.emit(0xf94023fe) // ldr x30, [sp, #64]
+	m.emit(0x910183ff) // add sp, sp, #96
+	m.emit(0xd65f03c0) // ret
+	for _, j := range host {
+		m.w[j] |= uint32(m.pos()-j) << 5
+	}
+}
+
 func (m *machine) preamble(imports int) (s stubs) {
 	// Leave for the host: the registers that functions keep go on the
 	// stack, and the host's stack and return address come back.
@@ -934,6 +994,9 @@ func (m *machine) preamble(imports int) (s stubs) {
 		s.imports = append(s.imports, m.pos())
 		if i < len(m.natives) && m.natives[i] >= 0 {
 			m.native(m.natives[i])
+		}
+		if i == m.switches {
+			m.switchTasks()
 		}
 		m.emit(0xd2800010 | uint32(i)<<5) // mov x16, #i
 		m.emit(0x14000000 | uint32(importAt-m.pos())&0x3ffffff)

@@ -284,6 +284,7 @@ var zeroLocals = false
 // newCompiler makes a compiler for the module, whose memory has size bytes.
 func newCompiler(m *Module, size uint64, alone bool) *compiler {
 	c := &compiler{m: m, hooks: map[int]Hook{}}
+	c.switches = -1
 	c.memMode = modeOf(m, size)
 	c.alone = alone
 	// Types with the same signature share a number, which is what an

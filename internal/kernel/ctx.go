@@ -21,6 +21,8 @@ const (
 	ctxFaultAddr        // where a memory fault of the code was (fault.go)
 	ctxFaultPC          // and the code's address that made it
 	ctxCopied           // where the source of the last memory.copy of half a page or more began (AArch64)
+	ctxSeats            // the address of the seats of waiting tasks, or 0 where only the host switches (seats.go)
+	ctxTask             // and which task runs
 	ctxArgs             // 8 general and 8 floating-point arguments, the result in the first
 	ctxGlobals   = ctxArgs + 16
 	// The globals follow, and after them two words for each imported
