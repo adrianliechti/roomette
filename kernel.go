@@ -7,7 +7,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math/bits"
 	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -15,6 +17,7 @@ import (
 	"github.com/adrianliechti/roomette/accel"
 	"github.com/adrianliechti/roomette/internal/kernel"
 	"github.com/adrianliechti/roomette/internal/virtio"
+	"github.com/adrianliechti/roomette/internal/x64"
 	"github.com/adrianliechti/roomette/vsock"
 )
 
@@ -250,13 +253,46 @@ type machine struct {
 	interruptFirst func(bits uint32)
 	held           atomic.Uint32
 	boot           time.Time
-	finished       chan error
+	// Set by useCounter, else 0: nanoseconds per tick of the CPU's counter,
+	// times 1<<32, and what the counter's time was at boot.
+	tickScale, tickOffset uint64
+	finished              chan error
 }
 
 // monotonic is the guest's monotonic clock, in nanoseconds since boot: the
 // kernel's clocksource, and the counter of its tasks, whose vDSO adds what
 // passed on it to the time that the kernel last took.
-func (m *machine) monotonic() uint64 { return uint64(time.Since(m.boot)) }
+func (m *machine) monotonic() uint64 {
+	if m.tickScale != 0 {
+		return m.ticks() - m.tickOffset
+	}
+	return uint64(time.Since(m.boot))
+}
+
+// ticks makes nanoseconds of the CPU's counter, as the x86-64 vDSO does.
+func (m *machine) ticks() uint64 {
+	high, low := bits.Mul64(x64.Counter(), m.tickScale)
+	return high<<32 | low>>32
+}
+
+// useCounter has the guest's clock go by the CPU's counter where programs may
+// read it themselves: the vDSO then makes the same time of it without a trap.
+// It returns what the kernel's command line needs for that, or nothing. A
+// kernel that can do it has the parameter in its own command line.
+func (m *machine) useCounter(vm accel.VM, cmdline string) string {
+	c, ok := vm.(accel.CounterVM)
+	if !ok || !strings.Contains(cmdline, " kw.tsc=") {
+		return ""
+	}
+	scale := c.NativeCounter()
+	if scale == 0 {
+		return ""
+	}
+	now := m.monotonic()
+	m.tickScale = scale
+	m.tickOffset = m.ticks() - now
+	return fmt.Sprintf(" kw.tsc=%d,%d", scale, m.tickOffset)
+}
 
 func knownDevice(n string) bool {
 	switch n {

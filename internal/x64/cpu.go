@@ -80,9 +80,10 @@ type CPU struct {
 	next, addr, detail, count, isa uint64
 	early                          bool // EndEarly
 	// clock is what RDTSC reads (SetClock).
-	clock  func() uint64
-	event  int
-	access uint32
+	clock      func() uint64
+	ownCounter bool // UseCounter
+	event      int
+	access     uint32
 	// The registers and the instruction on which a VEX instruction runs
 	// the SSE instruction of each of its lanes (avx.go), and the
 	// exceptions of floating point that they found.
@@ -227,6 +228,11 @@ func New(ram []byte, mem Memory) *CPU {
 // the kernel's clocksource reads, in nanoseconds. The vDSO adds what
 // passed on it to the time that the kernel last took from it.
 func (c *CPU) SetClock(clock func() uint64) { c.clock = clock }
+
+// UseCounter makes the time-stamp counter the host CPU's own, which the
+// translator then reads in place. Only a host with an x86-64 CPU has one, and
+// it is for a CPU that has not run yet.
+func (c *CPU) UseCounter() { c.clock, c.ownCounter = Counter, true }
 
 // EndEarly has Run take a budget that does not cover a block for one that is
 // used up, instead of interpreting the instructions that are left: at most

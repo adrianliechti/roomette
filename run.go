@@ -414,7 +414,7 @@ func Run(parent context.Context, c Config) (failed error) {
 	if own, err := Section(c.Kernel, "roomette.cmdline"); err == nil {
 		cmdline = string(own)
 	}
-	cmdline += " quiet"
+	cmdline += m.useCounter(vm, cmdline) + " quiet"
 	// With a network, the command line has eth0's configuration: the
 	// guest's addresses, and the gateway as its route and as its name
 	// server. IPv6's is in the form of dracut and systemd's network
@@ -618,6 +618,9 @@ func Run(parent context.Context, c Config) (failed error) {
 		user, err := newUserCPU(mem, m.monotonic, group, vm, set)
 		if err != nil {
 			return nil, fmt.Errorf("guest CPU: %w", err)
+		}
+		if m.tickScale != 0 {
+			user.amd64.UseCounter()
 		}
 		if cpus > 1 {
 			// Atomic operations share memory with Linux and the other CPUs.

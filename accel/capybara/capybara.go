@@ -27,6 +27,9 @@ const (
 	// What programs see of the CPU, as bits. Kernels before it return an error.
 	shadowFeatures = 3
 	hidesCPUID     = 1
+	// Programs read the CPU's own counter from now on. It returns what a
+	// tick takes. Kernels without it, and ARM64's, return an error.
+	shadowCounter = 4
 
 	maxFlushes = 16
 	flushAll   = ^uintptr(0)
@@ -67,11 +70,23 @@ type vm struct {
 	ram      []byte
 	clock    func() uint64
 	features uint64
+	counter  bool // programs read the CPU's own
 }
 
 func (v *vm) SupportedFeatures() uint64 { return v.features }
 
 func (v *vm) CanSwitch() bool { return canSwitch(v.features) }
+
+// NativeCounter implements accel.CounterVM. Capybara's clock is the counter
+// times a constant.
+func (v *vm) NativeCounter() uint64 {
+	scale, _, errno := shadowCall(shadowCounter, 0, 0, 0, 0, 0)
+	if errno != 0 {
+		return 0
+	}
+	v.counter = scale != 0
+	return uint64(scale)
+}
 
 func (v *vm) NewVCPU(id int) (accel.VCPU, error) {
 	if id != 0 {
@@ -114,8 +129,12 @@ func (c *vcpu) Run(entry accel.Entry) (accel.Exit, error) {
 	if entry.Features != c.features {
 		return accel.Exit{Reason: accel.InterpretSlice}, nil
 	}
+	var now uint64
+	if !c.counter {
+		now = c.clock()
+	}
 	event, address, errno := shadowCall(shadowRun,
-		uintptr(entry.CPUOffset), uintptr(entry.RegistersOffset), uintptr(c.clock()),
+		uintptr(entry.CPUOffset), uintptr(entry.RegistersOffset), uintptr(now),
 		uintptr(unsafe.Pointer(&c.flushes)), c.pending)
 	runtime.KeepAlive(c)
 	c.pending = 0

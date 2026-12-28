@@ -32,7 +32,7 @@ const files = [
     //    reports pageblocks, which are 256 KiB in the kernel for several
     //    CPUs (smp.config), and the host would give back pieces of its huge
     //    pages.
-    ["roomette.cmdline", Buffer.from("console=hvc0 rdinit=/init virtio_net.napi_tx=0 dummy.numdummies=0 nf_conntrack.hashsize=1024 page_reporting.page_reporting_order=10")],
+    ["roomette.cmdline", Buffer.from("console=hvc0 rdinit=/init virtio_net.napi_tx=0 dummy.numdummies=0 nf_conntrack.hashsize=1024 page_reporting.page_reporting_order=10 kw.tsc=0,0")],
     ["roomette.datadisk", readFileSync("datadisk.gz")],
 ];
 for (const [name, data] of files) {

@@ -61,7 +61,7 @@ func (m *machine) poll(ctx context.Context, cpu listener, several bool, trim fun
 		}
 		ns := binary.LittleEndian.Uint64(sub[24:])
 		if binary.LittleEndian.Uint16(sub[40:])&1 != 0 {
-			now := uint64(time.Since(m.boot))
+			now := m.monotonic()
 			if binary.LittleEndian.Uint32(sub[16:]) == 0 {
 				now = uint64(wallClock())
 			}

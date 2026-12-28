@@ -65,3 +65,4 @@ wasm-acquire-and-release-are-Wasm-s-atomic-loads-and.patch
 sched-wasm-a-woken-task-goes-to-a-CPU-that-idles-or-.patch
 wasm-a-PTE-made-PROT_NONE-is-accessible-until-it-is-.patch
 wasm-exec-ends-READ_IMPLIES_EXEC-and-keeps-the-rest-.patch
+wasm-the-x86-64-vDSO-makes-the-time-of-the-CPU-s-own.patch

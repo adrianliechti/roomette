@@ -69,6 +69,19 @@ type VM interface {
 	Close() error
 }
 
+// A CounterVM is a VM on a host whose monotonic clock is a function of the
+// CPU's counter alone: ticks * scale >> 32 nanoseconds, on every CPU, for as
+// long as the host runs. One that follows a time server is not.
+type CounterVM interface {
+	VM
+	// NativeCounter has AMD64 programs read the CPU's own counter with
+	// RDTSC from now on, not ClockNS, which saves a trap. Roomette then
+	// has Linux, the vDSO and the translator go by it too, and calls this
+	// before the first vCPU, only if the guest's kernel can. A scale of 0
+	// leaves things as they are.
+	NativeCounter() (scale uint64)
+}
+
 // A VCPU runs one virtual CPU. NewVCPU, Run, Flush and Close run on the
 // same locked OS thread. Only Interrupt can run concurrently. Errors from
 // Run and Flush stop the guest. Use InterpretSlice for a recoverable exit.

@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Mon, 28 Dec 2026 12:00:00 +0000
+Subject: [PATCH] wasm: the x86-64 vDSO makes the time of the CPU's own TSC
+
+A host that runs x86-64 programs on its CPU has to trap RDTSC, for the
+counter to be the nanoseconds of the kernel's clocksource. The trap is
+nearly all of what reading the clock costs then, and turning it on for
+the program and off for the host costs a write to CR4 on every way in
+and out.
+
+On a host whose monotonic clock is a function of the TSC alone, the trap
+is not needed: the vDSO can do the same arithmetic. With kw.tsc=SCALE,OFFSET
+it takes (TSC * SCALE >> 32) - OFFSET for the counter, from the time data
+that every task has mapped (ARCH_HAS_VDSO_TIME_DATA). Without it, nothing
+changes. A task in a time namespace makes the system call as before.
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+index b31b805e8..889b0e4df 100644
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -32,6 +32,7 @@ config WASM
+ 	select GENERIC_IRQ_SHOW
+ 	select GENERIC_CLOCKEVENTS
+ 	select GENERIC_GETTIMEOFDAY
++	select ARCH_HAS_VDSO_TIME_DATA
+ 	select GENERIC_SCHED_CLOCK
+ 	select HAVE_SYSCALL_TRACEPOINTS
+ 	select ARCH_SUPPORTS_SYSCALL_USER_DISPATCH
+diff --git a/arch/wasm/include/asm/vdso/time_data.h b/arch/wasm/include/asm/vdso/time_data.h
+new file mode 100644
+index 000000000..02f3f97ea
+--- /dev/null
++++ b/arch/wasm/include/asm/vdso/time_data.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _ASM_WASM_VDSO_TIME_DATA_H
++#define _ASM_WASM_VDSO_TIME_DATA_H
++
++#include <linux/types.h>
++
++/*
++ * What makes the clocksource's nanoseconds of the TSC that x86-64 tasks
++ * read (vdso/vgettimeofday.c): (tsc * tsc_scale >> 32) - tsc_offset. A
++ * scale of 0: the TSC counts them itself.
++ */
++struct arch_vdso_time_data {
++	u64	tsc_scale;
++	u64	tsc_offset;
++};
++
++#endif /* _ASM_WASM_VDSO_TIME_DATA_H */
+diff --git a/arch/wasm/vdso/vdso.c b/arch/wasm/vdso/vdso.c
+index a4b421c6f..694e71b8e 100644
+--- a/arch/wasm/vdso/vdso.c
++++ b/arch/wasm/vdso/vdso.c
+@@ -29,6 +29,10 @@
+ #define SAME(field) \
+ 	static_assert(offsetof(struct wasm_vdso_data, field) == \
+ 		      offsetof(struct vdso_time_data, field))
++static_assert(offsetof(struct wasm_vdso_data, tsc_scale) ==
++	      offsetof(struct vdso_time_data, arch_data.tsc_scale));
++static_assert(offsetof(struct wasm_vdso_data, tsc_offset) ==
++	      offsetof(struct vdso_time_data, arch_data.tsc_offset));
+ SAME(clock_data[0].seq);
+ SAME(clock_data[0].clock_mode);
+ SAME(clock_data[0].cycle_last);
+@@ -103,10 +107,35 @@ static int __init vdso_image_init(struct vdso_image *image)
+ 	return 0;
+ }
+ 
++/*
++ * kw.tsc=SCALE,OFFSET: x86-64 tasks read the TSC of the host's CPU, of which
++ * these make the clocksource's nanoseconds (asm/vdso/time_data.h). The host's
++ * own clock is the same function of the TSC, or the two would drift apart.
++ */
++static u64 tsc_scale __initdata, tsc_offset __initdata;
++
++static int __init kw_tsc_param(char *p)
++{
++	char *offset = p ? strchr(p, ',') : NULL;
++	u64 scale;
++
++	if (!offset)
++		return -EINVAL;
++	*offset++ = 0;
++	if (kstrtou64(p, 0, &scale) || kstrtou64(offset, 0, &tsc_offset))
++		return -EINVAL;
++	tsc_scale = scale;
++	return 0;
++}
++early_param("kw.tsc", kw_tsc_param);
++
+ static int __init vdso_init(void)
+ {
+ 	int ret = vdso_image_init(&vdso_arm64);
+ 
++	vdso_k_time_data->arch_data.tsc_scale = tsc_scale;
++	vdso_k_time_data->arch_data.tsc_offset = tsc_offset;
++
+ #ifdef CONFIG_WASM_X86
+ 	if (!ret)
+ 		ret = vdso_image_init(&vdso_x86);
+diff --git a/arch/wasm/vdso/vdso.h b/arch/wasm/vdso/vdso.h
+index f49ff5ba8..b6faff041 100644
+--- a/arch/wasm/vdso/vdso.h
++++ b/arch/wasm/vdso/vdso.h
+@@ -12,7 +12,10 @@
+ #define WASM_VDSO_DATA_PAGES	4
+ #define WASM_VDSO_PAGE_SIZE	4096
+ 
+-/* VDSO_CLOCKMODE_WASM: the counter is the host's monotonic clock in ns. */
++/*
++ * VDSO_CLOCKMODE_WASM: the counter is the host's monotonic clock in ns, or
++ * tsc_scale and tsc_offset make it of the TSC.
++ */
+ #define WASM_VDSO_CLOCKMODE	1
+ 
+ #if !defined(__ASSEMBLER__) && !defined(LINKER_SCRIPT)
+@@ -33,6 +36,8 @@ struct wasm_vdso_clock {
+ };
+ 
+ struct wasm_vdso_data {
++	unsigned long long	tsc_scale;		/* asm/vdso/time_data.h */
++	unsigned long long	tsc_offset;
+ 	struct wasm_vdso_clock	clock_data[2];		/* CS_HRES_COARSE, CS_RAW */
+ 	struct wasm_vdso_clock	aux_clock_data[8];	/* MAX_AUX_CLOCKS */
+ 	int			tz_minuteswest;
+diff --git a/arch/wasm/vdso/vgettimeofday.c b/arch/wasm/vdso/vgettimeofday.c
+index e1697de96..b4f0e59c3 100644
+--- a/arch/wasm/vdso/vgettimeofday.c
++++ b/arch/wasm/vdso/vgettimeofday.c
+@@ -4,7 +4,7 @@
+  * tasks (Makefile). They read the kernel's time data in the pages before
+  * the vDSO and a counter that is the host's monotonic clock in
+  * nanoseconds, as the kernel's clocksource is (kernel/time.c): CNTVCT_EL0
+- * on arm64, the TSC on x86-64. What they leave to the system call: a
++ * on arm64, the TSC on x86-64, or what they make of it (kw.tsc). What they leave to the system call: a
+  * clock they do not keep, an update of the data under way, and a task in
+  * a time namespace, whose page has an odd sequence count throughout.
+  */
+@@ -96,12 +96,23 @@ asm(".text\n"
+ #define NR_GETCPU		309
+ #define VDSO(name)		__vdso_##name
+ 
++/*
++ * A TSC that is the CPU's own needs the LFENCE, or it is read before the
++ * loads in front of it. One that the host answers does not.
++ */
+ static inline u64 counter(void)
+ {
++	const u64 scale = READ_ONCE(vdso_data.tsc_scale);
+ 	u32 lo, hi;
++	u64 tsc;
+ 
++	if (scale)
++		asm volatile("lfence" : : : "memory");
+ 	asm volatile("rdtsc" : "=a" (lo), "=d" (hi) : : "memory");
+-	return (u64)hi << 32 | lo;
++	tsc = (u64)hi << 32 | lo;
++	if (!scale)
++		return tsc;
++	return (u64)((unsigned __int128)tsc * scale >> 32) - vdso_data.tsc_offset;
+ }
+ 
+ /*

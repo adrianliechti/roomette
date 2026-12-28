@@ -1305,7 +1305,14 @@ func (t *translator) translateOne(ti *tinst) (ok, end bool) {
 			}
 		}
 	case kClock:
-		if !t.planning {
+		if t.e.c.ownCounter {
+			if ti.inst.Op == x.RDTSCP {
+				t.raw(0x0f, 0x01, 0xf9)
+				t.raw(0xb9, 0, 0, 0, 0) // mov ecx, 0: the number of the CPU
+			} else {
+				t.raw(0x0f, 0x31)
+			}
+		} else if !t.planning {
 			// It goes on after the exit: with what Go put in RAX and RDX.
 			id := t.exit(exitDesc{kind: xClock, pc: int64(ti.off), k: t.n, write: ti.inst.Op == x.RDTSCP})
 			t.e.exits.at(uint64(id)).resume = t.addr(len(t.b))
