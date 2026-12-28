@@ -454,6 +454,45 @@ exec /bin/busybox poweroff -f
 	}
 }
 
+// Programs that lose and regain access to their memory while the kernel
+// moves it, and one that executes itself with READ_IMPLIES_EXEC
+// (testdata/protect.c). No CPU stores into a page's old place once the
+// kernel has copied it: a page that mprotect() took the access from, and not
+// flushed yet, counted as one that no CPU knows, and what a thread stored
+// before the flush was lost.
+func TestGuestProtect(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	args := "4 20 8192 128" // threads, rounds, pages, pages that each thread stores into
+	if raceEnabled || testAccelerator != nil {
+		args = "4 4 8192 128"
+	}
+	files := map[string][]byte{"init": []byte(`#!/bin/busybox sh
+/bin/busybox mount -t proc proc /proc
+for p in arm64 amd64; do /protect-$p exec; /protect-$p stores ` + args + `; done
+echo PROTECT-DONE
+exec /bin/busybox poweroff -f
+`)}
+	for _, name := range []string{"arm64", "amd64"} {
+		elf, err := os.ReadFile("testdata/protect-" + name + ".elf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		files["protect-"+name] = elf
+	}
+	for _, cpus := range testCPUs(4) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+		var console bytes.Buffer
+		err := Run(ctx, Config{Kernel: Bundle, Accelerator: testAccelerator, CPUs: cpus, Memory: 512 << 20, Console: &console, InitFiles: files})
+		cancel()
+		out := strings.ReplaceAll(console.String(), "\r", "")
+		if err != nil || strings.Count(out, "exec OK\n") != 2 || strings.Count(out, "stores OK\n") != 2 || strings.Contains(out, "FAIL") || !strings.Contains(out, "PROTECT-DONE") {
+			t.Fatalf("%d CPUs: %v\n%s", cpus, err, out)
+		}
+	}
+}
+
 // Cancel while every CPU of the guest is busy: with programs that never
 // call the kernel, with ones that do nothing else, and with ones that
 // sleep.

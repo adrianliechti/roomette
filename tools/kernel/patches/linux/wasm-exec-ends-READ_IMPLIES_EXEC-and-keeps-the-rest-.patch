@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Fri, 25 Dec 2026 21:15:00 +0000
+Subject: [PATCH] wasm: exec ends READ_IMPLIES_EXEC, and keeps the rest of the
+ personality
+
+A program that set READ_IMPLIES_EXEC with personality() left it to every
+program that it ran: each had an executable heap and stack, and every
+readable mapping of its was executable. arm64 and x86-64, whose programs
+the port runs, clear it at exec. They leave the rest of the personality as
+it is, where the port reset the execution domain to PER_LINUX.
+
+From unkernel (commit 1cb7fb2).
+
+diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
+--- a/arch/wasm/include/asm/elf.h
++++ b/arch/wasm/include/asm/elf.h
+@@ -124,6 +124,8 @@ do {									\
+ /*
+  * Before setup_new_exec() and setup_arg_pages(): the new program's ISA
+  * decides TASK_SIZE (asm/processor.h), and start_thread() its registers.
++ * READ_IMPLIES_EXEC ends with the program that asked for it, and the rest
++ * of the personality stays, as on arm64 and x86-64.
+  */
+ #define SET_PERSONALITY(ex)						\
+ do {									\
+@@ -131,11 +133,13 @@ do {									\
+ 		set_thread_flag(TIF_X86);				\
+ 	else								\
+ 		clear_thread_flag(TIF_X86);				\
+-	set_personality(PER_LINUX | (current->personality & (~PER_MASK))); \
++	current->personality &= ~READ_IMPLIES_EXEC;			\
+ } while (0)
+ #else
+-#define SET_PERSONALITY(ex) \
+-	set_personality(PER_LINUX | (current->personality & (~PER_MASK)))
++#define SET_PERSONALITY(ex)						\
++do {									\
++	current->personality &= ~READ_IMPLIES_EXEC;			\
++} while (0)
+ #endif
+ 
+ #endif /* _ASM_WASM_ELF_H */

@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Fri, 25 Dec 2026 21:15:00 +0000
+Subject: [PATCH] wasm: a PTE made PROT_NONE is accessible until it is flushed
+
+mprotect() makes a range's PTEs PROT_NONE under their locks, a page table
+at a time, and flushes the range at the end. Until then a CPU of the
+program may still store into the pages through the translations that it
+has. Whoever takes a page away meanwhile (migration, reclaim, writeback)
+does so with ptep_clear_flush(), which flushes only if pte_accessible()
+says that a CPU may have the PTE, and the port said so of present ones
+alone. Migration then copied the page while a CPU went on storing into the
+old one, and those stores were lost, or went to whatever the old page was
+used for next.
+
+Say that a PROT_NONE PTE is accessible while a flush of its mm is pending,
+as arm64 and x86 do.
+
+Threads that store into pages while another takes the access to them away
+and gives it back, and the kernel compacts its memory, lost stores,
+programs of both architectures.
+
+From unkernel (commit 1cb7fb2).
+
+diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
+--- a/arch/wasm/include/asm/pgtable.h
++++ b/arch/wasm/include/asm/pgtable.h
+@@ -267,8 +267,16 @@ static inline int pte_present(pte_t pte)
+ 	return pte_val(pte) & (_PAGE_PRESENT | _PAGE_PROT_NONE);
+ }
+ 
+-#define pte_accessible(mm, pte) \
+-	(pte_val(pte) & _PAGE_PRESENT)
++/*
++ * Whether a CPU may still have the PTE in its TLB: a present one, and one
++ * that mprotect() has made PROT_NONE and not flushed yet. It drops the PTE's
++ * lock before it flushes, and ptep_clear_flush(), with which migration,
++ * reclaim and writeback take a page away meanwhile, flushes only for a PTE
++ * that is accessible.
++ */
++#define pte_accessible(mm, pte)						\
++	(mm_tlb_flush_pending(mm) ? pte_present(pte) :			\
++	 (int)(pte_val(pte) & _PAGE_PRESENT))
+ 
+ static inline int pte_none(pte_t pte)
+ {
