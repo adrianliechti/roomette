@@ -57,6 +57,7 @@ type disk struct {
 	Disk
 	id       string
 	nqueues  int
+	flushing sync.Mutex  // wait for a flush on another queue before testing unsynced
 	unsynced atomic.Bool // written since the last flush began
 	noPunch  atomic.Bool // the host's file system frees no part of File
 	timing   sync.Mutex
@@ -377,6 +378,8 @@ func (d *disk) serve(r *blkRequest) uint8 {
 		d.unsynced.Store(true)
 		return blkStatus(err)
 	case blkFlush:
+		d.flushing.Lock()
+		defer d.flushing.Unlock()
 		// Writes that end from here on are the next flush's. A flush with
 		// nothing written since the last one has nothing to do.
 		if !d.readOnly() && d.unsynced.Swap(false) && d.sync() != nil {
@@ -391,14 +394,17 @@ func (d *disk) serve(r *blkRequest) uint8 {
 		// What a discarded range reads as is the kernel's to forget: a
 		// file system that cannot free it keeps it as it was.
 		if d.Overlay != nil {
+			err := d.Overlay.zero(r.off, r.length, true)
 			d.unsynced.Store(true)
-			return blkStatus(d.Overlay.zero(r.off, r.length, true))
+			return blkStatus(err)
 		}
 		if d.punch(r.off, r.length) == nil {
 			d.unsynced.Store(true)
 		}
 	case blkWriteZeroes:
-		d.unsynced.Store(true)
+		// Mark the disk after the work, as for a write. A concurrent
+		// flush can run before the overlay has even marked its map.
+		defer d.unsynced.Store(true)
 		if d.Overlay != nil {
 			return blkStatus(d.Overlay.zero(r.off, r.length, false))
 		}
