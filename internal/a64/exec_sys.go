@@ -161,8 +161,12 @@ func (s *Interpreter) pstateImmediate(i uint32) bool {
 func (s *Interpreter) cacheMaintenance(crm uint32, va uint64) bool {
 	switch crm {
 	case 4: // DC ZVA: a block of DCZID_EL0's 64 bytes
-		var zero [64]byte
-		s.write(va&^63, zero[:])
+		// A fault is at the address that the instruction names, and not
+		// where the block begins, which is in the same page.
+		if s.page(va, accWrite) != nil {
+			var zero [64]byte
+			s.write(va&^63, zero[:])
+		}
 	case 5: // IC IVAU
 		if s.fast != nil {
 			s.fast.icache(va)

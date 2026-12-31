@@ -982,6 +982,32 @@ func TestWasmLoop(t *testing.T) {
 	compare(t, "loop in slices", m.RAM, 97)
 }
 
+// TestWasmZeroBlock clears two pages with DC ZVA and goes on into the next,
+// which is not there: its fault is at the address in the register, not where
+// the block begins.
+func TestWasmZeroBlock(t *testing.T) {
+	m := newWMachine(mmu.R | mmu.X)
+	m.code(wtCode, []uint32{
+		0xd50b7421, // again: dc zva, x1
+		0x91010021, // add x1, x1, #64
+		0x17fffffe, // b again
+	})
+	for i := range 0x2000 {
+		m.RAM[m.Phys(wtData+uint64(i))] = 0xff
+	}
+	m.setReg(1, wtData+0x3b)
+	le.PutUint64(m.RAM[wtRegs+a64.RegPC:], wtCode)
+	mem := compare(t, "dc zva", m.RAM, wtBudget).Memory()
+	if va := le.Uint64(mem[wtCPU+48:]); va != wtData+0x203b {
+		t.Errorf("fault at %#x, want %#x", va, wtData+0x203b)
+	}
+	for i := range 0x2000 {
+		if b := mem[m.Phys(wtData+uint64(i))]; b != 0 {
+			t.Fatalf("byte %#x is %#x", i, b)
+		}
+	}
+}
+
 // TestWasmSelfModifying stores an instruction into its own page and runs
 // it: the store goes through the interpreter, and the block is made again.
 func TestWasmSelfModifying(t *testing.T) {
