@@ -18,7 +18,6 @@ type memOp struct {
 	Option   uint8
 	Shift    uint8
 	Lit      int64 // MLiteral: from the instruction to the data
-	zva      bool  // dc zva: the 64 bytes around the base
 	excl     bool  // a load or store exclusive
 	structs  bool  // an AdvSIMD load or store of structures
 }
@@ -353,7 +352,9 @@ func access(inst uint32) (m memOp, ok bool) {
 	bytes := uint8(1) << (inst >> 30)
 	switch {
 	case inst&0xffffffe0 == 0xd50b7420:
-		m.Base, m.Total, m.Store, m.zva = uint8(inst&31), 64, true, true
+		// At the address that it names, as its fault is, though it clears
+		// the 64 bytes around that: they are all in one page.
+		m.Base, m.Total, m.Store = uint8(inst&31), 1, true
 	case dcClean(inst):
 		m.Base, m.Total = uint8(inst&31), 1
 	case inst&0x3f000000 == 0x08000000:

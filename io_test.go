@@ -455,6 +455,70 @@ exec $B poweroff -f
 	}
 }
 
+// A guest that ends without warning leaves no zeros in a file on its data
+// disk that a program appends to: the file is only as long as what of it had
+// reached the disk (/init mounts the disk with buffered_iomap). The guest's
+// writeback is put off and the fsync of another file commits the journal
+// first, which is the order that lost the data every time.
+func TestGuestDataDiskAfterKill(t *testing.T) {
+	if testing.Short() {
+		t.Skip("boots the guest")
+	}
+	template, err := DataDiskTemplate(Bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := tempDisk(t, nil)
+	if err := Seed(f, template); err != nil {
+		t.Fatal(err)
+	}
+	// boot runs script in the base shell's place, after /init, until the
+	// guest ends or the console says KILL.
+	boot := func(script string) (string, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		out := &killer{cancel: cancel}
+		err := Run(ctx, Config{Kernel: Bundle, Memory: 256 << 20, Console: out, Disks: []Disk{{File: f, Size: 4 << 30}},
+			InitFiles: map[string][]byte{"test": []byte("#!/bin/busybox sh\n" + script + "\npoweroff -f\n"),
+				"etc/inittab": []byte("::sysinit:/bin/sh -c '/test >/dev/console 2>&1'\n")}})
+		return out.String(), err
+	}
+	out, err := boot(`echo 360000 > /proc/sys/vm/dirty_expire_centisecs
+echo 360000 > /proc/sys/vm/dirty_writeback_centisecs
+mount -o remount,commit=600 /data
+echo first > /data/log
+sync
+echo second >> /data/log
+echo done | dd of=/data/other conv=fsync 2>/dev/null
+echo KILL
+sleep 100`)
+	if !strings.Contains(out, "KILL") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	out, err = boot(`echo "other: $(cat /data/other)"
+echo "log: $(tr '\000' 0 < /data/log | tr '\n' ' ')"`)
+	if err != nil || !strings.Contains(out, "other: done") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "log: first ") || strings.Contains(out, "log: first 0") {
+		t.Errorf("the file that was appended to is not what reached the disk (0 for a zero byte):\n%s", out)
+	}
+}
+
+// killer is a console that calls cancel once it reads KILL.
+type killer struct {
+	bytes.Buffer
+	cancel func()
+}
+
+func (k *killer) Write(p []byte) (int, error) {
+	n, err := k.Buffer.Write(p)
+	if bytes.Contains(k.Bytes(), []byte("KILL")) {
+		k.cancel()
+	}
+	return n, err
+}
+
 // Seed makes a file the template's disk whatever the file held, and keeps
 // a file that was longer as long.
 func TestSeedReplacesFile(t *testing.T) {

@@ -9,6 +9,9 @@
 //	             at the exit, and the tracee's own again after them
 //	debug align  an arm64 alignment fault: SIGBUS's address, and the signal
 //	             frame's fault_address, are the access's
+//	debug fault  the fault that a signal frame has (arm64's fault_address,
+//	             x86-64's cr2, trapno and err) is the last that raised a
+//	             signal, not one that the kernel handled (both ISAs)
 //	debug sud    syscall user dispatch: a call from outside the allowed range
 //	             is SIGSYS, whose handler returns through the vDSO's
 //	             sigreturn, which is let through (both ISAs)
@@ -71,6 +74,7 @@ struct ucontext {
 	struct sigcontext mc;
 };
 #define RESULT(uc) ((uc)->mc.x[0])
+#define FAULT(uc) ((uc)->mc.fault_address)
 #else
 #define SYS_write 1
 #define SYS_mmap 9
@@ -110,15 +114,20 @@ struct ucontext {
 	} stack;
 	struct {
 		u64 r8, r9, r10, r11, r12, r13, r14, r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip, eflags;
+		u16 cs, gs, fs, ss;
+		u64 err, trapno, oldmask, cr2;
 	} mc;
 };
 #define RESULT(uc) ((uc)->mc.rax)
+#define FAULT(uc) ((uc)->mc.cr2)
 #endif
 
 #define sys(n, a, b, c, d, e) syscall6(n, (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), 0)
 
 #define SIGTRAP 5
 #define SIGBUS 7
+#define SIGUSR1 10
+#define SIGSEGV 11
 #define SIGCHLD 17
 #define SIGSTOP 19
 #define SIGSYS 31
@@ -415,6 +424,58 @@ static void align(void) {
 }
 #endif
 
+static u8 *closed; // a page without access until on_sigsegv opens it
+static volatile u64 faulted;
+static volatile int caught;
+#if defined(__x86_64__)
+static volatile u64 trapno, trap_error;
+#endif
+
+static void on_sigsegv(int sig, struct siginfo *si, struct ucontext *uc) {
+	caught++;
+	faulted = FAULT(uc);
+#if defined(__x86_64__)
+	trapno = uc->mc.trapno, trap_error = uc->mc.err;
+#endif
+	if (sig == SIGSEGV)
+		syscall6(SYS_mmap, (long)closed, 4096, 3, 0x32, -1, 0); // MAP_FIXED
+}
+
+// What the frame of a signal has of a fault, against what it should.
+static void expect_fault(const char *what, int n, u64 address, u64 trap, u64 error) {
+	if (caught != n)
+		fail(what, caught, n);
+	if (faulted != address)
+		fail(what, faulted, address);
+#if defined(__x86_64__)
+	if (trapno != trap)
+		fail(what, trapno, trap);
+	if (trap_error != error)
+		fail(what, trap_error, error);
+#endif
+}
+
+static void fault(void) {
+	struct sigaction sa = {on_sigsegv, SA_SIGINFO, 0, 0};
+	long e = sys(SYS_rt_sigaction, SIGSEGV, &sa, 0, 8, 0);
+	if (!e)
+		e = sys(SYS_rt_sigaction, SIGUSR1, &sa, 0, 8, 0);
+	if (e)
+		fail("rt_sigaction", e, 0);
+	long pid = sys(SYS_getpid, 0, 0, 0, 0, 0);
+	volatile u8 *page = (u8 *)syscall6(SYS_mmap, 0, 2 * 4096, 3, 0x22, -1, 0);
+	closed = (u8 *)syscall6(SYS_mmap, 0, 4096, 0, 0x22, -1, 0);
+	page[100] = 1; // the kernel maps the page
+	sys(SYS_kill, pid, SIGUSR1, 0, 0, 0);
+	expect_fault("the frame after a fault that was handled", 1, 0, 0, 0);
+	*(volatile u8 *)(closed + 200) = 1;
+	expect_fault("the frame of the SIGSEGV", 2, (u64)closed + 200, 14, 6);
+	page[4096 + 300] = 1;
+	sys(SYS_kill, pid, SIGUSR1, 0, 0, 0);
+	expect_fault("the frame after the SIGSEGV", 3, (u64)closed + 200, 14, 6);
+	print("fault ok\n");
+}
+
 #define PR_SET_SYSCALL_USER_DISPATCH 59
 #define PR_SYS_DISPATCH_OFF 0
 #define PR_SYS_DISPATCH_EXCLUSIVE_ON 1
@@ -473,6 +534,8 @@ void start(u64 *sp) {
 	else if (same(mode, "align"))
 		align();
 #endif
+	else if (same(mode, "fault"))
+		fault();
 	else if (same(mode, "sud"))
 		sud();
 	else

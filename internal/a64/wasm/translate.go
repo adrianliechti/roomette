@@ -1624,11 +1624,13 @@ func (t *wtr) system(inst uint32) bool {
 	case op0 == 0 && l == 0 && crn == 3 && op1 == 3 && r == 31: // barriers
 		return op2 == 4 || op2 == 5 || op2 == 6
 	case inst&0xffffffe0 == 0xd50b7420: // DC ZVA: 64 bytes of zeros
+		// A fault is at the address that the instruction names; the 64
+		// bytes around it are in the same page.
 		t.gx(r)
-		c.I64Const(-64)
-		c.Op(w.I64And)
 		c.LocalSet(t.va)
-		t.host(64, true)
+		t.host(1, true)
+		c.I32Const(-64)
+		c.Op(w.I32And)
 		c.I32Const(0)
 		c.I32Const(64)
 		c.MemoryFill(0)

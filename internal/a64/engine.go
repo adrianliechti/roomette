@@ -1303,9 +1303,6 @@ func (e *Engine) address(regs []byte, m memOp, pc uint64) uint64 {
 		return pc + uint64(m.Lit)
 	}
 	base := e.reg(regs, m.Base)
-	if m.zva {
-		return base &^ 63
-	}
 	if !m.Regoff {
 		return base + uint64(m.Disp)
 	}

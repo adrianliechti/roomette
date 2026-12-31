@@ -496,20 +496,35 @@ func (m *Emitter) FusedFMA(k K, c0, a, b, r uint32) {
 	}
 	zero(r)
 	zero(c0)
-	c.Op(I32And)
 	zero(a)
 	zero(b)
-	c.Op(I32Or, I32And, I32Or, I32Eqz)
+	c.Op(I32Or, I32And)
+	c.LocalGet(c0)
+	c.Op(k.Op(F32Abs))
+	m.Const(k, fusedCancels(k))
+	c.Op(k.Cmp(F32Ge), I32Or, I32And, I32Or, I32Eqz)
 	m.Bail()
+}
+
+// fusedCancels is the least magnitude of an addend of format k that a
+// product cancels exactly wherever their fused sum is zero: the product is
+// as large then, and its last bit, 105 or 47 places below its first, is one
+// that the format still has. A sum other than zero is no less than that
+// bit, and does not round to zero.
+func fusedCancels(k K) float64 {
+	if k.Dbl {
+		return 0x1p-900
+	}
+	return 0x1p-75
 }
 
 // FusedLeast is the least magnitude of a fused sum of format k that
 // FusedFMA keeps: twice the least normal number, which a tiny sum does not
 // round to, whether the guest tells tininess before rounding (AArch64) or
 // after (x86-64). Besides, a sum that raises nothing but Inexact is a
-// finite one, which no NaN or infinite operand and no overflow gives, or a
-// zero from a zero addend and a zero factor, which is exact; anything else
-// is the interpreter's.
+// finite one, which no NaN or infinite operand and no overflow gives, or an
+// exact zero: from a zero addend and a zero factor, or from a product that
+// cancels the addend (fusedCancels). Anything else is the interpreter's.
 func FusedLeast(k K) float64 {
 	if k.Dbl {
 		return 0x1p-1021

@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Thu, 31 Dec 2026 03:37:01 +0000
+Subject: [PATCH] sched: a change of a task's affinity does not wait for its
+ sleep to end
+
+With ARCH_TASKS_STAY_ON_CPU a user task is let go of its CPU only on its
+way to user mode, where the arch can start it elsewhere on a fresh stack
+(sched_stay_release()), and is held there again when it comes back from
+schedule() on its CPU. A change of its CPUs that comes while it is let go
+takes the usual way: affine_move_task() installs a request, queues the
+CPU's stopper and waits for it. If the task was held again before the
+stopper ran, migration_cpu_stop() asked it to move at its next return to
+user mode and left the request, and with it the caller, waiting for that.
+
+A task that goes to sleep in a system call right after may not return for
+as long as it sleeps, and the caller of sched_setaffinity(), or of a write
+to a cpuset's cgroup.procs or cpuset.cpus, waited as long, in a sleep that
+no signal ends.
+
+The mask is recorded by then, so let the caller go, as it does not wait
+either for a task that was held when the change came
+(__set_cpus_allowed_ptr_locked()). A kthread is not held again while a
+request waits for it (sched_stay_hold()).
+
+From unkernel (4d41ba86, https://github.com/pithings/unkernel/pull/531).
+
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -2705,9 +2705,23 @@ static int migration_cpu_stop(void *data)
+ 	 */
+ 	if (task_rq(p) == rq) {
+ 		if (is_migration_disabled(p)) {
+-			/* Held by its stack: it moves where it can (sched_stay_release()). */
+-			if (IS_ENABLED(CONFIG_ARCH_TASKS_STAY_ON_CPU) && pending)
++			/*
++			 * Held by its stack again before the stopper ran: it
++			 * moves where it can (sched_stay_release()). A user
++			 * task gets there at its next return to user mode,
++			 * which may be after a sleep without end, so its mask
++			 * is recorded and the caller goes on, as for one that
++			 * was held when the change came
++			 * (__set_cpus_allowed_ptr_locked()). A kthread is not
++			 * held with a request pending (sched_stay_hold()).
++			 */
++			if (IS_ENABLED(CONFIG_ARCH_TASKS_STAY_ON_CPU) && pending) {
+ 				arch_stay_move(p);
++				if (!(p->flags & PF_KTHREAD)) {
++					p->migration_pending = NULL;
++					complete = true;
++				}
++			}
+ 			goto out;
+ 		}
+ 

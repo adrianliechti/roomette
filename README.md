@@ -342,7 +342,7 @@ disk := roomette.Disk{Image: image, Size: image.Size()}
 
 The Debian example uses the `debian.erofs.zst` image that [mola](https://github.com/adrianliechti/mola) builds ([examples/debian/main.go](examples/debian/main.go)): an erofs image without compression of its own, compressed this way. It downloads the image from mola's main branch on first use and attaches it as the first disk.
 
-The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskTemplate(kernel)` extracts it, and `Seed` makes a file that disk: a sparse file of 4 GiB, or as long as the file was if that is longer, which on Windows `Seed` marks sparse. With that disk attached, changes to the Debian root survive a reboot. Only one guest may use a data disk at a time.
+The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskTemplate(kernel)` extracts it, and `Seed` makes a file that disk: a sparse file of 4 GiB, or as long as the file was if that is longer, which on Windows `Seed` marks sparse. With that disk attached, changes to the Debian root survive a reboot. Only one guest may use a data disk at a time. A guest that is killed loses what its programs wrote in about the last second and did not `fsync`, as a computer does whose power fails.
 
 An overlay is a writable disk over a read-only image: it reads as the image until the guest writes, and what the guest writes goes to a file of its own, the delta. Guests that start from the same disk each get an overlay of one image, which none of them changes, instead of a copy of it:
 

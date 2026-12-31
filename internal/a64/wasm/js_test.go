@@ -891,6 +891,47 @@ func testFusedMultiplyAdd(t *testing.T) {
 	}
 }
 
+// TestWasmFusedCancels takes a product from itself, and from what it rounds
+// to, by a fused multiply-add of a guest that has Inexact raised already.
+// The first is an exact zero, which translated code finds. The second is the
+// product's last bit, which rounds to zero for a small product and then
+// raises Underflow: FPSR is compared after each.
+func TestWasmFusedCancels(t *testing.T) {
+	if !wasm.HostFeatures().FusedMulAdd {
+		t.Skip("the host's relaxed multiply-adds are not fused")
+	}
+	run := func(name string, word uint32, set func(v int, x float64), m *wmachine, a, b, c float64) uint64 {
+		m.code(wtCode, []uint32{word, 0xd4000001}) // and svc #0
+		le.PutUint64(m.RAM[wtRegs+a64.RegPC:], wtCode)
+		le.PutUint32(m.RAM[wtRegs+a64.RegFPSR:], fpsrIXC)
+		set(0, c)
+		set(1, a)
+		set(2, b)
+		return compare(t, name, m.RAM, wtBudget).JIT.Stats.Steps
+	}
+	for _, single := range []bool{false, true} {
+		m := newWMachine(mmu.R | mmu.X)
+		word, last, low, least := uint32(0x1f420020), 0x1p-52, -537, 0x1p-900 // fmadd d0, d1, d2, d0
+		set := func(v int, x float64) { le.PutUint64(m.RAM[wtRegs+a64.RegV+16*v:], math.Float64bits(x)) }
+		if single {
+			word, last, low, least = 0x1f020020, 0x1p-23, -74, 0x1p-75 // fmadd s0, s1, s2, s0
+			set = func(v int, x float64) { le.PutUint32(m.RAM[wtRegs+a64.RegV+16*v:], math.Float32bits(float32(x))) }
+		}
+		for e := low; e < 60; e += 1 + (e-low)/8 {
+			x := math.Ldexp(1+last, e)
+			p := x * x
+			if single {
+				p = float64(float32(x) * float32(x))
+			}
+			run(fmt.Sprintf("single %v, 2^%d, rounded", single, e), word, set, m, x, x, -p)
+			y := math.Ldexp(3, e)
+			if n := run(fmt.Sprintf("single %v, 2^%d, exact", single, e), word, set, m, y, y, -y*y); n != 0 && y*y >= least {
+				t.Errorf("single %v, 2^%d: the interpreter ran %d instructions", single, e, n)
+			}
+		}
+	}
+}
+
 // TestWasmRandomVector runs programs of AdvSIMD, of vectors and scalars,
 // with the edges of saturation in V8 to V11.
 func TestWasmRandomVector(t *testing.T) {
@@ -980,6 +1021,32 @@ func TestWasmLoop(t *testing.T) {
 	le.PutUint64(m.RAM[wtRegs+a64.RegPC:], wtCode)
 	compare(t, "loop", m.RAM, wtBudget)
 	compare(t, "loop in slices", m.RAM, 97)
+}
+
+// TestWasmZeroBlock clears two pages with DC ZVA and goes on into the next,
+// which is not there: its fault is at the address in the register, not where
+// the block begins.
+func TestWasmZeroBlock(t *testing.T) {
+	m := newWMachine(mmu.R | mmu.X)
+	m.code(wtCode, []uint32{
+		0xd50b7421, // again: dc zva, x1
+		0x91010021, // add x1, x1, #64
+		0x17fffffe, // b again
+	})
+	for i := range 0x2000 {
+		m.RAM[m.Phys(wtData+uint64(i))] = 0xff
+	}
+	m.setReg(1, wtData+0x3b)
+	le.PutUint64(m.RAM[wtRegs+a64.RegPC:], wtCode)
+	mem := compare(t, "dc zva", m.RAM, wtBudget).Memory()
+	if va := le.Uint64(mem[wtCPU+48:]); va != wtData+0x203b {
+		t.Errorf("fault at %#x, want %#x", va, wtData+0x203b)
+	}
+	for i := range 0x2000 {
+		if b := mem[m.Phys(wtData+uint64(i))]; b != 0 {
+			t.Fatalf("byte %#x is %#x", i, b)
+		}
+	}
 }
 
 // TestWasmSelfModifying stores an instruction into its own page and runs

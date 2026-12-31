@@ -80,6 +80,53 @@ func TestInterpreterCrossPageStore(t *testing.T) {
 	}
 }
 
+// DC ZVA clears the 64 bytes around the address that it names, and faults at
+// that address, not where the block begins: in the interpreter, and in
+// translated code before and after the page is there.
+func TestZeroBlock(t *testing.T) {
+	const va = dataVA + 4096 + 0x7b
+	for _, translated := range []bool{false, true} {
+		m := newMachine(t)
+		m.e.SetPGD(testPGD)
+		ref := NewInterpreter(m.ram, m.e)
+		m.code(codeVA, 0xd50b7421, svc) // dc zva, x1
+		m.setReg(1, va)
+		c := m.ram[testCPU:]
+		run := func() int {
+			le.PutUint64(m.ram[testRegs+RegPC:], codeVA)
+			le.PutUint64(c[CPUBudget:], 1000)
+			if translated {
+				if _, event := m.e.Run(testCPU, testRegs, true); event >= 0 {
+					return event
+				}
+			}
+			return ref.Run(testCPU, testRegs, 2)
+		}
+		if ev := run(); ev != evFault || le.Uint32(c[44:]) != accWrite || le.Uint64(c[48:]) != va || m.pc() != codeVA {
+			t.Errorf("translated %v: event %d, access %d of %#x at pc %#x", translated, ev, le.Uint32(c[44:]), le.Uint64(c[48:]), m.pc())
+		}
+		m.mapPage(dataVA+4096, pteR|pteW|pteD)
+		page := m.ram[m.phys(dataVA+4096):][:4096]
+		for range 2 { // with an entry for the page the second time
+			for i := range page {
+				page[i] = 0xff
+			}
+			if ev := run(); ev != EvSyscall {
+				t.Fatalf("translated %v: event %d", translated, ev)
+			}
+			for i, b := range page {
+				want := byte(0xff)
+				if i&^63 == 0x40 {
+					want = 0
+				}
+				if b != want {
+					t.Fatalf("translated %v: byte %#x is %#x", translated, i, b)
+				}
+			}
+		}
+	}
+}
+
 func TestInterpreterRoundingAndFeatures(t *testing.T) {
 	m := newMachine(t)
 	m.e.SetPGD(testPGD)
