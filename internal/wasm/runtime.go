@@ -125,13 +125,18 @@ const (
 	// addresses of its parts and their sizes, and whether the copy is
 	// to go to them (Uncross) (i32 each); and what the copy took the
 	// place of, which run puts back before it returns.
-	wjRegs      = 56
-	wjCrossAt   = 60
-	wjCrossH1   = 64
-	wjCrossH2   = 68
-	wjCrossK    = 72
-	wjCrossN    = 76
-	wjCrossOut  = 80
+	wjRegs     = 56
+	wjCrossAt  = 60
+	wjCrossH1  = 64
+	wjCrossH2  = 68
+	wjCrossK   = 72
+	wjCrossN   = 76
+	wjCrossOut = 80
+	// How many places of the table of pages, of the jump cache and of the
+	// pages that code ran from are in their logs (i32 each).
+	wjTLBUsed   = 84
+	wjJCUsed    = 88
+	wjXUsed     = 92
 	wjCrossSave = 128
 
 	// A page's entry: the guest page for reads (i64) and for writes
@@ -172,7 +177,20 @@ const (
 	wjPHBits = 13
 	wjPHN    = 1 << wjPHBits
 
-	wjBytes = wjPH + wjPHN*16
+	// The places of the table of pages, of the jump cache and of the pages
+	// that code ran from that were filled since the table was last cleared
+	// (i32, the offset in the table): to clear one is to clear those, where
+	// all of the three would be 576 KiB at each switch to another address
+	// space. One more than a log has room for says that it is not whole,
+	// and that all of the table is to be cleared.
+	wjTLBLog  = wjPH + wjPHN*16
+	wjTLBLogN = 1024
+	wjJCLog   = wjTLBLog + wjTLBLogN*4
+	wjJCLogN  = 1024
+	wjXLog    = wjJCLog + wjJCLogN*4
+	wjXLogN   = 256
+
+	wjBytes = wjXLog + wjXLogN*4
 
 	// What run returns for the host to go on: no block in the jump
 	// cache, a block's instruction that translated code could not run,
@@ -198,6 +216,97 @@ type rfn struct {
 func (f *rfn) local(t byte) uint32 {
 	f.locals = append(f.locals, t)
 	return uint32(f.params + len(f.locals) - 1)
+}
+
+// logged is a table whose filled places have a log.
+type logged struct {
+	at, size  int32  // the table, and its size
+	used, log uint32 // the log's length and its places
+	n         int32  // how many it has room for
+	keys      []uint32
+}
+
+var (
+	tlbTable = logged{wjTLB, wjTLBN * 32, wjTLBUsed, wjTLBLog, wjTLBLogN, []uint32{0, 8}}
+	jcTable  = logged{wjJC, wjJCN * 16, wjJCUsed, wjJCLog, wjJCLogN, []uint32{0}}
+	xTable   = logged{wjX, wjXN * 16, wjXUsed, wjXLog, wjXLogN, []uint32{0}}
+)
+
+// fills emits the log's entry of the place in the local e, which is about to
+// be filled. A place that has a key is in the log already.
+func (t *logged) fills(f *rfn, e uint32) {
+	n := f.local(I32)
+	f.LocalGet(e)
+	f.Mem(I64Load, 1, 3, uint32(t.at))
+	f.I64Const(-1)
+	f.Op(I64Eq)
+	f.If(Void)
+	f.I32Const(0)
+	f.Mem(I32Load, 1, 2, t.used)
+	f.LocalTee(n)
+	f.I32Const(t.n)
+	f.Op(I32LeU)
+	f.If(Void)
+	f.LocalGet(n)
+	f.I32Const(t.n)
+	f.Op(I32LtU)
+	f.If(Void)
+	f.LocalGet(n)
+	f.I32Const(2)
+	f.Op(I32Shl)
+	f.LocalGet(e)
+	f.Mem(I32Store, 1, 2, t.log)
+	f.End()
+	f.I32Const(0)
+	f.LocalGet(n)
+	f.I32Const(1)
+	f.Op(I32Add)
+	f.Mem(I32Store, 1, 2, t.used)
+	f.End()
+	f.End()
+}
+
+// clear is a function that empties the table.
+func (t *logged) clear() *rfn {
+	f := &rfn{}
+	n, e := f.local(I32), f.local(I32)
+	f.I32Const(0)
+	f.Mem(I32Load, 1, 2, t.used)
+	f.LocalTee(n)
+	f.I32Const(t.n)
+	f.Op(I32GtU)
+	f.If(Void)
+	f.I32Const(t.at)
+	f.I32Const(-1)
+	f.I32Const(t.size)
+	f.MemoryFill(1)
+	f.Else()
+	f.LocalGet(n)
+	f.If(Void)
+	f.Loop(Void)
+	f.LocalGet(n)
+	f.I32Const(1)
+	f.Op(I32Sub)
+	f.LocalTee(n)
+	f.I32Const(2)
+	f.Op(I32Shl)
+	f.Mem(I32Load, 1, 2, t.log)
+	f.LocalSet(e)
+	for _, k := range t.keys {
+		f.LocalGet(e)
+		f.I64Const(-1)
+		f.Mem(I64Store, 1, 3, uint32(t.at)+k)
+	}
+	f.LocalGet(n)
+	f.BrIf(0)
+	f.End()
+	f.End()
+	f.End()
+	f.I32Const(0)
+	f.I32Const(0)
+	f.Mem(I32Store, 1, 2, t.used)
+	f.End()
+	return f
 }
 
 // Runtime returns the runtime module for a guest whose registers have the pc
@@ -257,9 +366,9 @@ func Runtime(pc uint32, guard int32, align uint64, data []byte) []byte {
 			m.Export(name, KindFunc, i)
 		}
 	}
-	add(tVoid, clearFn(wjTLB, wjTLBN*32), "tlbclear")
-	add(tVoid, clearFn(wjJC, wjJCN*16), "jcclear")
-	add(tVoid, clearFn(wjX, wjXN*16), "xclear")
+	add(tVoid, tlbTable.clear(), "tlbclear")
+	add(tVoid, jcTable.clear(), "jcclear")
+	add(tVoid, xTable.clear(), "xclear")
 	add(m.Type([]byte{I64, I64}, []byte{I64}), rtWalk(), "")
 	add(tFill, rtFill(fWalk, fCross), "fill")
 	add(tRun, rtRun(tBlock, fTLBClear, fJCClear, fXClear, fWalk, fPCheck, pc, guard, align), "run")
@@ -268,6 +377,11 @@ func Runtime(pc uint32, guard int32, align uint64, data []byte) []byte {
 	add(tPage, rtProtect(true, fTLBClear), "protect")
 	add(tPage, rtProtect(false, fTLBClear), "unprotect")
 	reset := &rfn{}
+	for _, t := range []logged{tlbTable, jcTable, xTable} {
+		reset.I32Const(0)
+		reset.I32Const(t.n + 1)
+		reset.Mem(I32Store, 1, 2, t.used)
+	}
 	reset.Call(fTLBClear)
 	reset.Call(fJCClear)
 	reset.Call(fXClear)
@@ -518,7 +632,7 @@ func rtBPut() *rfn {
 
 func rtXPut() *rfn {
 	f := &rfn{params: 3}
-	vpn := f.local(I64)
+	vpn, x := f.local(I64), f.local(I32)
 	f.LocalGet(0)
 	f.Op(I64ExtendI32U)
 	f.LocalGet(1)
@@ -533,14 +647,12 @@ func rtXPut() *rfn {
 	f.Op(I32And)
 	f.I32Const(4)
 	f.Op(I32Shl)
+	f.LocalSet(x)
+	xTable.fills(f, x)
+	f.LocalGet(x)
 	f.LocalGet(vpn)
 	f.Mem(I64Store, 1, 3, wjX)
-	f.LocalGet(vpn)
-	f.Op(I32WrapI64)
-	f.I32Const(wjXN - 1)
-	f.Op(I32And)
-	f.I32Const(4)
-	f.Op(I32Shl)
+	f.LocalGet(x)
 	f.LocalGet(2)
 	f.Mem(I32Store, 1, 2, wjX+8)
 	f.End()
@@ -771,6 +883,7 @@ func rtFill(fWalk, fCross uint32) *rfn {
 	f.LocalGet(pva)
 	f.Op(I64Ne)
 	f.If(Void)
+	tlbTable.fills(f, e)
 	f.LocalGet(e)
 	f.LocalGet(pva)
 	f.Mem(I64Store, 1, 3, wjTLB)
@@ -1125,6 +1238,7 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, fWalk, fPCheck, regPC ui
 	f.Op(I32Eqz)
 	f.BrIf(1)
 	// Good: among the pages that code runs from.
+	xTable.fills(f, x)
 	f.LocalGet(x)
 	f.LocalGet(pc)
 	f.I64Const(12)
@@ -1177,6 +1291,7 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, fWalk, fPCheck, regPC ui
 	f.Op(I32LtS)
 	f.BrIf(0)
 	// Found: into the jump cache with it.
+	jcTable.fills(f, e)
 	f.LocalGet(e)
 	f.LocalGet(pc)
 	f.Mem(I64Store, 1, 3, wjJC)
@@ -1319,7 +1434,9 @@ func rtJCPut() *rfn {
 	f.Op(I32And)
 	f.I32Const(4)
 	f.Op(I32Shl)
-	f.LocalTee(e)
+	f.LocalSet(e)
+	jcTable.fills(f, e)
+	f.LocalGet(e)
 	f.LocalGet(0)
 	f.Op(I64ExtendI32U)
 	f.LocalGet(1)
