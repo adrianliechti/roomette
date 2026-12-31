@@ -298,6 +298,52 @@ exec $B poweroff -f
 	}
 }
 
+// A change of the CPUs that a task may run on returns, also if the task was
+// on its way to sleep (testdata/sched.c). It waits for the CPU's stopper to
+// move a task that was let go of its CPU, and a stopper that found the task
+// held there again left the change to the task's next return to user mode:
+// the caller waited, not to be killed, for as long as the task slept.
+func TestGuestAffinityReturns(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	if raceEnabled {
+		t.Skip("the CPUs take turns")
+	}
+	files := map[string][]byte{"init": []byte(`#!/bin/busybox sh
+for i in 1 2 3; do
+	for a in arm64 amd64; do /sched-$a doze 500; done
+done
+echo DOZE-DONE
+exec /bin/busybox poweroff -f
+`)}
+	for _, name := range []string{"arm64", "amd64"} {
+		elf, err := os.ReadFile("testdata/sched-" + name + ".elf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		files["sched-"+name] = elf
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	var console bytes.Buffer
+	err := Run(ctx, Config{Kernel: Bundle, CPUs: 4, Console: &console, InitFiles: files})
+	out := strings.ReplaceAll(console.String(), "\r", "")
+	if err != nil || strings.Count(out, "DOZE ") != 6 || strings.Contains(out, "FAIL") || !strings.Contains(out, "DOZE-DONE") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for line := range strings.SplitSeq(out, "\n") {
+		var calls, stuck int
+		if n, _ := fmt.Sscanf(line, "DOZE %d %d", &calls, &stuck); n != 2 {
+			continue
+		}
+		t.Logf("%d changes, %d of 4 callers stuck", calls, stuck)
+		if stuck != 0 {
+			t.Errorf("%d of 4 calls of sched_setaffinity() did not return", stuck)
+		}
+	}
+}
+
 // Programs of several threads (testdata/threads.c) on a guest's CPUs: what
 // they do with atomic instructions, with locks and with code that one
 // thread writes while the others run it comes out as on one CPU.

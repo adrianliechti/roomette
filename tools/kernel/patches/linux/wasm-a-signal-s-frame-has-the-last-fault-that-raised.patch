@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Thu, 31 Dec 2026 03:37:27 +0000
+Subject: [PATCH] wasm: a signal's frame has the last fault that raised a
+ signal
+
+An arm64 signal frame has the address of a fault in
+uc_mcontext.fault_address, and an x86-64 one in cr2, beside trapno and
+err. The port set them at every page fault, also at one that it handled
+by mapping the page, as each first access to a page is: the frame of a
+signal that has nothing to do with memory, such as SIGUSR1 or SIGFPE,
+had the address of whatever page came last, and for an x86-64 program
+said that it was a page fault.
+
+arm64 and x86-64 set them where the fault raises the signal
+(set_thread_esr(), set_signal_archinfo()). The port does now too, for
+both. The error code of an x86-64 fault is still taken before the fault
+is handled, which changes the P bit.
+
+After unkernel (645acdad, https://github.com/pithings/unkernel/pull/471),
+which did it for arm64's.
+
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -100,7 +100,6 @@ static void do_user_trap(struct pt_regs *regs, int signo, int code,
+ static void do_user_fault(struct pt_regs *regs, unsigned long addr,
+ 			  unsigned int access)
+ {
+-	regs->badaddr = addr;
+ 	irqentry_enter_from_user_mode(regs);
+ 	local_irq_enable();
+ 	do_user_page_fault(regs, addr, access);
+@@ -214,8 +213,9 @@ static void a64_user_mode_loop(struct pt_regs *regs)
+ 			break;
+ 		/*
+ 		 * The signal frame's fault_address is regs->badaddr. As on
+-		 * arm64, an alignment fault of a data access sets it to the
+-		 * address (do_alignment_fault()), and one of the pc, an
++		 * arm64, a page fault that raises a signal sets it to the
++		 * address (kw_fault_signal()), as an alignment fault of a data
++		 * access does (do_alignment_fault()), and one of the pc, an
+ 		 * undefined instruction or a trap clears it
+ 		 * (arm64_notify_die()); a breakpoint leaves it.
+ 		 */
+@@ -490,21 +490,15 @@ static void x86_do_user_fault(struct pt_regs *regs, unsigned long addr,
+ {
+ 	if (likely(access != KW_ACCESS_EXEC ||
+ 		   (addr & PAGE_MASK) != X86_VSYSCALL_ADDR)) {
+-		current->thread.trap_nr = 14;
+-		current->thread.error_code = 4 | (access == KW_ACCESS_WRITE ? 2 : 0) |
+-					     (access == KW_ACCESS_EXEC ? 16 : 0);
+ 		regs->x86.rflags |= X86_EFLAGS_RF;
+ 		do_user_fault(regs, addr, access);
+ 		return;
+ 	}
+ 
+ 	/* A call into the vsyscall page, which is the page fault if not one. */
+-	regs->badaddr = addr;
+ 	irqentry_enter_from_user_mode(regs);
+ 	local_irq_enable();
+ 	if (!x86_emulate_vsyscall(regs, addr)) {
+-		current->thread.trap_nr = 14;
+-		current->thread.error_code = 4 | 16;	/* a user's instruction fetch */
+ 		regs->x86.rflags |= X86_EFLAGS_RF;
+ 		do_user_page_fault(regs, addr, access);
+ 	}
+diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
+--- a/arch/wasm/mm/fault.c
++++ b/arch/wasm/mm/fault.c
+@@ -207,10 +207,33 @@ static void kw_show_segv(struct pt_regs *regs, const char *what,
+ 		access == KW_ACCESS_EXEC ? "exec" : "read");
+ }
+ 
++/*
++ * A page fault that raises a signal. Only such a one is in the frames of the
++ * signals that follow, as arm64's fault_address (set_thread_esr()) and
++ * x86-64's trapno, err and cr2 (set_signal_archinfo()): a fault that is
++ * handled leaves no trace there.
++ */
++static void kw_fault_signal(struct pt_regs *regs, int signo, int code,
++			    unsigned long addr, unsigned int access,
++			    unsigned long error, const char *what)
++{
++	regs->badaddr = addr;
++#ifdef CONFIG_WASM_X86
++	if (pt_regs_is_x86(regs)) {
++		current->thread.trap_nr = 14;
++		current->thread.error_code = error;
++	}
++#endif
++	if (signo == SIGSEGV)
++		kw_show_segv(regs, what, addr, access);
++	force_sig_fault(signo, code, (void __user *)addr);
++}
++
+ void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
+ 			unsigned int access)
+ {
+ 	struct mm_struct *mm = current->mm;
++	unsigned long error = 0;
+ 	vm_fault_t fault;
+ 	int code;
+ 
+@@ -221,7 +244,7 @@ void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
+ 		/* Capture P before fault handling changes the hardware-visible
+ 		 * mapping. PROT_NONE is not present, even with a resident page.
+ 		 */
+-		current->thread.error_code = 4 |
++		error = 4 |
+ 			(access == KW_ACCESS_WRITE ? 2 : 0) |
+ 			(access == KW_ACCESS_EXEC ? 16 : 0) |
+ 			(ptep && (pte_val(READ_ONCE(*ptep)) & _PAGE_PRESENT) ? 1 : 0);
+@@ -232,8 +255,8 @@ void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
+ 		return;
+ 
+ 	if (addr >= TASK_SIZE) {
+-		kw_show_segv(regs, "fault above TASK_SIZE", addr, access);
+-		force_sig_fault(SIGSEGV, SEGV_MAPERR, (void __user *)addr);
++		kw_fault_signal(regs, SIGSEGV, SEGV_MAPERR, addr, access, error,
++				"fault above TASK_SIZE");
+ 		return;
+ 	}
+ 
+@@ -245,11 +268,9 @@ void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
+ 		pagefault_out_of_memory();
+ 	else if (fault & (VM_FAULT_SIGBUS | VM_FAULT_HWPOISON |
+ 			  VM_FAULT_HWPOISON_LARGE))
+-		force_sig_fault(SIGBUS, BUS_ADRERR, (void __user *)addr);
+-	else {
+-		kw_show_segv(regs, "segfault", addr, access);
+-		force_sig_fault(SIGSEGV, code, (void __user *)addr);
+-	}
++		kw_fault_signal(regs, SIGBUS, BUS_ADRERR, addr, access, error, NULL);
++	else
++		kw_fault_signal(regs, SIGSEGV, code, addr, access, error, "segfault");
+ }
+ 
+ /* ---------------------------------------------------------------------- */

@@ -67,3 +67,5 @@ wasm-a-PTE-made-PROT_NONE-is-accessible-until-it-is-.patch
 wasm-exec-ends-READ_IMPLIES_EXEC-and-keeps-the-rest-.patch
 wasm-the-x86-64-vDSO-makes-the-time-of-the-CPU-s-own.patch
 wasm-multiply-128-bit-numbers-with-four-64-bit-produ.patch
+sched-a-change-of-a-task-s-affinity-does-not-wait-fo.patch
+wasm-a-signal-s-frame-has-the-last-fault-that-raised.patch

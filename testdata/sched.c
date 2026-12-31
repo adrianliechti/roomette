@@ -24,6 +24,11 @@
 //	                            the last half. MORE is sleep, for a waker
 //	                            that sleeps until the task answers, or
 //	                            spin, for one that stays on its CPU
+//	sched doze MS               has four tasks sleep, each of which another
+//	                            wakes for MS ms and gives other CPUs right
+//	                            after, as it goes back to sleep, and prints
+//	                            how often, and how many of those four calls
+//	                            of sched_setaffinity() did not return
 
 typedef unsigned long u64;
 
@@ -34,9 +39,11 @@ typedef unsigned long u64;
 #define SYS_write 64
 #define SYS_exit_group 94
 #define SYS_nanosleep 101
+#define SYS_clock_gettime 113
 #define SYS_sched_setscheduler 119
 #define SYS_sched_setaffinity 122
 #define SYS_getcpu 168
+#define SYS_kill 129
 #define SYS_clone 220
 #define SYS_execve 221
 #define SYS_wait4 260
@@ -52,6 +59,8 @@ __asm__(".text\n.global _start\n_start:\nmov x0, sp\nbl start\n");
 #define SYS_write 1
 #define SYS_ioctl 16
 #define SYS_nanosleep 35
+#define SYS_kill 62
+#define SYS_clock_gettime 228
 #define SYS_exit_group 231
 #define SYS_pipe2 293
 #define SYS_getcpu 309
@@ -163,6 +172,68 @@ static void wake(int n, u64 mask, int spin) {
 	leave(0, 0);
 }
 
+static u64 now_ms(void) {
+	u64 t[2];
+	syscall4(SYS_clock_gettime, 1, (long)t, 0, 0); // CLOCK_MONOTONIC
+	return t[0] * 1000 + t[1] / 1000000;
+}
+
+// A task that was let go of its CPU, to move, may be held there again before
+// the CPU's stopper comes to move it. The change that asked for the move must
+// not wait then: the task may sleep for good.
+static void doze(u64 ms) {
+	enum { PAIRS = 4 };
+	long sleeper[PAIRS], waker[PAIRS];
+	int done[2];
+	u64 calls = 0, n, stuck = PAIRS;
+	if (syscall4(SYS_pipe2, (long)done, 04000, 0, 0)) // O_NONBLOCK
+		leave("pipe2", 1);
+	for (int i = 0; i < PAIRS; i++) {
+		int go[2];
+		char c = 0;
+		if (syscall4(SYS_pipe2, (long)go, 0, 0, 0))
+			leave("pipe2", 1);
+		sleeper[i] = syscall4(SYS_clone, 17, 0, 0, 0);
+		if (!sleeper[i])
+			for (;;)
+				syscall4(SYS_read, go[0], (long)&c, 1, 0);
+		waker[i] = syscall4(SYS_clone, 17, 0, 0, 0);
+		if (sleeper[i] < 0 || waker[i] < 0)
+			leave("clone", 1);
+		if (waker[i])
+			continue;
+		u64 end = now_ms() + ms;
+		unsigned r = i + 1;
+		for (n = 0; now_ms() < end; n++) {
+			r = r * 1103515245 + 12345;
+			syscall4(SYS_write, go[1], (long)&c, 1, 0);
+			for (volatile unsigned k = (r >> 8) % 3000; k; k--)
+				;
+			if (affinity(sleeper[i], 1ul << (r >> 16) % 4))
+				leave("sched_setaffinity", 1);
+		}
+		syscall4(SYS_write, done[1], (long)&n, 8, 0);
+		leave(0, 0);
+	}
+	// They end by themselves, and one whose call does not return never does.
+	for (u64 end = now_ms() + ms + 3000; stuck && now_ms() < end;) {
+		if (syscall4(SYS_read, done[0], (long)&n, 8, 0) == 8)
+			calls += n, stuck--;
+		else
+			pause_us(10000);
+	}
+	for (int i = 0; i < PAIRS; i++) {
+		syscall4(SYS_kill, sleeper[i], 9, 0, 0);
+		syscall4(SYS_kill, waker[i], 9, 0, 0);
+	}
+	print("DOZE ");
+	print_number(calls);
+	print(" ");
+	print_number(stuck);
+	print("\n");
+	leave(0, 0);
+}
+
 void start(u64 *sp) {
 	long argc = sp[0];
 	char **argv = (char **)(sp + 1), **envp = argv + argc + 1;
@@ -197,5 +268,7 @@ void start(u64 *sp) {
 	}
 	if (argc == 5 && is(argv[1], "wake"))
 		wake(number(argv[2], 10), number(argv[3], 16), is(argv[4], "spin"));
-	leave("usage: sched pin MASK PROG ARGS | fifo PRIO PROG ARGS | flip PID M1 M2 | wake N MASK sleep|spin", 2);
+	if (argc == 3 && is(argv[1], "doze"))
+		doze(number(argv[2], 10));
+	leave("usage: sched pin MASK PROG ARGS | fifo PRIO PROG ARGS | flip PID M1 M2 | wake N MASK sleep|spin | doze MS", 2);
 }

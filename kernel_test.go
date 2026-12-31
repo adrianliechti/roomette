@@ -170,15 +170,16 @@ exec $B poweroff -f
 // calls see (testdata/debug.c): a breakpoint in the vDSO, which a tracer
 // writes into the tracee's copy of the page and the tracee then hits; an
 // arm64 tracer's syscall stops, which x7 tells apart; the address of an
-// arm64 alignment fault in SIGBUS and in the signal frame; and syscall user
-// dispatch, whose handler returns through the vDSO's sigreturn.
+// arm64 alignment fault in SIGBUS and in the signal frame; the frame of a
+// signal that no fault raised; and syscall user dispatch, whose handler
+// returns through the vDSO's sigreturn.
 func TestGuestDebug(t *testing.T) {
 	if testing.Short() {
 		t.Skip("guest boot")
 	}
 	files := map[string][]byte{"init": []byte(`#!/bin/busybox sh
-for m in vdso x7 align sud; do out=$(/debug-arm64 $m 2>&1); echo "arm64 $m: $out ($?)"; done
-for m in vdso sud; do out=$(/debug-amd64 $m 2>&1); echo "amd64 $m: $out ($?)"; done
+for m in vdso x7 align fault sud; do out=$(/debug-arm64 $m 2>&1); echo "arm64 $m: $out ($?)"; done
+for m in vdso fault sud; do out=$(/debug-amd64 $m 2>&1); echo "amd64 $m: $out ($?)"; done
 echo DEBUG-DONE
 exec /bin/busybox poweroff -f
 `)}
@@ -198,7 +199,8 @@ exec /bin/busybox poweroff -f
 		t.Fatalf("%v\n%s", err, out)
 	}
 	for _, want := range []string{"arm64 vdso: vdso ok (0)", "arm64 x7: x7 ok (0)", "arm64 align: align ok (0)",
-		"arm64 sud: sud ok (0)", "amd64 vdso: vdso ok (0)", "amd64 sud: sud ok (0)"} {
+		"arm64 fault: fault ok (0)", "arm64 sud: sud ok (0)", "amd64 vdso: vdso ok (0)", "amd64 fault: fault ok (0)",
+		"amd64 sud: sud ok (0)"} {
 		if !strings.Contains(out, want+"\n") {
 			t.Errorf("no %q\n%s", want, out)
 		}

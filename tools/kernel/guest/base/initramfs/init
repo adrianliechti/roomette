@@ -87,9 +87,12 @@ label() {
 }
 
 # The data disk, grown to its device, with writes that reach it within a
-# second or so.
+# second or so. With buffered_iomap a file is as long as what of it is on the
+# disk: without it ext4 journals the length of a file that a program appends to
+# before the data is there, and if the guest ends in between, the file ends in
+# zeros.
 if label kwdata; then
-	opts=noatime,commit=1
+	opts=noatime,commit=1,buffered_iomap
 	[ "$(cat /sys/class/block/${found#/dev/}/queue/discard_max_bytes 2>/dev/null)" -gt 0 ] 2>/dev/null &&
 		opts=$opts,discard
 	if mount -t ext4 -o $opts "$found" /data; then
