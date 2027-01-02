@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Sat, 2 Jan 2027 01:30:00 +0000
+Subject: [PATCH] wasm: the timekeeper runs on the host's clock from the start
+ of boot
+
+timekeeping_init() sets the wall clock to the host's, and the timekeeper
+then counted jiffies until clocksource_done_booting(), an fs_initcall,
+as it does where an architecture names no other clock. Jiffies go on
+with the ticks, and boot has few of them: the first comes long after
+timekeeping_init(), and the kernel brings the other CPUs up meanwhile.
+What the ticks missed was gone from the monotonic clock, and the wall
+clock was behind the host's by as much for as long as the guest ran:
+KW_CLOCK_SLACK_NS is for a host that says that its clock moved, and it
+had not. A file that the host had just written to a shared directory was
+from the guest's future.
+
+The port's clocksource is the host's monotonic clock, which is there
+before the kernel is. It is the timekeeper's first clock now
+(clocksource_default_clock()), as the TOD clock is on s390, and the
+change of clocks at the fs_initcall, which stops every CPU, goes with
+it. mult and shift are what clocksource_register_khz() made of 1 GHz.
+
+After unkernel (62a5502), which did it for a fence of its graphics whose
+time was 0.
+
+diff --git a/arch/wasm/kernel/time.c b/arch/wasm/kernel/time.c
+--- a/arch/wasm/kernel/time.c
++++ b/arch/wasm/kernel/time.c
+@@ -27,16 +27,30 @@ static u64 notrace wasm_sched_clock_read(void)
+ 	return wasm_cpu_clock_get_monotonic();
+ }
+ 
++/* Counts nanoseconds: mult / 2^shift is 1. */
+ static struct clocksource wasm_clocksource = {
+ 	.name	= "wasm_clock",
+ 	.flags	= CLOCK_SOURCE_IS_CONTINUOUS,
+ 	.rating	= 300,
+ 	.read	= wasm_clocksource_read,
+ 	.mask	= CLOCKSOURCE_MASK(64),
++	.mult	= 1 << 23,
++	.shift	= 23,
+ 	/* The guest's counter reads the same clock (vdso/vgettimeofday.c). */
+ 	.vdso_clock_mode = VDSO_CLOCKMODE_WASM,
+ };
+ 
++/*
++ * The timekeeper's clock from timekeeping_init() on, which sets the wall
++ * clock to the host's. With jiffies, the default until fs_initcall, both
++ * clocks lose the time until the first tick and that of every tick that
++ * boot has no interrupts on for, and the wall clock never gets it back.
++ */
++struct clocksource * __init clocksource_default_clock(void)
++{
++	return &wasm_clocksource;
++}
++
+ static int wasm_clockevent_set_next_event(unsigned long delta,
+ 					  struct clock_event_device *dev)
+ {
+@@ -141,7 +155,7 @@ void kw_timer_start_cpu(void)
+ void __init time_init(void)
+ {
+ 	sched_clock_register(wasm_sched_clock_read, 64, NSEC_PER_SEC);
+-	if (clocksource_register_khz(&wasm_clocksource, 1000000))
++	if (__clocksource_register(&wasm_clocksource))
+ 		panic("wasm: cannot register clocksource");
+ 
+ 	if (request_percpu_irq(WASM_IRQ_TIMER, wasm_timer_interrupt,
+@@ -155,7 +169,7 @@ static struct clock_event_device wasm_clockevent = WASM_CLOCKEVENT_INIT;
+ void __init time_init(void)
+ {
+ 	sched_clock_register(wasm_sched_clock_read, 64, NSEC_PER_SEC);
+-	if (clocksource_register_khz(&wasm_clocksource, 1000000))
++	if (__clocksource_register(&wasm_clocksource))
+ 		panic("wasm: cannot register clocksource");
+ 
+ 	if (request_irq(WASM_IRQ_TIMER, wasm_timer_interrupt, IRQF_TIMER,

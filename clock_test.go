@@ -135,6 +135,70 @@ exec $B poweroff -f
 	}
 }
 
+// The guest's wall clock is the host's from the start of boot on: the
+// kernel sets it once, and its clock loses nothing of the time that it
+// takes to boot, on one CPU and on several, which it brings up meanwhile.
+func TestGuestClockAtBoot(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	const init = `#!/bin/busybox sh
+i=0; while [ $i -lt 50 ]; do /bin/busybox adjtimex; i=$((i+1)); done
+exec /bin/busybox poweroff -f
+`
+	for _, cpus := range testCPUs(1, 4) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		out := clockConsole{behind: time.Hour}
+		err := Run(ctx, Config{Kernel: Bundle, CPUs: cpus, Console: &out,
+			InitFiles: map[string][]byte{"init": []byte(init)}})
+		cancel()
+		if err != nil || out.read < 50 {
+			t.Fatalf("%d CPUs: %v, and the guest read its clock %d times\n%s", cpus, err, out.read, out.text.String())
+		}
+		// What is left is how long a line takes from the guest's reading
+		// the clock to here, the least of fifty.
+		t.Logf("%d CPUs: the guest's wall clock is at most %v behind the host's", cpus, out.behind)
+		if out.behind > 2*time.Millisecond || out.behind < -time.Millisecond {
+			t.Errorf("%d CPUs: the guest's wall clock is %v behind the host's", cpus, out.behind)
+		}
+	}
+}
+
+// A clockConsole reads the times that the guest's adjtimex prints, and
+// keeps the least that one was behind the host's clock when it came.
+type clockConsole struct {
+	text   bytes.Buffer
+	line   []byte
+	sec    int64
+	read   int
+	behind time.Duration
+}
+
+func (c *clockConsole) Write(p []byte) (int, error) {
+	now := wallClock()
+	c.text.Write(p)
+	for _, b := range p {
+		if b != '\n' {
+			c.line = append(c.line, b)
+			continue
+		}
+		name, value, _ := strings.Cut(strings.TrimSpace(string(c.line)), ":")
+		c.line = c.line[:0]
+		n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		if err != nil {
+			continue
+		}
+		switch name {
+		case "time.tv_sec":
+			c.sec = n
+		case "time.tv_usec":
+			c.read++
+			c.behind = min(c.behind, time.Duration(now-c.sec*1e9-n*1e3))
+		}
+	}
+	return len(p), nil
+}
+
 // An interrupt that the host raised before its driver had a handler is
 // taken once the driver has one (irq_retrigger): irqClock raised before
 // the kernel starts, as by a host that slept while the kernel booted,
