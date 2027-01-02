@@ -39,6 +39,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"embed"
 	"flag"
 	"fmt"
@@ -85,6 +86,10 @@ func main() {
 		fmt.Printf("Roomette in the browser: %d files in %s\n", len(files), *dist)
 		return
 	}
+	tags := map[string]string{}
+	for name, data := range files {
+		tags[name] = fmt.Sprintf(`"%x"`, sha256.Sum256(data))
+	}
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/")
 		// The page reads its memory from its address.
@@ -110,8 +115,12 @@ func main() {
 			return
 		}
 		// The files change with the program, not with the clock: a page
-		// asks for each again.
+		// asks for each again, and gets it again if it is another. Chrome
+		// keeps the code it compiled of a WebAssembly module with the
+		// answer that the module came in, for the next visit: without a
+		// tag each visit has an answer of its own, and compiles again.
 		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("ETag", tags[name])
 		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(b))
 	})
 	l, err := net.Listen("tcp", *addr)

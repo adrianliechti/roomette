@@ -30,6 +30,8 @@ A page imports `roomette.js`, which finds the rest beside itself:
 
 The last three are built, not written. `go run ./examples/browser -dist DIR` writes the example's page to `DIR` and all of the above to `DIR/roomette`, for any server of static files. A Go program gets the same from `browser.Assets()`, which compiles the guest CPU with the Go command.
 
+The server should send the two WebAssembly files as `application/wasm`, and with an `ETag` or a `Last-Modified`, as servers of static files do. Chrome keeps the code that it compiled of a module for as long as its cache has the answer that the module came in: a page that is loaded again then has the guest's shell in about half the time.
+
 ## A guest
 
 `boot(options)` resolves with a `Machine` once the kernel runs, and rejects if the guest cannot start. Every option has a default.
